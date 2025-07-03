@@ -3,4 +3,4 @@
 	url = git@github.com:huggingface/lerobot.git
 [submodule "vjepa2"]
 	path = vjepa2
-	url = git@github.com:facebookresearch/vjepa2.git
+	url = git@github.com:n3puiol/vjepa2.git
