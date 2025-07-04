@@ -18,10 +18,11 @@ from models.ac_predictor import vit_ac_predictor
 def encode_dataset(dataset, policy, device, batch_size=32):
     """Encode a dataset using the policy's vision model"""
     dataloader = DataLoader(dataset, batch_size=batch_size)
+    camera = dataset.meta.camera_keys[0]
     for batch in dataloader:
         observation = {
             "observation.state": batch["observation.state"].to(device),
-            "observation.image": batch["observation.images.up"].to(device),
+            "observation.image": batch[camera].to(device),
             "action": batch["action"].to(device),
             "task": batch["task"],
         }
@@ -30,6 +31,28 @@ def encode_dataset(dataset, policy, device, batch_size=32):
             pixel_values=images[0].to(dtype=policy.model.vlm_with_expert.get_vlm_model().vision_model.dtype),
         ).last_hidden_state
         yield encoded, observation["action"], observation["observation.state"]
+
+
+def make_prediction(predictor, encoded, action, state, last_pred):
+    """Make a prediction and prepare targets for the loss function"""
+    # Predict next latent representation
+    pred = predictor(encoded.float(), action.unsqueeze(1), state.unsqueeze(1))
+
+    # Handle sequential prediction if available
+    if last_pred is not None:
+        pred = torch.cat([last_pred.unsqueeze(0), pred], dim=0)
+        target_encoded = encoded
+    else:
+        # Skip first prediction as we don't have a previous frame
+        target_encoded = encoded[1:]
+
+    # Save last prediction for next iteration
+    last_pred = pred[-1].detach()
+
+    # Remove last prediction as we don't have a target for it
+    pred = pred[:-1]
+
+    return pred, target_encoded, last_pred
 
 
 def save_checkpoint(model, optimizer, epoch, loss, path):
@@ -44,8 +67,10 @@ def save_checkpoint(model, optimizer, epoch, loss, path):
 
 
 def load_checkpoint(model, optimizer, path):
-    """Load model checkpoint"""
-    checkpoint = torch.load(path)
+    """Load model checkpoint with CPU fallback"""
+    # Use map_location to handle loading GPU-trained models on CPU
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    checkpoint = torch.load(path, map_location=device)
     model.load_state_dict(checkpoint['model_state_dict'])
     optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
     return checkpoint['epoch'], checkpoint['loss']
@@ -133,22 +158,7 @@ def train(args):
                 for encoded, action, state in encode_dataset(episode, policy, device, batch_size=args.batch_size):
                     optimizer.zero_grad()
 
-                    # Predict next latent representation
-                    pred = predictor(encoded.float(), action.unsqueeze(1), state.unsqueeze(1))
-
-                    # Handle sequential prediction if available
-                    if last_pred is not None:
-                        pred = torch.cat([last_pred.unsqueeze(0), pred], dim=0)
-                        target_encoded = encoded
-                    else:
-                        # Skip first prediction as we don't have a previous frame
-                        target_encoded = encoded[1:]
-
-                    # Save last prediction for next iteration
-                    last_pred = pred[-1].detach()
-
-                    # Remove last prediction as we don't have a target for it
-                    pred = pred[:-1]
+                    pred, target_encoded, last_pred = make_prediction(predictor, encoded, action, state, last_pred)
 
                     # Compute loss
                     loss = criterion(pred, target_encoded)
@@ -192,17 +202,7 @@ def train(args):
                 last_pred = None
 
                 for encoded, action, state in encode_dataset(episode, policy, device, batch_size=args.batch_size):
-                    # Predict next latent representation
-                    pred = predictor(encoded.float(), action.unsqueeze(1), state.unsqueeze(1))
-
-                    if last_pred is not None:
-                        pred = torch.cat([last_pred.unsqueeze(0), pred], dim=0)
-                        target_encoded = encoded
-                    else:
-                        target_encoded = encoded[1:]
-
-                    last_pred = pred[-1].detach()
-                    pred = pred[:-1]
+                    pred, target_encoded, last_pred = make_prediction(predictor, encoded, action, state, last_pred)
 
                     # Compute loss
                     loss = criterion(pred, target_encoded)
@@ -269,8 +269,6 @@ def parse_args():
                         help="Image width for the predictor model")
     parser.add_argument("--predictor_depth", type=int, default=8,
                         help="Depth of the predictor model")
-    parser.add_argument("--action_dim", type=int, default=6,
-                        help="Dimension of action embeddings")
     parser.add_argument("--embed_dim", type=int, default=768,
                         help="Dimension of the predictor embeddings")
     parser.add_argument("--patch_size", type=int, default=16,
