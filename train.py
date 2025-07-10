@@ -6,74 +6,13 @@ from datetime import datetime
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader
 from tqdm import tqdm
 import wandb
 
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 from models.ac_predictor import vit_ac_predictor
-
-
-def encode_dataset(dataset, policy, device, batch_size=32):
-    """Encode a dataset using the policy's vision model"""
-    dataloader = DataLoader(dataset, batch_size=batch_size)
-    camera = dataset.meta.camera_keys[0]
-    for batch in dataloader:
-        observation = {
-            "observation.state": batch["observation.state"].to(device),
-            "observation.image": batch[camera].to(device),
-            "action": batch["action"].to(device),
-            "task": batch["task"],
-        }
-        images, _ = policy.prepare_images(observation)
-        encoded = policy.model.vlm_with_expert.get_vlm_model().vision_model(
-            pixel_values=images[0].to(dtype=policy.model.vlm_with_expert.get_vlm_model().vision_model.dtype),
-        ).last_hidden_state
-        yield encoded, observation["action"], observation["observation.state"]
-
-
-def make_prediction(predictor, encoded, action, state, last_pred):
-    """Make a prediction and prepare targets for the loss function"""
-    # Predict next latent representation
-    pred = predictor(encoded.float(), action.unsqueeze(1), state.unsqueeze(1))
-
-    # Handle sequential prediction if available
-    if last_pred is not None:
-        pred = torch.cat([last_pred.unsqueeze(0), pred], dim=0)
-        target_encoded = encoded
-    else:
-        # Skip first prediction as we don't have a previous frame
-        target_encoded = encoded[1:]
-
-    # Save last prediction for next iteration
-    last_pred = pred[-1].detach()
-
-    # Remove last prediction as we don't have a target for it
-    pred = pred[:-1]
-
-    return pred, target_encoded, last_pred
-
-
-def save_checkpoint(model, optimizer, epoch, loss, path):
-    """Save model checkpoint"""
-    checkpoint = {
-        'epoch': epoch,
-        'model_state_dict': model.state_dict(),
-        'optimizer_state_dict': optimizer.state_dict(),
-        'loss': loss,
-    }
-    torch.save(checkpoint, path)
-
-
-def load_checkpoint(model, optimizer, path):
-    """Load model checkpoint with CPU fallback"""
-    # Use map_location to handle loading GPU-trained models on CPU
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    checkpoint = torch.load(path, map_location=device)
-    model.load_state_dict(checkpoint['model_state_dict'])
-    optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-    return checkpoint['epoch'], checkpoint['loss']
+from utils import encode_dataset, make_prediction, load_checkpoint, save_checkpoint
 
 
 def train(args):

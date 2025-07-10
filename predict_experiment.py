@@ -7,55 +7,7 @@ from tqdm import tqdm
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 from models.ac_predictor import vit_ac_predictor
-from train import encode_dataset, make_prediction, load_checkpoint
-
-
-def parse_args():
-    """Parse command line arguments"""
-    parser = argparse.ArgumentParser(description="Run prediction experiment with trained model")
-
-    # Model loading parameters
-    parser.add_argument("--model_path", type=str,
-                        default="outputs/train/predictor_20250704_175805/predictor_best.pt",
-                        help="Path to the trained predictor model")
-
-    # Dataset parameters
-    parser.add_argument("--dataset_path", type=str, default="lerobot/svla_so101_pickplace",
-                        help="Path to the dataset")
-    parser.add_argument("--episode_idx", type=int, default=None,
-                        help="Specific episode to run prediction on (None for all test episodes)")
-    parser.add_argument("--test_split", type=float, default=0.2,
-                        help="Proportion of episodes to use as test set")
-
-    # Model parameters (should match the trained model)
-    parser.add_argument("--policy_model", type=str, default="lerobot/smolvla_base",
-                        help="Name or path of the policy model")
-    parser.add_argument("--img_height", type=int, default=512,
-                        help="Image height for the predictor model")
-    parser.add_argument("--img_width", type=int, default=512,
-                        help="Image width for the predictor model")
-    parser.add_argument("--predictor_depth", type=int, default=8,
-                        help="Depth of the predictor model")
-    parser.add_argument("--embed_dim", type=int, default=768,
-                        help="Dimension of the predictor embeddings")
-    parser.add_argument("--patch_size", type=int, default=16,
-                        help="Patch size for vision model")
-    parser.add_argument("--num_frames", type=int, default=64,
-                        help="Number of frames to predict")
-    parser.add_argument("--batch_size", type=int, default=8,
-                        help="Batch size for inference")
-
-    # Output parameters
-    parser.add_argument("--save_predictions", action="store_true",
-                        help="Whether to save predictions to a file")
-    parser.add_argument("--output_dir", type=str, default="outputs/predictions",
-                        help="Directory to save prediction results")
-
-    # Visualization parameters
-    parser.add_argument("--visualize", action="store_true",
-                        help="Visualize predictions (not implemented yet)")
-
-    return parser.parse_args()
+from utils import encode_dataset, make_prediction, load_checkpoint
 
 
 def run_prediction(predictor, episode, policy, device, batch_size):
@@ -173,6 +125,54 @@ def main():
             print(f"Saved prediction results to {args.output_dir}")
     else:
         print("No valid prediction results obtained.")
+
+
+def parse_args():
+    """Parse command line arguments"""
+    parser = argparse.ArgumentParser(description="Run prediction experiment with trained model")
+
+    # Model loading parameters
+    parser.add_argument("--model_path", type=str,
+                        default="outputs/train/predictor_20250704_175805/predictor_best.pt",
+                        help="Path to the trained predictor model")
+
+    # Dataset parameters
+    parser.add_argument("--dataset_path", type=str, default="lerobot/svla_so101_pickplace",
+                        help="Path to the dataset")
+    parser.add_argument("--episode_idx", type=int, default=None,
+                        help="Specific episode to run prediction on (None for all test episodes)")
+    parser.add_argument("--test_split", type=float, default=0.2,
+                        help="Proportion of episodes to use as test set")
+
+    # Model parameters (should match the trained model)
+    parser.add_argument("--policy_model", type=str, default="lerobot/smolvla_base",
+                        help="Name or path of the policy model")
+    parser.add_argument("--img_height", type=int, default=512,
+                        help="Image height for the predictor model")
+    parser.add_argument("--img_width", type=int, default=512,
+                        help="Image width for the predictor model")
+    parser.add_argument("--predictor_depth", type=int, default=8,
+                        help="Depth of the predictor model")
+    parser.add_argument("--embed_dim", type=int, default=768,
+                        help="Dimension of the predictor embeddings")
+    parser.add_argument("--patch_size", type=int, default=16,
+                        help="Patch size for vision model")
+    parser.add_argument("--num_frames", type=int, default=64,
+                        help="Number of frames to predict")
+    parser.add_argument("--batch_size", type=int, default=8,
+                        help="Batch size for inference")
+
+    # Output parameters
+    parser.add_argument("--save_predictions", action="store_true",
+                        help="Whether to save predictions to a file")
+    parser.add_argument("--output_dir", type=str, default="outputs/predictions",
+                        help="Directory to save prediction results")
+
+    # Visualization parameters
+    parser.add_argument("--visualize", action="store_true",
+                        help="Visualize predictions (not implemented yet)")
+
+    return parser.parse_args()
 
 
 if __name__ == "__main__":
