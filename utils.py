@@ -77,6 +77,7 @@ def prompt_vlm(policy: SmolVLAPolicy, image_hidden_states: torch.Tensor, prompt:
         max_new_tokens (int): Maximum number of tokens to generate in response.
 
     Example usage:
+        ```python
         import torch
         from transformers import AutoModelForImageTextToText
 
@@ -115,6 +116,7 @@ def prompt_vlm(policy: SmolVLAPolicy, image_hidden_states: torch.Tensor, prompt:
 
         response = prompt_vlm(policy, image_hidden_states, prompt=f"Is task \"{dataset[0]['task']}\" complete?")
         print(f"VLM Response: {response}")
+        ```
     """
     policy.eval()
 
