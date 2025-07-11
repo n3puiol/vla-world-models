@@ -3,6 +3,7 @@ import argparse
 import torch
 import numpy as np
 from tqdm import tqdm
+from transformers import AutoModelForImageTextToText
 
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
@@ -68,11 +69,14 @@ def main():
 
     # Load policy model
     policy = SmolVLAPolicy.from_pretrained(args.policy_model).to(device)
+    # policy.model.vlm_with_expert.vlm = AutoModelForImageTextToText.from_pretrained(
+    #     "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+    #     torch_dtype=torch.float,
+    # ).to(device)
     policy.eval()
 
     # Load saved model weights
-    optimizer = torch.optim.Adam(predictor.parameters())  # Dummy optimizer for loading checkpoint
-    epoch, loss = load_checkpoint(predictor, optimizer, args.model_path)
+    epoch, loss = load_checkpoint(predictor, args.model_path)
     print(f"Loaded model from epoch {epoch} with validation loss {loss:.4f}")
 
     # Get episodes to test on
