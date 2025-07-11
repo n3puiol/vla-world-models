@@ -1,6 +1,5 @@
 import torch
 from torch.utils.data import DataLoader
-from transformers import SmolVLMModel, AutoProcessor, SmolVLMForConditionalGeneration
 
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 
@@ -56,19 +55,21 @@ def save_checkpoint(model, optimizer, epoch, loss, path):
     torch.save(checkpoint, path)
 
 
-def load_checkpoint(model, optimizer, path):
+def load_checkpoint(model, path, optimizer=None):
     """Load model checkpoint with CPU fallback"""
     # Use map_location to handle loading GPU-trained models on CPU
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     checkpoint = torch.load(path, map_location=device)
     model.load_state_dict(checkpoint['model_state_dict'])
-    optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+    if optimizer is not None:
+        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
     return checkpoint['epoch'], checkpoint['loss']
 
 
 @torch.no_grad()
 def prompt_vlm(policy: SmolVLAPolicy, image_hidden_states: torch.Tensor, prompt: str, max_new_tokens: int = 50) -> str:
-    """Prompt the VLM with SigLip2 encoded image features and a text prompt.
+    """Prompt the VLM with SigLip2 encoded image features and a text prompt. Make sure the VLM model has all layers
+    loaded (lerobot/smolvla_base loads 16 layers).
 
     Args:
         policy (SmolVLAPolicy): The policy containing the VLM model.
