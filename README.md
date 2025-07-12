@@ -1,5 +1,7 @@
 # HALlucinator
 
+![Diagram description](./images/diagram.png)
+
 A latent predictor model for vision-language-action (VLA) policies that learns to predict future latent representations in the embedding space of pre-trained models like SmolVLA. This project combines visual perception with action prediction to enable better understanding of robot behavior sequences.
 
 ## Project Overview
