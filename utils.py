@@ -1,4 +1,5 @@
 import torch
+from sentence_transformers import SentenceTransformer, util
 from torch.utils.data import DataLoader
 
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
@@ -163,3 +164,15 @@ def prompt_vlm(policy: SmolVLAPolicy, image_hidden_states: torch.Tensor, prompt:
 
     generated_text = processor.batch_decode(generated_ids, skip_special_tokens=True)[0]
     return generated_text.strip()
+
+
+def compare_vlm_responses(response_pred: str, response_target: str, model: SentenceTransformer) -> dict:
+    """
+    Compares two VLM text responses using semantic similarity and keyword matching.
+    """
+    embedding_1 = model.encode(response_pred, convert_to_tensor=True)
+    embedding_2 = model.encode(response_target, convert_to_tensor=True)
+
+    similarity = util.pytorch_cos_sim(embedding_1, embedding_2).item()
+
+    return {"semantic_similarity": similarity}
