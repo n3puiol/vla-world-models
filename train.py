@@ -57,7 +57,42 @@ def train(args):
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=5)
 
     # Setup loss function
-    criterion = nn.L1Loss()
+    def create_loss_function(loss_type):
+        """Create loss function based on specified type"""
+        if loss_type == "l1":
+            return nn.L1Loss()
+        elif loss_type == "l2":
+            return nn.MSELoss()
+        elif loss_type == "cosine":
+            # For cosine similarity, we want to minimize 1 - cosine_similarity
+            def cosine_loss(pred, target):
+                cos_sim = nn.functional.cosine_similarity(pred.view(pred.size(0), -1),
+                                                         target.view(target.size(0), -1), dim=1)
+                return 1 - cos_sim.mean()
+            return cosine_loss
+        elif loss_type == "l1_cosine":
+            l1_loss = nn.L1Loss()
+            def combined_l1_cosine_loss(pred, target):
+                l1 = l1_loss(pred, target)
+                cos_sim = nn.functional.cosine_similarity(pred.view(pred.size(0), -1),
+                                                         target.view(target.size(0), -1), dim=1)
+                cosine = 1 - cos_sim.mean()
+                return l1 + cosine
+            return combined_l1_cosine_loss
+        elif loss_type == "l2_cosine":
+            l2_loss = nn.MSELoss()
+            def combined_l2_cosine_loss(pred, target):
+                l2 = l2_loss(pred, target)
+                cos_sim = nn.functional.cosine_similarity(pred.view(pred.size(0), -1),
+                                                         target.view(target.size(0), -1), dim=1)
+                cosine = 1 - cos_sim.mean()
+                return l2 + cosine
+            return combined_l2_cosine_loss
+        else:
+            raise ValueError(f"Unknown loss function: {loss_type}")
+
+    criterion = create_loss_function(args.loss_function)
+    print(f"Using loss function: {args.loss_function}")
 
     # Split into episodes for episodic training
     episodes = [LeRobotDataset(args.dataset_path, episodes=[i]) for i in range(dataset.num_episodes)]
@@ -226,6 +261,9 @@ def parse_args():
                         help="Weight decay for optimizer")
     parser.add_argument("--clip_grad", type=float, default=1.0,
                         help="Gradient clipping value (0 to disable)")
+    parser.add_argument("--loss_function", type=str, default="l1",
+                        choices=["l1", "l2", "cosine", "l1_cosine", "l2_cosine"],
+                        help="Loss function to use: l1, l2, cosine, l1_cosine, or l2_cosine")
 
     # Output parameters
     parser.add_argument("--output_dir", type=str, default="outputs/train",
