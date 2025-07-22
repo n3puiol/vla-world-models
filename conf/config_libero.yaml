@@ -9,7 +9,7 @@ datasets:
 policy_model: "lerobot/smolvla_base"
 img_height: 512
 img_width: 512
-predictor_depth: 8
+predictor_depth: 12
 embed_dim: 768
 patch_size: 16
 num_frames: 64
