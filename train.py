@@ -16,6 +16,41 @@ from models.ac_predictor import vit_ac_predictor
 from utils import encode_dataset, make_prediction, load_checkpoint, save_checkpoint
 
 
+def load_datasets(cfg):
+    """Load datasets based on configuration, supporting both single and multiple datasets"""
+    datasets = []
+    weights = []
+
+    for dataset_config in cfg['datasets']:
+        if isinstance(dataset_config, dict):
+            path = dataset_config['path']
+            weight = dataset_config.get('weight', 1.0)
+        else:
+            # Handle case where dataset is just a string
+            path = dataset_config
+            weight = 1.0
+
+        dataset = LeRobotDataset(path)
+        datasets.append(dataset)
+        weights.append(weight)
+        print(f"Loaded dataset: {path} with weight {weight}")
+
+    return datasets, weights
+
+
+def create_episode_pool(datasets, weights):
+    """Create a weighted pool of episodes from multiple datasets"""
+    all_episodes = []
+    episode_weights = []
+
+    for dataset, weight in zip(datasets, weights):
+        dataset_episodes = [LeRobotDataset(dataset.repo_id, episodes=[i]) for i in range(dataset.num_episodes)]
+        all_episodes.extend(dataset_episodes)
+        episode_weights.extend([weight] * len(dataset_episodes))
+
+    return all_episodes, episode_weights
+
+
 def train(cfg):
     """Train the latent predictor model"""
     # Initialize wandb for experiment tracking
@@ -31,10 +66,12 @@ def train(cfg):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
-    # Load dataset first to get action dimension
-    dataset = LeRobotDataset(cfg['dataset_path'])
-    action_dim = dataset.features['action']['shape'][0]
-    print(f"Using action dimension: {action_dim} from dataset")
+    # Load datasets
+    datasets, weights = load_datasets(cfg)
+
+    # Get action dimension from first dataset (assuming all datasets have same action space)
+    action_dim = datasets[0].features['action']['shape'][0]
+    print(f"Using action dimension: {action_dim} from first dataset")
 
     # Load policy model
     policy = SmolVLAPolicy.from_pretrained(cfg['policy_model']).to(device)
@@ -54,7 +91,7 @@ def train(cfg):
         wandb.watch(predictor, log="all", log_freq=cfg.get('wandb_log_freq', 100))
 
     # Setup optimizer and scheduler
-    optimizer = optim.Adam(predictor.parameters(), lr=cfg['learning_rate'], weight_decay=cfg['weight_decay'])
+    optimizer = optim.AdamW(predictor.parameters(), lr=cfg['learning_rate'], weight_decay=cfg['weight_decay'])
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=5)
 
     # Setup loss function
@@ -96,12 +133,16 @@ def train(cfg):
     print(f"Using loss function: {cfg['loss_function']}")
 
     # Split into episodes for episodic training
-    episodes = [LeRobotDataset(cfg['dataset_path'], episodes=[i]) for i in range(dataset.num_episodes)]
+    all_episodes, episode_weights = create_episode_pool(datasets, weights)
+
+    # Sample a subset of episodes for training to avoid memory issues
+    # Limit to 1000 episodes for training for now
+    sampled_episodes = random.choices(all_episodes, weights=episode_weights, k=min(1000, len(all_episodes)))
 
     # Create validation set (20% of episodes)
-    val_split = int(len(episodes) * 0.8)
-    train_episodes = episodes[:val_split]
-    val_episodes = episodes[val_split:]
+    val_split = int(len(sampled_episodes) * 0.8)
+    train_episodes = sampled_episodes[:val_split]
+    val_episodes = sampled_episodes[val_split:]
 
     print(f"Training on {len(train_episodes)} episodes, validating on {len(val_episodes)} episodes")
 

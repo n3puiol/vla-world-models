@@ -1,8 +1,23 @@
 import torch
+import random
 from sentence_transformers import SentenceTransformer, util
 from torch.utils.data import DataLoader
 
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+
+
+def weighted_sample_episodes(episodes, weights, num_samples):
+    """Sample episodes with replacement based on weights"""
+    if len(episodes) != len(weights):
+        raise ValueError("Number of episodes must match number of weights")
+
+    # Normalize weights
+    total_weight = sum(weights)
+    normalized_weights = [w / total_weight for w in weights]
+
+    # Sample episodes with replacement
+    sampled_episodes = random.choices(episodes, weights=normalized_weights, k=num_samples)
+    return sampled_episodes
 
 
 def encode_dataset(dataset, policy, device, batch_size=32):
