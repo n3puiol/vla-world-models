@@ -70,7 +70,17 @@ def train(cfg):
     datasets, weights = load_datasets(cfg)
 
     # Get action dimension from first dataset (assuming all datasets have same action space)
-    action_dim = datasets[0].features['action']['shape'][0]
+    action_key = None
+    sample_keys = list(datasets[0].features.keys())
+
+    for key in sample_keys:
+        if "action" in key.lower():
+            action_key = key
+            break
+    if action_key is None:
+        raise ValueError(f"Could not find action key in dataset. Available keys: {sample_keys}")
+
+    action_dim = datasets[0].features[action_key]['shape'][0]
     print(f"Using action dimension: {action_dim} from first dataset")
 
     # Load policy model

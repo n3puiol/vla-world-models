@@ -24,11 +24,24 @@ def encode_dataset(dataset, policy, device, batch_size=32):
     """Encode a dataset using the policy's vision model"""
     dataloader = DataLoader(dataset, batch_size=batch_size)
     camera = dataset.meta.camera_keys[0]
+
+    state_key, action_key = None, None
+    sample_keys = list(dataset[0].keys())
+    for key in sample_keys:
+        if "state" in key.lower():
+            state_key = key
+        elif "action" in key.lower():
+            action_key = key
+        if state_key is not None and action_key is not None:
+            break
+    if state_key is None or action_key is None:
+        raise ValueError(f"Could not find state or action key in dataset. Available keys: {sample_keys}")
+    
     for batch in dataloader:
         observation = {
-            "observation.state": batch["observation.state"].to(device),
+            "observation.state": batch[state_key].to(device),
             "observation.image": batch[camera].to(device),
-            "action": batch["action"].to(device),
+            "action": batch[action_key].to(device),
             "task": batch["task"],
         }
         images, _ = policy.prepare_images(observation)
