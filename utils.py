@@ -36,10 +36,21 @@ def encode_dataset(dataset, policy, device, batch_size=32):
             break
     if state_key is None or action_key is None:
         raise ValueError(f"Could not find state or action key in dataset. Available keys: {sample_keys}")
-    
+
+    # Check if dataset is libero - remove "rw" component from state to match action dimensions
+    is_libero = "libero" in dataset.repo_id.lower()
+
     for batch in dataloader:
+        state_data = batch[state_key].to(device)
+
+        # For libero datasets, remove the "rw" component (index 6) from state
+        # This transforms state from [x, y, z, rx, ry, rz, rw, gripper] to [x, y, z, rx, ry, rz, gripper]
+        # to match action format [x, y, z, roll, pitch, yaw, gripper]
+        if is_libero:
+            state_data = torch.cat([state_data[:, :6], state_data[:, 7:]], dim=1)
+
         observation = {
-            "observation.state": batch[state_key].to(device),
+            "observation.state": state_data,
             "observation.image": batch[camera].to(device),
             "action": batch[action_key].to(device),
             "task": batch["task"],

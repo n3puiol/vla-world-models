@@ -44,6 +44,7 @@ def create_episode_pool(datasets, weights):
     episode_weights = []
 
     for dataset, weight in zip(datasets, weights):
+        # dataset_episodes = [LeRobotDataset(dataset.repo_id, episodes=[i]) for i in range(1)]
         dataset_episodes = [LeRobotDataset(dataset.repo_id, episodes=[i]) for i in range(dataset.num_episodes)]
         all_episodes.extend(dataset_episodes)
         episode_weights.extend([weight] * len(dataset_episodes))
@@ -115,26 +116,31 @@ def train(cfg):
             # For cosine similarity, we want to minimize 1 - cosine_similarity
             def cosine_loss(pred, target):
                 cos_sim = nn.functional.cosine_similarity(pred.view(pred.size(0), -1),
-                                                         target.view(target.size(0), -1), dim=1)
+                                                          target.view(target.size(0), -1), dim=1)
                 return 1 - cos_sim.mean()
+
             return cosine_loss
         elif loss_type == "l1_cosine":
             l1_loss = nn.L1Loss()
+
             def combined_l1_cosine_loss(pred, target):
                 l1 = l1_loss(pred, target)
                 cos_sim = nn.functional.cosine_similarity(pred.view(pred.size(0), -1),
-                                                         target.view(target.size(0), -1), dim=1)
+                                                          target.view(target.size(0), -1), dim=1)
                 cosine = 1 - cos_sim.mean()
                 return l1 + cosine
+
             return combined_l1_cosine_loss
         elif loss_type == "l2_cosine":
             l2_loss = nn.MSELoss()
+
             def combined_l2_cosine_loss(pred, target):
                 l2 = l2_loss(pred, target)
                 cos_sim = nn.functional.cosine_similarity(pred.view(pred.size(0), -1),
-                                                         target.view(target.size(0), -1), dim=1)
+                                                          target.view(target.size(0), -1), dim=1)
                 cosine = 1 - cos_sim.mean()
                 return l2 + cosine
+
             return combined_l2_cosine_loss
         else:
             raise ValueError(f"Unknown loss function: {loss_type}")
@@ -145,9 +151,8 @@ def train(cfg):
     # Split into episodes for episodic training
     all_episodes, episode_weights = create_episode_pool(datasets, weights)
 
-    # Sample a subset of episodes for training to avoid memory issues
-    # Limit to 1000 episodes for training for now
-    sampled_episodes = random.choices(all_episodes, weights=episode_weights, k=min(1000, len(all_episodes)))
+    # sampled_episodes = random.choices(all_episodes, weights=episode_weights, k=min(1000, len(all_episodes)))
+    sampled_episodes = random.choices(all_episodes, weights=episode_weights, k=len(all_episodes))
 
     # Create validation set (20% of episodes)
     val_split = int(len(sampled_episodes) * 0.8)

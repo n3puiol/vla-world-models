@@ -2,7 +2,7 @@
 
 # Dataset parameters
 datasets:
-  - path: "physical-intelligence/libero"
+  - path: "jesbu1/libero_90_lerobot"
     weight: 1.0  # Optional weight for dataset sampling (default: 1.0)
 
 # Model parameters
@@ -15,7 +15,7 @@ patch_size: 16
 num_frames: 64
 
 # Training parameters
-batch_size: 8
+batch_size: 64
 epochs: 100
 learning_rate: 0.001
 weight_decay: 0.01
