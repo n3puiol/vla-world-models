@@ -3,12 +3,9 @@
 # Dataset parameters
 datasets:
   - path: "lerobot/svla_so101_pickplace"
-    weight: 1.0  # Optional weight for dataset sampling (default: 1.0)
   - path: "lerobot/svla_so100_stacking"
-    weight: 1.0
   # Example of additional datasets:
   # - path: "lerobot/another_dataset"
-  #   weight: 0.5
   # - path: "lerobot/third_dataset"
   #   weight: 2.0
 

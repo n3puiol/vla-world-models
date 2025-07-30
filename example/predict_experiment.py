@@ -8,7 +8,7 @@ from transformers import AutoModelForImageTextToText
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 from models.ac_predictor import vit_ac_predictor
-from utils import encode_dataset, make_prediction, load_checkpoint
+from utils import encode_episode, make_prediction, load_checkpoint
 
 
 def run_prediction(predictor, episode, policy, device, batch_size):
@@ -19,7 +19,7 @@ def run_prediction(predictor, episode, policy, device, batch_size):
 
     with torch.no_grad():
         last_pred = None
-        for encoded, action, state in encode_dataset(episode, policy, device, batch_size=batch_size):
+        for encoded, action, state in encode_episode(episode, policy, device, batch_size=batch_size):
             pred, target_encoded, last_pred = make_prediction(predictor, encoded, action, state, last_pred)
 
             # Store predictions and targets for metrics calculation

@@ -1,32 +1,19 @@
 import torch
-import random
 from sentence_transformers import SentenceTransformer, util
 from torch.utils.data import DataLoader
 
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+from models.ac_predictor import VisionTransformerPredictorAC
 
 
-def weighted_sample_episodes(episodes, weights, num_samples):
-    """Sample episodes with replacement based on weights"""
-    if len(episodes) != len(weights):
-        raise ValueError("Number of episodes must match number of weights")
-
-    # Normalize weights
-    total_weight = sum(weights)
-    normalized_weights = [w / total_weight for w in weights]
-
-    # Sample episodes with replacement
-    sampled_episodes = random.choices(episodes, weights=normalized_weights, k=num_samples)
-    return sampled_episodes
-
-
-def encode_dataset(dataset, policy, device, batch_size=32):
+def encode_episode(episode: LeRobotDataset, policy: SmolVLAPolicy, device: torch.device, batch_size: int = 32):
     """Encode a dataset using the policy's vision model"""
-    dataloader = DataLoader(dataset, batch_size=batch_size)
-    camera = dataset.meta.camera_keys[0]
+    dataloader = DataLoader(episode, batch_size=batch_size)
+    camera = episode.meta.camera_keys[0]
 
     state_key, action_key = None, None
-    sample_keys = list(dataset[0].keys())
+    sample_keys = list(episode.features.keys())
     for key in sample_keys:
         if "state" in key.lower():
             state_key = key
@@ -38,7 +25,7 @@ def encode_dataset(dataset, policy, device, batch_size=32):
         raise ValueError(f"Could not find state or action key in dataset. Available keys: {sample_keys}")
 
     # Check if dataset is libero - remove "rw" component from state to match action dimensions
-    is_libero = "libero" in dataset.repo_id.lower()
+    is_libero = "libero" in episode.repo_id.lower()
 
     for batch in dataloader:
         state_data = batch[state_key].to(device)
@@ -62,7 +49,7 @@ def encode_dataset(dataset, policy, device, batch_size=32):
         yield encoded, observation["action"], observation["observation.state"]
 
 
-def make_prediction(predictor, encoded, action, state, last_pred):
+def make_prediction(predictor: VisionTransformerPredictorAC, encoded, action, state, last_pred):
     """Make a prediction and prepare targets for the loss function"""
     # Predict next latent representation
     pred = predictor(encoded.float(), action.unsqueeze(1), state.unsqueeze(1))

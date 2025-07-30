@@ -2,8 +2,7 @@
 
 # Dataset parameters
 datasets:
-  - path: "jesbu1/libero_90_lerobot"
-    weight: 1.0  # Optional weight for dataset sampling (default: 1.0)
+  - path: "IPEC-COMMUNITY/libero_90_no_noops_lerobot"
 
 # Model parameters
 policy_model: "lerobot/smolvla_base"
