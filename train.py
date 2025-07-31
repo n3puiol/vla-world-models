@@ -141,13 +141,10 @@ def train(cfg):
         with tqdm(total=len(train_episodes), desc=f"Epoch {epoch + 1}/{cfg['epochs']}") as pbar:
             for episode_idx in train_episodes:
                 episode = datasets.get_episode(episode_idx)
-                # episode = LeRobotDataset(cfg['datasets'][0]['path'],
-                #                          episodes=[episode_idx])
                 episode_loss = 0.0
                 last_pred = None
 
-                for encoded, action, state in encode_episode(episode, policy, device, batch_size=cfg[
-                    'batch_size']):  # TODO: Handle multiple datasets if needed
+                for encoded, action, state in encode_episode(episode, policy, device, batch_size=cfg['batch_size']):
                     optimizer.zero_grad()
 
                     pred, target_encoded, last_pred = make_prediction(predictor, encoded, action, state, last_pred)
