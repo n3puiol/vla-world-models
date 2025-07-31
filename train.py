@@ -149,13 +149,9 @@ def train(cfg):
 
                     pred, target_encoded, last_pred = make_prediction(predictor, encoded, action, state, last_pred)
 
-                    # Compute loss
                     loss = criterion(pred, target_encoded)
-
-                    # Backpropagation
                     loss.backward()
 
-                    # Gradient clipping
                     if cfg['clip_grad'] > 0:
                         nn.utils.clip_grad_norm_(predictor.parameters(), cfg['clip_grad'])
 
@@ -186,14 +182,13 @@ def train(cfg):
         val_loss = 0.0
 
         with torch.no_grad():
-            for episode in val_episodes:
+            for episode_idx in val_episodes:
+                episode = datasets.get_episode(episode_idx)
                 episode_val_loss = 0.0
                 last_pred = None
 
                 for encoded, action, state in encode_episode(episode, policy, device, batch_size=cfg['batch_size']):
                     pred, target_encoded, last_pred = make_prediction(predictor, encoded, action, state, last_pred)
-
-                    # Compute loss
                     loss = criterion(pred, target_encoded)
                     episode_val_loss += loss.item()
 

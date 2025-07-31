@@ -12,17 +12,17 @@ def encode_episode(episode: LeRobotDataset, policy: SmolVLAPolicy, device: torch
     dataloader = DataLoader(episode, batch_size=batch_size)
     camera = episode.meta.camera_keys[0]
 
-    state_key, action_key = None, None
-    sample_keys = list(episode.features.keys())
-    for key in sample_keys:
-        if "state" in key.lower():
-            state_key = key
-        elif "action" in key.lower():
-            action_key = key
-        if state_key is not None and action_key is not None:
-            break
-    if state_key is None or action_key is None:
-        raise ValueError(f"Could not find state or action key in dataset. Available keys: {sample_keys}")
+    state_key, action_key = "observation.state", "action"
+    # sample_keys = list(episode.features.keys())
+    # for key in sample_keys:
+    #     if "state" in key.lower():
+    #         state_key = key
+    #     elif "action" in key.lower():
+    #         action_key = key
+    #     if state_key is not None and action_key is not None:
+    #         break
+    # if state_key is None or action_key is None:
+    #     raise ValueError(f"Could not find state or action key in dataset. Available keys: {sample_keys}")
 
     # Check if dataset is libero - remove "rw" component from state to match action dimensions
     is_libero = "libero" in episode.repo_id.lower()
