@@ -77,31 +77,18 @@ def train(cfg):
             tags=cfg.get('wandb_tags', [])
         )
 
-    # Setup device
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(
+        "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
     print(f"Using device: {device}")
 
     datasets = load_datasets(cfg)
 
-    # Get action dimension from first dataset (assuming all datasets have same action space)
-    action_key = None
-    sample_keys = list(datasets.features.keys())
-
-    for key in sample_keys:
-        if "action" in key.lower():
-            action_key = key
-            break
-    if action_key is None:
-        raise ValueError(f"Could not find action key in dataset. Available keys: {sample_keys}")
-
-    action_dim = datasets.features[action_key].length
+    action_dim = datasets.action_dim
     print(f"Using action dimension: {action_dim} from first dataset")
 
-    # Load policy model
     policy = SmolVLAPolicy.from_pretrained(cfg['policy_model']).to(device)
     policy.eval()  # Set to eval mode since we're not training it
 
-    # Initialize predictor model
     predictor = vit_ac_predictor(
         img_size=(cfg['img_height'], cfg['img_width']),
         depth=cfg['predictor_depth'],
@@ -114,17 +101,14 @@ def train(cfg):
     if cfg.get('use_wandb', False):
         wandb.watch(predictor, log="all", log_freq=cfg.get('wandb_log_freq', 100))
 
-    # Setup optimizer and scheduler
     optimizer = optim.AdamW(predictor.parameters(), lr=cfg['learning_rate'], weight_decay=cfg['weight_decay'])
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=5)
 
     criterion = create_loss_function(cfg['loss_function'])
     print(f"Using loss function: {cfg['loss_function']}")
 
-    # Split into episodes for episodic training
     all_episodes = range(datasets.num_episodes)
     print(f"Total episodes available: {len(all_episodes)}")
-
     # sampled_episodes = random.choices(all_episodes, k=min(1000, len(all_episodes)))
     sampled_episodes = random.choices(all_episodes, k=len(all_episodes))
 
@@ -140,7 +124,6 @@ def train(cfg):
     output_dir = os.path.join(cfg['output_dir'], f"predictor_{timestamp}")
     os.makedirs(output_dir, exist_ok=True)
 
-    # Training loop
     best_val_loss = float('inf')
     start_epoch = 0
 
