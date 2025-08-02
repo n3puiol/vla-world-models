@@ -9,7 +9,17 @@ from models.ac_predictor import VisionTransformerPredictorAC
 
 def encode_episode(episode: LeRobotDataset, policy: SmolVLAPolicy, device: torch.device, batch_size: int = 32):
     """Encode a dataset using the policy's vision model"""
-    dataloader = DataLoader(episode, batch_size=batch_size)
+    if torch.cuda.is_available():
+        dataloader = DataLoader(
+            episode,
+            batch_size=batch_size,
+            pin_memory=True,
+            num_workers=2,
+            prefetch_factor=2
+        )
+    else:
+        dataloader = DataLoader(episode, batch_size=batch_size)
+
     camera = episode.meta.camera_keys[0]
 
     state_key, action_key = "observation.state", "action"
