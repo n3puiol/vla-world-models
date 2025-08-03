@@ -167,9 +167,7 @@ def train(cfg):
                             "learning_rate": optimizer.param_groups[0]['lr'],
                         })
 
-                if len(episode) > 0:
-                    episode_loss /= len(episode)
-                    epoch_loss += episode_loss
+                epoch_loss += episode_loss
 
                 pbar.update(1)
                 pbar.set_postfix({"loss": f"{episode_loss:.4f}"})
@@ -192,9 +190,7 @@ def train(cfg):
                     loss = criterion(pred, target_encoded)
                     episode_val_loss += loss.item()
 
-                if len(episode) > 0:
-                    episode_val_loss /= len(episode)
-                    val_loss += episode_val_loss
+                val_loss += episode_val_loss
 
         avg_val_loss = val_loss / len(val_episodes) if val_episodes else 0
         print(f"Epoch {epoch + 1} validation loss: {avg_val_loss:.4f}")
