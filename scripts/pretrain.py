@@ -12,6 +12,8 @@ import wandb
 from tqdm import tqdm
 
 from models.predictor import Predictor, PredictorConfig
+from data.loader import create_data_loader, DataLoaderConfig
+from data.utils import LeRobotDataConfig, ObservationMapping
 
 
 def init_logging():
@@ -374,6 +376,23 @@ def main():
     """Main entry point."""
     init_logging()
 
+    # Data configuration
+    data_config = LeRobotDataConfig(
+        repo_id="IPEC-COMMUNITY/viola_lerobot",
+        sequence_keys=["action", "observation.images.agentview_rgb", "observation.images.eye_in_hand_rgb"],
+        norm_stats_dir="/Users/louis/real_doc/Masters/Thesis/HALlucinator/assets/IPEC-COMMUNITY/viola_lerobot",
+        obs=ObservationMapping(
+            image="observation.images.agentview_rgb",
+            wrist_image="observation.images.eye_in_hand_rgb",
+            prompt="task",
+        )
+    )
+
+    # Model horizon = history_len + future_len
+    history_len = 5
+    future_len = 5
+    action_horizon = history_len + future_len
+
     # Create training config
     config = TrainingConfig(
         model_config=PredictorConfig(
@@ -382,8 +401,8 @@ def main():
             num_heads=16,
             num_layers=24,
             video_depth=12,
-            horizon=5,
-            history_len=5,
+            horizon=future_len,
+            history_len=history_len,
             num_denoise_steps=12,
             num_cross_view_layers=2,
         ),
@@ -393,6 +412,19 @@ def main():
         exp_name="predictor_pytorch",
     )
 
+    # DataLoader configuration
+    loader_config = DataLoaderConfig(
+        batch_size=config.batch_size,
+        num_workers=config.num_workers,
+        shuffle=True,
+        pin_memory=True,
+        drop_last=True,
+    )
+
+    # Create data loader
+    train_loader = create_data_loader(data_config, loader_config, action_horizon)
+    logging.info(f"Created data loader with {len(train_loader.dataset)} samples")
+
     # Create trainer
     trainer = Trainer(config)
 
@@ -400,11 +432,8 @@ def main():
     if config.resume and config.resume_checkpoint:
         trainer.load_checkpoint(config.resume_checkpoint)
 
-    # TODO: Create your data loader here
-    # train_loader = create_data_loader(config)
-    # trainer.train(train_loader)
-
-    logging.info("Training script initialized. Please provide a data loader to start training.")
+    # Start training
+    trainer.train(train_loader)
 
 
 if __name__ == "__main__":
