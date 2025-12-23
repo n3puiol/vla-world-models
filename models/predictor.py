@@ -1,8 +1,7 @@
 import dataclasses
-from typing import Optional, Dict
+from typing import Dict
 import math
 
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F

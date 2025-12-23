@@ -1,5 +1,4 @@
 import logging
-import os
 from pathlib import Path
 from typing import Dict, Optional
 import dataclasses
@@ -68,8 +67,8 @@ class TrainingConfig:
     save_interval: int = 5000
     eval_interval: int = 1000
     checkpoint_dir: str = "checkpoints"
-    exp_name: str = "pi0_predictor"
-    project_name: str = "pi0_predictor"
+    exp_name: str = "predictor"
+    project_name: str = "predictor"
 
     # WandB
     wandb_enabled: bool = True
@@ -391,7 +390,7 @@ def main():
         batch_size=8,
         learning_rate=1e-4,
         num_train_steps=100000,
-        exp_name="pi0_predictor_pytorch",
+        exp_name="predictor_pytorch",
     )
 
     # Create trainer
