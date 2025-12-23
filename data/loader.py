@@ -27,18 +27,3 @@ def create_lerobot_dataset(data_config: LeRobotDataConfig, action_horizon: int) 
     norm_stats = NormStats.load(data_config.norm_stats_dir)
 
     return LeRobotTransformed(dataset, data_config, norm_stats)
-
-if __name__ == "__main__":
-    config = LeRobotDataConfig(
-        repo_id="IPEC-COMMUNITY/viola_lerobot",
-        sequence_keys=["action", "observation.images.agentview_rgb", "observation.images.eye_in_hand_rgb"],
-        norm_stats_dir="/Users/louis/real_doc/Masters/Thesis/HALlucinator/assets/IPEC-COMMUNITY/viola_lerobot",
-        obs=ObservationMapping(
-            image="observation.images.agentview_rgb",
-            wrist_image="observation.images.eye_in_hand_rgb",
-            prompt="task",
-        )
-    )
-
-    dataset = create_lerobot_dataset(config, 10)
-    print(dataset[0])
