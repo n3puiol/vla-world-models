@@ -308,6 +308,56 @@ class Trainer:
 
         return metrics
 
+    @torch.no_grad()
+    def _log_predictions(
+        self,
+        observation: Dict[str, torch.Tensor],
+        actions: torch.Tensor,
+        step: int,
+    ) -> None:
+        """Log predicted future images to wandb."""
+        self.model.eval()
+
+        # Predict future frames
+        predicted_images = self.model.predict_future(
+            observation,
+            actions,
+            decode_to_images=True,
+        )
+
+        # predicted_images shape: (B, horizon, H, W, C)
+        predicted_images = predicted_images.cpu().numpy()
+
+        images_to_log = []
+
+        # Log predicted future frames from first example (concatenated horizontally)
+        horizon_frames = predicted_images[0]  # (horizon, H, W, C)
+        # Convert from [-1, 1] to [0, 255] uint8
+        horizon_frames = ((horizon_frames + 1) * 127.5).clip(0, 255).astype(np.uint8)
+        concat_frames = np.concatenate(
+            [horizon_frames[t] for t in range(horizon_frames.shape[0])], axis=1
+        )
+        images_to_log.append(
+            wandb.Image(concat_frames, caption=f"Step {step}: Predicted future frames")
+        )
+
+        # Log input camera views from first example
+        input_views = []
+        for view_name, view_tensor in observation.items():
+            # view_tensor is [B*T, H, W, C], take first frame
+            view_img = view_tensor[0].cpu().numpy()
+            # Convert from [-1, 1] to [0, 255] uint8
+            view_img = ((view_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
+            input_views.append(view_img)
+        concat_input = np.concatenate(input_views, axis=1)
+        images_to_log.append(
+            wandb.Image(concat_input, caption=f"Step {step}: Input camera views")
+        )
+
+        wandb.log({"predicted_future_images": images_to_log}, step=step)
+
+        self.model.train()
+
     def train(self, train_loader: DataLoader):
         """Main training loop."""
         logging.info(f"Starting training from step {self.step}")
@@ -376,6 +426,10 @@ class Trainer:
                 # Checkpointing
                 if self.step % self.config.save_interval == 0 and self.step > 0:
                     self.save_checkpoint(self.step)
+
+                # Log predicted future images
+                if self.config.wandb_enabled and self.step % self.config.eval_interval == 0 and self.step > 0:
+                    self._log_predictions(observation, actions, self.step)
 
                 # Update progress bar
                 pbar.update(1)
