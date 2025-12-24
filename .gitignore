@@ -13,3 +13,5 @@ build/
 # uv / venv
 .venv/
 .python-version
+
+checkpoints
