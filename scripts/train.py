@@ -5,6 +5,7 @@ import dataclasses
 
 import hydra
 from omegaconf import DictConfig, OmegaConf
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -320,6 +321,22 @@ class Trainer:
             )
             # Save wandb ID
             (self.checkpoint_dir / "wandb_id.txt").write_text(wandb.run.id)
+
+            # Sanity check: log images from first batch
+            first_batch = next(iter(train_loader))
+            obs = first_batch['observation']
+            # Images are [B*T, H, W, C] in range [-1, 1]
+            num_samples = min(5, obs['image'].shape[0])
+            images_to_log = []
+            for i in range(num_samples):
+                # Concatenate all camera views horizontally
+                views = [obs[key][i].numpy() for key in obs.keys()]
+                concat_img = np.concatenate(views, axis=1)
+                # Convert from [-1, 1] to [0, 255] uint8
+                concat_img = ((concat_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
+                images_to_log.append(wandb.Image(concat_img))
+            wandb.log({"camera_views": images_to_log}, step=0)
+            logging.info(f"Logged {num_samples} sanity check images to wandb")
 
         pbar = tqdm(
             total=self.config.num_train_steps,
