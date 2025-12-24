@@ -40,7 +40,7 @@ class ObservationMapping:
     wrist_image: str = "observation.images.wrist_image"
     action: str = "action"
     state: str = "observation.state"
-    prompt: str = "prompt"
+    prompt: str = "task"
 
 
 @dataclasses.dataclass
