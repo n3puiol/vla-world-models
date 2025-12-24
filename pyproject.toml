@@ -3,7 +3,7 @@ name = "hallucinator"
 version = "0.1.0"
 description = "HALlucinator project"
 readme = "README.md"
-requires-python = "==3.11.13"
+requires-python = ">=3.11.0"
 dependencies = [
     "torch>=2.0.0",
     "torchvision>=0.15.0",
@@ -13,7 +13,6 @@ dependencies = [
     "tqdm>=4.65.0",
     "numpy>=1.24.0",
     "pillow>=9.5.0",
-    "lerobot==0.3.3",
 ]
 
 [build-system]
