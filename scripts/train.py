@@ -3,6 +3,8 @@ from pathlib import Path
 from typing import Dict, Optional
 import dataclasses
 
+import hydra
+from omegaconf import DictConfig, OmegaConf
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -372,64 +374,93 @@ class Trainer:
         pbar.close()
 
 
-def main():
+@hydra.main(version_base=None, config_path="../configs", config_name="config")
+def main(cfg: DictConfig) -> None:
     """Main entry point."""
     init_logging()
 
-    # Data configurations
-    viola_data_config = LeRobotDataConfig(
-        repo_id="IPEC-COMMUNITY/viola_lerobot",
-        sequence_keys=["action", "observation.images.agentview_rgb", "observation.images.eye_in_hand_rgb"],
-        norm_stats_dir="./assets/IPEC-COMMUNITY/viola_lerobot",
-        obs=ObservationMapping(
-            image="observation.images.agentview_rgb",
-            wrist_image="observation.images.eye_in_hand_rgb",
-        )
-    )
-    hydra_data_config = LeRobotDataConfig(
-        repo_id="IPEC-COMMUNITY/stanford_hydra_dataset_lerobot",
-        sequence_keys=["action", "observation.images.image", "observation.images.wrist_image"],
-        norm_stats_dir="./assets/IPEC-COMMUNITY/stanford_hydra_dataset_lerobot",
-        obs=ObservationMapping()
-    )
+    # Log the config
+    logging.info(f"Configuration:\n{OmegaConf.to_yaml(cfg)}")
 
-    # Model horizon = history_len + future_len
-    history_len = 5
-    future_len = 5
+    # Extract horizon settings
+    history_len = cfg.history_len
+    future_len = cfg.future_len
     action_horizon = history_len + future_len
 
-    # Create training config
+    # Create data configurations from hydra config (supports multiple datasets)
+    data_configs = []
+    for ds_cfg in cfg.datasets:
+        data_config = LeRobotDataConfig(
+            repo_id=ds_cfg.repo_id,
+            sequence_keys=list(ds_cfg.sequence_keys),
+            norm_stats_dir=ds_cfg.norm_stats_dir,
+            obs=ObservationMapping(
+                image=ds_cfg.obs.image,
+                wrist_image=ds_cfg.obs.wrist_image,
+                action=ds_cfg.obs.action,
+                state=ds_cfg.obs.state,
+                prompt=ds_cfg.obs.prompt,
+            )
+        )
+        data_configs.append(data_config)
+        logging.info(f"Added dataset: {ds_cfg.repo_id}")
+
+    # Create model config from hydra config
+    model_config = PredictorConfig(
+        in_channel=cfg.model.in_channel,
+        hidden_size=cfg.model.hidden_size,
+        num_heads=cfg.model.num_heads,
+        num_layers=cfg.model.num_layers,
+        video_depth=cfg.model.video_depth,
+        horizon=future_len,
+        history_len=history_len,
+        num_denoise_steps=cfg.model.num_denoise_steps,
+        num_cross_view_layers=cfg.model.num_cross_view_layers,
+    )
+
+    # Create training config from hydra config
+    device = "cuda" if torch.cuda.is_available() else "cpu"
     config = TrainingConfig(
-        model_config=PredictorConfig(
-            in_channel=4,
-            hidden_size=1024,
-            num_heads=16,
-            num_layers=24,
-            video_depth=12,
-            horizon=future_len,
-            history_len=history_len,
-            num_denoise_steps=12,
-            num_cross_view_layers=2,
-        ),
-        batch_size=8,
-        learning_rate=1e-4,
-        num_train_steps=100000,
-        exp_name="predictor_pytorch",
+        model_config=model_config,
+        batch_size=cfg.training.batch_size,
+        learning_rate=cfg.training.learning_rate,
+        num_train_steps=cfg.training.num_train_steps,
+        warmup_steps=cfg.training.warmup_steps,
+        weight_decay=cfg.training.weight_decay,
+        gradient_clip=cfg.training.gradient_clip,
+        use_amp=cfg.training.use_amp,
+        ema_decay=cfg.training.ema_decay,
+        log_interval=cfg.training.log_interval,
+        save_interval=cfg.training.save_interval,
+        eval_interval=cfg.training.eval_interval,
+        checkpoint_dir=cfg.training.checkpoint_dir,
+        exp_name=cfg.exp_name,
+        project_name=cfg.project_name,
+        wandb_enabled=cfg.training.wandb_enabled,
+        resume=cfg.training.resume,
+        resume_checkpoint=cfg.training.resume_checkpoint,
+        optimizer_type=cfg.training.optimizer_type,
+        adam_beta1=cfg.training.adam_beta1,
+        adam_beta2=cfg.training.adam_beta2,
+        adam_eps=cfg.training.adam_eps,
+        lr_schedule=cfg.training.lr_schedule,
+        min_lr=cfg.training.min_lr,
+        device=device,
+        num_workers=cfg.training.num_workers,
     )
 
     # DataLoader configuration
     loader_config = DataLoaderConfig(
         batch_size=config.batch_size,
         num_workers=config.num_workers,
-        shuffle=True,
-        pin_memory=True,
-        drop_last=True,
+        shuffle=cfg.training.shuffle,
+        pin_memory=cfg.training.pin_memory,
+        drop_last=cfg.training.drop_last,
     )
 
-    # Create data loader
-    data_configs = [viola_data_config, hydra_data_config]
+    # Create data loader (supports multiple datasets via ConcatDataset)
     train_loader = create_data_loader(data_configs, loader_config, action_horizon)
-    logging.info(f"Created data loader with {len(train_loader.dataset)} samples")
+    logging.info(f"Created data loader with {len(train_loader.dataset)} samples from {len(data_configs)} dataset(s)")
 
     # Create trainer
     trainer = Trainer(config)

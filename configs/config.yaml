@@ -1,0 +1,35 @@
+defaults:
+  - model: default
+  - training: default
+  - _self_
+
+# Datasets (list of dataset configs)
+datasets:
+  - repo_id: IPEC-COMMUNITY/viola_lerobot
+    sequence_keys:
+      - action
+      - observation.images.agentview_rgb
+      - observation.images.eye_in_hand_rgb
+    norm_stats_dir: ./assets/IPEC-COMMUNITY/viola_lerobot
+    obs:
+      image: observation.images.agentview_rgb
+      wrist_image: observation.images.eye_in_hand_rgb
+      action: action
+      state: observation.state
+      prompt: task
+
+# Horizon settings
+history_len: 5
+future_len: 5
+
+# Experiment settings
+exp_name: predictor_${model.hidden_size}_${training.batch_size}
+project_name: hallucinator
+
+# Hydra settings
+hydra:
+  run:
+    dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}
+  sweep:
+    dir: multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}
+    subdir: ${hydra.job.num}

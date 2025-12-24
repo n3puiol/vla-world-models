@@ -1,0 +1,8 @@
+# Model configuration
+in_channel: 4
+hidden_size: 1024
+num_heads: 16
+num_layers: 24
+video_depth: 12
+num_denoise_steps: 12
+num_cross_view_layers: 2
