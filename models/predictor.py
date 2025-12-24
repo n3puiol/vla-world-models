@@ -24,7 +24,7 @@ class PredictorConfig:
     primary_image_key: str = "base_0_rgb"
     ignore_image_keys: list = dataclasses.field(default_factory=list)
 
-    action_dim: int = 32
+    action_dim: int = 7
     action_horizon: int = 10
     max_token_len: int = 100
 
@@ -66,7 +66,7 @@ class Predictor(nn.Module):
         ).to(config.device)
 
         # Action embedder
-        self._action_embedder = nn.Linear(32, config.hidden_size).to(config.device)
+        self._action_embedder = nn.Linear(config.action_dim, config.hidden_size).to(config.device)
 
         # Diffusion transformer
         self._diffusion_transformer = DiffusionTransformer(
