@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader
-from torch.cuda.amp import autocast, GradScaler
+from torch.amp import autocast, GradScaler
 import wandb
 from tqdm import tqdm
 
@@ -255,7 +255,7 @@ class Trainer:
 
         # Forward pass with mixed precision
         if self.config.use_amp:
-            with autocast():
+            with autocast(device_type=self.config.device):
                 loss = self.model.compute_loss(observation, actions, train=True)
         else:
             loss = self.model.compute_loss(observation, actions, train=True)
@@ -332,8 +332,11 @@ class Trainer:
 
         # Log predicted future frames from first example (concatenated horizontally)
         horizon_frames = predicted_images[0]  # (horizon, H, W, C)
+        # print min and max values for debugging
+        logging.debug(f"Predicted frames min: {horizon_frames.min()}, max: {horizon_frames.max()}")
         # Convert from [-1, 1] to [0, 255] uint8
-        horizon_frames = ((horizon_frames + 1) * 127.5).clip(0, 255).astype(np.uint8)
+        # horizon_frames = ((horizon_frames + 1) * 127.5).clip(0, 255).astype(np.uint8)
+        horizon_frames = (horizon_frames * 255).astype(np.uint8)
         concat_frames = np.concatenate(
             [horizon_frames[t] for t in range(horizon_frames.shape[0])], axis=1
         )
