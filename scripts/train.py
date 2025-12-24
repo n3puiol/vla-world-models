@@ -376,16 +376,21 @@ def main():
     """Main entry point."""
     init_logging()
 
-    # Data configuration
-    data_config = LeRobotDataConfig(
+    # Data configurations
+    viola_data_config = LeRobotDataConfig(
         repo_id="IPEC-COMMUNITY/viola_lerobot",
         sequence_keys=["action", "observation.images.agentview_rgb", "observation.images.eye_in_hand_rgb"],
-        norm_stats_dir="/Users/louis/real_doc/Masters/Thesis/HALlucinator/assets/IPEC-COMMUNITY/viola_lerobot",
+        norm_stats_dir="./assets/IPEC-COMMUNITY/viola_lerobot",
         obs=ObservationMapping(
             image="observation.images.agentview_rgb",
             wrist_image="observation.images.eye_in_hand_rgb",
-            prompt="task",
         )
+    )
+    hydra_data_config = LeRobotDataConfig(
+        repo_id="IPEC-COMMUNITY/stanford_hydra_dataset_lerobot",
+        sequence_keys=["action", "observation.images.image", "observation.images.wrist_image"],
+        norm_stats_dir="./assets/IPEC-COMMUNITY/stanford_hydra_dataset_lerobot",
+        obs=ObservationMapping()
     )
 
     # Model horizon = history_len + future_len
@@ -422,7 +427,8 @@ def main():
     )
 
     # Create data loader
-    train_loader = create_data_loader(data_config, loader_config, action_horizon)
+    data_configs = [viola_data_config, hydra_data_config]
+    train_loader = create_data_loader(data_configs, loader_config, action_horizon)
     logging.info(f"Created data loader with {len(train_loader.dataset)} samples")
 
     # Create trainer

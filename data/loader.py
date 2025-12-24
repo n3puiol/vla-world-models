@@ -72,7 +72,7 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
 
 
 def create_data_loader(
-    data_config: LeRobotDataConfig,
+    data_configs: list[LeRobotDataConfig],
     loader_config: DataLoaderConfig,
     action_horizon: int,
 ) -> torch.utils.data.DataLoader:
@@ -80,14 +80,18 @@ def create_data_loader(
     Create a DataLoader for the LeRobot dataset.
 
     Args:
-        data_config: Configuration for the dataset
+        data_configs: List of configurations for the datasets
         loader_config: Configuration for the DataLoader
         action_horizon: Number of timesteps in action horizon
 
     Returns:
         DataLoader ready for training
     """
-    dataset = create_lerobot_dataset(data_config, action_horizon)
+    datasets = []
+    for data_config in data_configs:
+        datasets.append(create_lerobot_dataset(data_config, action_horizon))
+
+    dataset = torch.utils.data.ConcatDataset(datasets)
 
     return torch.utils.data.DataLoader(
         dataset,
