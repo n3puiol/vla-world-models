@@ -102,16 +102,3 @@ def create_data_loader(
         drop_last=loader_config.drop_last,
         collate_fn=observation_collate_fn,
     )
-
-
-# Example config:
-# config = LeRobotDataConfig(
-#     repo_id="IPEC-COMMUNITY/viola_lerobot",
-#     sequence_keys=["action", "observation.images.agentview_rgb", "observation.images.eye_in_hand_rgb"],
-#     norm_stats_dir="/Users/louis/real_doc/Masters/Thesis/HALlucinator/assets/IPEC-COMMUNITY/viola_lerobot",
-#     obs=ObservationMapping(
-#         image="observation.images.agentview_rgb",
-#         wrist_image="observation.images.eye_in_hand_rgb",
-#         prompt="task",
-#     )
-# )
