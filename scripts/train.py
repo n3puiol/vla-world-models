@@ -332,7 +332,8 @@ class Trainer:
 
         # Log predicted future frames from first example (concatenated horizontally)
         horizon_frames = predicted_images[0]  # (horizon, H, W, C)
-        horizon_frames = (horizon_frames * 255).astype(np.uint8)
+        # Convert from [-1, 1] to [0, 255] uint8
+        horizon_frames = ((horizon_frames + 1) * 127.5).clip(0, 255).astype(np.uint8)
         concat_frames = np.concatenate(
             [horizon_frames[t] for t in range(horizon_frames.shape[0])], axis=1
         )
