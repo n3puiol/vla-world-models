@@ -4,7 +4,7 @@ from typing import Dict, List
 import torch
 from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata, LeRobotDataset
 
-from data.utils import LeRobotDataConfig, Observation, NormStats, ObservationMapping
+from .utils import LeRobotDataConfig, Observation, NormStats
 
 
 @dataclass
