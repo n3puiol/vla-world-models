@@ -107,6 +107,7 @@ class Predictor(nn.Module):
 
         Args:
             observation: Dict mapping view names to images [B, H, W, C]
+            train: Whether in training mode (apply augmentations)
 
         Returns:
             Tuple of:
