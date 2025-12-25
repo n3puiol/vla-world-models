@@ -5,6 +5,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torchvision.transforms.functional as TF
 from diffusers import AutoencoderKL
 
 from .dit import DiffusionTransformer, MultiViewVideoTransformer
@@ -76,6 +77,56 @@ class Predictor(nn.Module):
             n_layers=config.num_layers,
         ).to(config.device)
 
+    def _apply_augmentations(
+            self, images: torch.Tensor, key: str
+    ) -> torch.Tensor:
+        """Apply augmentations to images during training.
+
+        Args:
+            images: [B, H, W, C] in range [0, 1]
+            key: The observation key (used to determine augmentation type)
+
+        Returns:
+            augmented_images: [B, H, W, C] in range [0, 1]
+        """
+        b, h, w, c = images.shape
+        # Convert to NCHW for torchvision transforms
+        images = images.permute(0, 3, 1, 2)  # [B, C, H, W]
+
+        augmented = []
+        for i in range(b):
+            img = images[i]  # [C, H, W]
+
+            if "wrist" not in key:
+                # Random crop to 95% then resize back
+                crop_h, crop_w = int(h * 0.95), int(w * 0.95)
+                top = torch.randint(0, h - crop_h + 1, (1,)).item()
+                left = torch.randint(0, w - crop_w + 1, (1,)).item()
+                img = TF.crop(img, top, left, crop_h, crop_w)
+                img = TF.resize(img, [h, w], antialias=True)
+
+                # Random rotation between -5 and 5 degrees
+                angle = torch.empty(1).uniform_(-5, 5).item()
+                img = TF.rotate(img, angle)
+
+            # Color jitter
+            brightness_factor = 1.0 + torch.empty(1).uniform_(-0.3, 0.3).item()
+            contrast_factor = 1.0 + torch.empty(1).uniform_(-0.4, 0.4).item()
+            saturation_factor = 1.0 + torch.empty(1).uniform_(-0.5, 0.5).item()
+
+            img = TF.adjust_brightness(img, brightness_factor)
+            img = TF.adjust_contrast(img, contrast_factor)
+            img = TF.adjust_saturation(img, saturation_factor)
+
+            augmented.append(img)
+
+        images = torch.stack(augmented, dim=0)  # [B, C, H, W]
+        # Convert back to NHWC
+        images = images.permute(0, 2, 3, 1)  # [B, H, W, C]
+        # Clamp to valid range
+        images = torch.clamp(images, 0.0, 1.0)
+        return images
+
     def _encode_with_vae(self, images: torch.Tensor) -> torch.Tensor:
         """Encode images using the VAE encoder.
 
@@ -97,9 +148,9 @@ class Predictor(nn.Module):
         return latents
 
     def embed_inputs_multi_view(
-        self,
-        observation: Dict[str, torch.Tensor],
-        train: bool = False,
+            self,
+            observation: Dict[str, torch.Tensor],
+            train: bool = False,
     ) -> tuple[list[torch.Tensor], torch.Tensor]:
         """
         Encode all available camera views and return embeddings.
@@ -126,6 +177,11 @@ class Predictor(nn.Module):
                 continue
 
             images = observation[key]
+
+            # Apply augmentations during training
+            if train:
+                images = self._apply_augmentations(images, key)
+
             embedding = self._encode_with_vae(images)
 
             # Reshape: [B, C, H', W'] -> [B, N, C] where N = H' * W'
@@ -143,10 +199,10 @@ class Predictor(nn.Module):
         return all_embeddings, primary_embedding
 
     def compute_loss(
-        self,
-        observation: Dict[str, torch.Tensor],
-        actions: torch.Tensor,
-        train: bool = True,
+            self,
+            observation: Dict[str, torch.Tensor],
+            actions: torch.Tensor,
+            train: bool = True,
     ) -> torch.Tensor:
         """
         Compute training loss for video prediction.
@@ -159,9 +215,6 @@ class Predictor(nn.Module):
         Returns:
             loss: Scalar loss value
         """
-        # Get first view to determine batch size
-        first_view = next(iter(observation.values()))
-        bt = first_view.shape[0]
         b = actions.shape[0]
         t = self._action_horizon
 
@@ -259,10 +312,10 @@ class Predictor(nn.Module):
         return decoded
 
     def predict_future(
-        self,
-        observation: Dict[str, torch.Tensor],
-        actions: torch.Tensor,
-        decode_to_images: bool = False,
+            self,
+            observation: Dict[str, torch.Tensor],
+            actions: torch.Tensor,
+            decode_to_images: bool = False,
     ) -> torch.Tensor:
         """Predict future states using flow matching inference.
 
@@ -274,9 +327,6 @@ class Predictor(nn.Module):
         Returns:
             predictions: Either latents [B, horizon, N, C] or images [B, horizon, H, W, C]
         """
-        # Get batch size
-        first_view = next(iter(observation.values()))
-        bt = first_view.shape[0]
         b = actions.shape[0]
         t = self._action_horizon
 
@@ -297,7 +347,7 @@ class Predictor(nn.Module):
 
         if actions is not None:
             action_window = actions[
-                :, self._history_len : self._history_len + self._horizon
+                :, self._history_len: self._history_len + self._horizon
             ]
             action_features = self._action_embedder(action_window)
         else:
