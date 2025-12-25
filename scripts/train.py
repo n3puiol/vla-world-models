@@ -294,14 +294,15 @@ class Trainer:
             'lr': self.get_lr(),
         }
 
-        # Compute gradient norm
-        total_norm = 0.0
+        # Compute gradient norm and parameter norm
+        grad_norm = 0.0
+        param_norm = 0.0
         for p in self.model.get_trainable_parameters():
+            param_norm += p.data.norm(2).item() ** 2
             if p.grad is not None:
-                param_norm = p.grad.data.norm(2)
-                total_norm += param_norm.item() ** 2
-        total_norm = total_norm ** 0.5
-        metrics['grad_norm'] = total_norm
+                grad_norm += p.grad.data.norm(2).item() ** 2
+        metrics['grad_norm'] = grad_norm ** 0.5
+        metrics['param_norm'] = param_norm ** 0.5
 
         self.step += 1
 
