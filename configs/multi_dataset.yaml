@@ -29,7 +29,19 @@ datasets:
       wrist_image: observation.images.wrist_image
       action: action
       state: observation.state
-      prompt: prompt
+      prompt: task
+  - repo_id: IPEC-COMMUNITY/utaustin_mutex_lerobot
+    sequence_keys:
+      - action
+      - observation.images.image
+      - observation.images.wrist_image
+    norm_stats_dir: ./assets/IPEC-COMMUNITY/utaustin_mutex_lerobot
+    obs:
+      image: observation.images.image
+      wrist_image: observation.images.wrist_image
+      action: action
+      state: observation.state
+      prompt: task
 
 # Horizon settings
 history_len: 5
