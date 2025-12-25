@@ -8,13 +8,17 @@ def apply_augmentations(
     """Apply augmentations to images during training.
 
     Args:
-        images: [B, H, W, C] in range [0, 1]
+        images: [B, H, W, C] in range [-1, 1]
         key: The observation key (used to determine augmentation type)
 
     Returns:
-        augmented_images: [B, H, W, C] in range [0, 1]
+        augmented_images: [B, H, W, C] in range [-1, 1]
     """
     b, h, w, c = images.shape
+
+    # Convert from [-1, 1] to [0, 1] for torchvision transforms
+    images = (images + 1.0) / 2.0
+
     # Convert to NCHW for torchvision transforms
     images = images.permute(0, 3, 1, 2)  # [B, C, H, W]
 
@@ -48,6 +52,7 @@ def apply_augmentations(
     images = torch.stack(augmented, dim=0)  # [B, C, H, W]
     # Convert back to NHWC
     images = images.permute(0, 2, 3, 1)  # [B, H, W, C]
-    # Clamp to valid range
+    # Clamp to valid range [0, 1] then convert back to [-1, 1]
     images = torch.clamp(images, 0.0, 1.0)
+    images = images * 2.0 - 1.0
     return images

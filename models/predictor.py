@@ -81,14 +81,13 @@ class Predictor(nn.Module):
         """Encode images using the VAE encoder.
 
         Args:
-            images: [B, H, W, C] in range [0, 1]
+            images: [B, H, W, C] in range [-1, 1]
 
         Returns:
             latents: [B, C, H', W']
         """
-        # Convert to NCHW format and normalize to [-1, 1]
+        # Convert to NCHW format
         images = images.permute(0, 3, 1, 2)  # [B, C, H, W]
-        images = images * 2.0 - 1.0
 
         with torch.no_grad():
             posterior = self._vae.encode(images).latent_dist
@@ -252,10 +251,8 @@ class Predictor(nn.Module):
         with torch.no_grad():
             decoded = self._vae.decode(latents_flat).sample
 
-        # Convert back to NHWC and normalize to [0, 1]
+        # Convert back to NHWC
         decoded = decoded.permute(0, 2, 3, 1)
-        decoded = (decoded + 1.0) / 2.0
-        decoded = torch.clamp(decoded, 0.0, 1.0)
 
         # Reshape back to include time dimension
         decoded = decoded.reshape(b, t, *decoded.shape[1:])
