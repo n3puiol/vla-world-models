@@ -1,0 +1,548 @@
+import logging
+from pathlib import Path
+from typing import Dict, Optional
+import dataclasses
+
+import hydra
+from omegaconf import DictConfig, OmegaConf
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import DataLoader
+from torch.amp import autocast, GradScaler
+import wandb
+from tqdm import tqdm
+
+from models.predictor import Predictor, PredictorConfig
+from data import create_data_loader, DataLoaderConfig, LeRobotDataConfig, ObservationMapping
+
+
+def init_logging():
+    """Custom logging format for better readability."""
+    level_mapping = {
+        "DEBUG": "D",
+        "INFO": "I",
+        "WARNING": "W",
+        "ERROR": "E",
+        "CRITICAL": "C",
+    }
+
+    class CustomFormatter(logging.Formatter):
+        def format(self, record):
+            record.levelname = level_mapping.get(record.levelname, record.levelname)
+            return super().format(record)
+
+    formatter = CustomFormatter(
+        fmt="%(asctime)s.%(msecs)03d [%(levelname)s] %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    logger = logging.getLogger()
+    logger.setLevel(logging.INFO)
+    if logger.handlers:
+        logger.handlers[0].setFormatter(formatter)
+    else:
+        handler = logging.StreamHandler()
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+
+
+@dataclasses.dataclass
+class TrainingConfig:
+    """Configuration for training."""
+    # Model config
+    model_config: PredictorConfig = dataclasses.field(default_factory=PredictorConfig)
+
+    # Training hyperparameters
+    batch_size: int = 8
+    learning_rate: float = 1e-4
+    num_train_steps: int = 100000
+    warmup_steps: int = 1000
+    weight_decay: float = 0.01
+    gradient_clip: float = 1.0
+    use_amp: bool = True  # Automatic mixed precision
+
+    # EMA config
+    ema_decay: Optional[float] = 0.999
+
+    # Logging and checkpointing
+    log_interval: int = 100
+    save_interval: int = 5000
+    eval_interval: int = 1000
+    checkpoint_dir: str = "checkpoints"
+    exp_name: str = "predictor"
+    project_name: str = "predictor"
+
+    # WandB
+    wandb_enabled: bool = True
+
+    # Resume
+    resume: bool = False
+    resume_checkpoint: Optional[str] = None
+
+    # Optimizer
+    optimizer_type: str = "adamw"
+    adam_beta1: float = 0.9
+    adam_beta2: float = 0.999
+    adam_eps: float = 1e-8
+
+    # Scheduler
+    lr_schedule: str = "cosine"  # "cosine" or "constant"
+    min_lr: float = 1e-6
+
+    # Device
+    device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    num_workers: int = 4
+
+
+class EMA:
+    """Exponential Moving Average for model parameters."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.999):
+        self.model = model
+        self.decay = decay
+        self.shadow = {}
+        self.backup = {}
+
+        for name, param in model.named_parameters():
+            if param.requires_grad:
+                self.shadow[name] = param.data.clone()
+
+    @torch.no_grad()
+    def update(self):
+        """Update EMA parameters."""
+        for name, param in self.model.named_parameters():
+            if param.requires_grad:
+                self.shadow[name] -= (1 - self.decay) * (self.shadow[name] - param.data)
+
+    def apply_shadow(self):
+        """Apply EMA parameters to model."""
+        for name, param in self.model.named_parameters():
+            if param.requires_grad:
+                self.backup[name] = param.data.clone()
+                param.data.copy_(self.shadow[name])
+
+    def restore(self):
+        """Restore original parameters."""
+        for name, param in self.model.named_parameters():
+            if param.requires_grad:
+                param.data.copy_(self.backup[name])
+        self.backup = {}
+
+
+class Trainer:
+    """Trainer for Pi0 Predictor."""
+
+    def __init__(self, config: TrainingConfig):
+        self.config = config
+        self.device = torch.device(config.device)
+
+        # Initialize model
+        self.model = Predictor(config.model_config).to(self.device)
+
+        # Initialize optimizer
+        trainable_params = self.model.get_trainable_parameters()
+        if config.optimizer_type == "adamw":
+            self.optimizer = optim.AdamW(
+                trainable_params,
+                lr=config.learning_rate,
+                betas=(config.adam_beta1, config.adam_beta2),
+                eps=config.adam_eps,
+                weight_decay=config.weight_decay,
+            )
+        else:
+            raise ValueError(f"Unknown optimizer: {config.optimizer_type}")
+
+        # Initialize scheduler
+        if config.lr_schedule == "cosine":
+            self.scheduler = optim.lr_scheduler.CosineAnnealingLR(
+                self.optimizer,
+                T_max=config.num_train_steps - config.warmup_steps,
+                eta_min=config.min_lr,
+            )
+        else:
+            self.scheduler = None
+
+        # Initialize EMA
+        self.ema = EMA(self.model, decay=config.ema_decay) if config.ema_decay else None
+
+        # Initialize gradient scaler for mixed precision
+        self.scaler = GradScaler() if config.use_amp else None
+
+        # Training state
+        self.step = 0
+        self.epoch = 0
+
+        # Setup checkpoint directory
+        self.checkpoint_dir = Path(config.checkpoint_dir) / config.exp_name
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+    def save_checkpoint(self, step: int, is_best: bool = False):
+        """Save training checkpoint."""
+        checkpoint = {
+            'step': step,
+            'epoch': self.epoch,
+            'model_state_dict': self.model.state_dict(),
+            'optimizer_state_dict': self.optimizer.state_dict(),
+            'config': dataclasses.asdict(self.config),
+        }
+
+        if self.scheduler is not None:
+            checkpoint['scheduler_state_dict'] = self.scheduler.state_dict()
+
+        if self.ema is not None:
+            checkpoint['ema_shadow'] = self.ema.shadow
+
+        if self.scaler is not None:
+            checkpoint['scaler_state_dict'] = self.scaler.state_dict()
+
+        # Save regular checkpoint
+        checkpoint_path = self.checkpoint_dir / f"checkpoint_{step}.pt"
+        torch.save(checkpoint, checkpoint_path)
+        logging.info(f"Saved checkpoint to {checkpoint_path}")
+
+        # Save best checkpoint
+        if is_best:
+            best_path = self.checkpoint_dir / "checkpoint_best.pt"
+            torch.save(checkpoint, best_path)
+            logging.info(f"Saved best checkpoint to {best_path}")
+
+        # Save latest checkpoint
+        latest_path = self.checkpoint_dir / "checkpoint_latest.pt"
+        torch.save(checkpoint, latest_path)
+
+    def load_checkpoint(self, checkpoint_path: str):
+        """Load training checkpoint."""
+        checkpoint = torch.load(checkpoint_path, map_location=self.device)
+
+        self.model.load_state_dict(checkpoint['model_state_dict'])
+        self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        self.step = checkpoint['step']
+        self.epoch = checkpoint['epoch']
+
+        if self.scheduler is not None and 'scheduler_state_dict' in checkpoint:
+            self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+
+        if self.ema is not None and 'ema_shadow' in checkpoint:
+            self.ema.shadow = checkpoint['ema_shadow']
+
+        if self.scaler is not None and 'scaler_state_dict' in checkpoint:
+            self.scaler.load_state_dict(checkpoint['scaler_state_dict'])
+
+        logging.info(f"Loaded checkpoint from {checkpoint_path} (step {self.step})")
+
+    def get_lr(self) -> float:
+        """Get current learning rate with warmup."""
+        if self.step < self.config.warmup_steps:
+            return self.config.learning_rate * self.step / self.config.warmup_steps
+        return self.optimizer.param_groups[0]['lr']
+
+    def train_step(
+            self,
+            observation: Dict[str, torch.Tensor],
+            actions: torch.Tensor,
+    ) -> Dict[str, float]:
+        """Single training step."""
+        self.model.train()
+
+        # Apply warmup
+        if self.step < self.config.warmup_steps:
+            lr = self.get_lr()
+            for param_group in self.optimizer.param_groups:
+                param_group['lr'] = lr
+
+        # Forward pass with mixed precision
+        if self.config.use_amp:
+            with autocast(device_type=self.config.device):
+                loss = self.model.compute_loss(observation, actions, train=True)
+        else:
+            loss = self.model.compute_loss(observation, actions, train=True)
+
+        # Backward pass
+        self.optimizer.zero_grad()
+        if self.scaler is not None:
+            self.scaler.scale(loss).backward()
+            if self.config.gradient_clip > 0:
+                self.scaler.unscale_(self.optimizer)
+                torch.nn.utils.clip_grad_norm_(
+                    self.model.get_trainable_parameters(),
+                    self.config.gradient_clip
+                )
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+        else:
+            loss.backward()
+            if self.config.gradient_clip > 0:
+                torch.nn.utils.clip_grad_norm_(
+                    self.model.get_trainable_parameters(),
+                    self.config.gradient_clip
+                )
+            self.optimizer.step()
+
+        # Update EMA
+        if self.ema is not None:
+            self.ema.update()
+
+        # Update scheduler
+        if self.scheduler is not None and self.step >= self.config.warmup_steps:
+            self.scheduler.step()
+
+        # Compute metrics
+        metrics = {
+            'loss': loss.item(),
+            'lr': self.get_lr(),
+        }
+
+        # Compute gradient norm and parameter norm
+        grad_norm = 0.0
+        param_norm = 0.0
+        for p in self.model.get_trainable_parameters():
+            param_norm += p.data.norm(2).item() ** 2
+            if p.grad is not None:
+                grad_norm += p.grad.data.norm(2).item() ** 2
+        metrics['grad_norm'] = grad_norm ** 0.5
+        metrics['param_norm'] = param_norm ** 0.5
+
+        self.step += 1
+
+        return metrics
+
+    @torch.no_grad()
+    def _log_predictions(
+            self,
+            observation: Dict[str, torch.Tensor],
+            actions: torch.Tensor,
+            step: int,
+    ) -> None:
+        """Log predicted future images to wandb."""
+        self.model.eval()
+
+        # Predict future frames
+        predicted_images = self.model.predict_future(
+            observation,
+            actions,
+            decode_to_images=True,
+        )
+
+        # predicted_images shape: (B, horizon, H, W, C)
+        predicted_images = predicted_images.cpu().numpy()
+
+        images_to_log = []
+
+        # Log predicted future frames from first example (concatenated horizontally)
+        horizon_frames = predicted_images[0]  # (horizon, H, W, C)
+        # Convert from [-1, 1] to [0, 255] uint8
+        horizon_frames = ((horizon_frames + 1) * 127.5).clip(0, 255).astype(np.uint8)
+        concat_frames = np.concatenate(
+            [horizon_frames[t] for t in range(horizon_frames.shape[0])], axis=1
+        )
+        images_to_log.append(
+            wandb.Image(concat_frames, caption=f"Step {step}: Predicted future frames")
+        )
+
+        # Log input camera views from first example
+        input_views = []
+        for view_name, view_tensor in observation.items():
+            # view_tensor is [B*T, H, W, C], take first frame
+            view_img = view_tensor[0].cpu().numpy()
+            # Convert from [-1, 1] to [0, 255] uint8
+            view_img = ((view_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
+            input_views.append(view_img)
+        concat_input = np.concatenate(input_views, axis=1)
+        images_to_log.append(
+            wandb.Image(concat_input, caption=f"Step {step}: Input camera views")
+        )
+
+        wandb.log({"predicted_future_images": images_to_log}, step=step)
+
+        self.model.train()
+
+    def train(self, train_loader: DataLoader):
+        """Main training loop."""
+        logging.info(f"Starting training from step {self.step}")
+
+        # Initialize WandB
+        if self.config.wandb_enabled and self.step == 0:
+            wandb.init(
+                project=self.config.project_name,
+                name=self.config.exp_name,
+                config=dataclasses.asdict(self.config),
+            )
+            # Save wandb ID
+            (self.checkpoint_dir / "wandb_id.txt").write_text(wandb.run.id)
+
+            # Sanity check: log images from first batch
+            first_batch = next(iter(train_loader))
+            obs = first_batch['observation']
+            # Images are [B*T, H, W, C] in range [-1, 1]
+            num_samples = min(5, obs['image'].shape[0])
+            images_to_log = []
+            for i in range(num_samples):
+                # Concatenate all camera views horizontally
+                views = [obs[key][i].numpy() for key in obs.keys()]
+                concat_img = np.concatenate(views, axis=1)
+                # Convert from [-1, 1] to [0, 255] uint8
+                concat_img = ((concat_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
+                images_to_log.append(wandb.Image(concat_img))
+            wandb.log({"camera_views": images_to_log}, step=0)
+            logging.info(f"Logged {num_samples} sanity check images to wandb")
+
+        pbar = tqdm(
+            total=self.config.num_train_steps,
+            initial=self.step,
+            desc="Training",
+        )
+
+        accumulated_metrics = {}
+        while self.step < self.config.num_train_steps:
+            for batch in train_loader:
+                # Move batch to device
+                observation = {k: v.to(self.device) for k, v in batch['observation'].items()}
+                actions = batch['actions'].to(self.device)
+
+                # Training step
+                metrics = self.train_step(observation, actions)
+
+                # Accumulate metrics
+                for k, v in metrics.items():
+                    if k not in accumulated_metrics:
+                        accumulated_metrics[k] = []
+                    accumulated_metrics[k].append(v)
+
+                # Logging
+                if self.step % self.config.log_interval == 0:
+                    avg_metrics = {
+                        k: sum(v) / len(v) for k, v in accumulated_metrics.items()
+                    }
+                    log_str = ", ".join(f"{k}={v:.4f}" for k, v in avg_metrics.items())
+                    pbar.write(f"Step {self.step}: {log_str}")
+
+                    if self.config.wandb_enabled:
+                        wandb.log(avg_metrics, step=self.step)
+
+                    accumulated_metrics = {}
+
+                # Checkpointing
+                if self.step % self.config.save_interval == 0 and self.step > 0:
+                    self.save_checkpoint(self.step)
+
+                # Log predicted future images
+                if self.config.wandb_enabled and self.step % self.config.eval_interval == 0 and self.step > 0:
+                    self._log_predictions(observation, actions, self.step)
+
+                # Update progress bar
+                pbar.update(1)
+
+                if self.step >= self.config.num_train_steps:
+                    break
+
+            self.epoch += 1
+
+        # Final checkpoint
+        self.save_checkpoint(self.step, is_best=True)
+        logging.info("Training completed!")
+        pbar.close()
+
+
+@hydra.main(version_base=None, config_path="../configs", config_name="config")
+def main(cfg: DictConfig) -> None:
+    """Main entry point."""
+    init_logging()
+
+    # Log the config
+    logging.info(f"Configuration:\n{OmegaConf.to_yaml(cfg)}")
+
+    # Extract horizon settings
+    history_len = cfg.history_len
+    future_len = cfg.future_len
+    action_horizon = history_len + future_len
+
+    # Create data configurations from hydra config (supports multiple datasets)
+    data_configs = []
+    for ds_cfg in cfg.datasets:
+        data_config = LeRobotDataConfig(
+            repo_id=ds_cfg.repo_id,
+            sequence_keys=list(ds_cfg.sequence_keys),
+            norm_stats_dir=ds_cfg.norm_stats_dir,
+            obs=ObservationMapping(
+                image=ds_cfg.obs.image,
+                wrist_image=ds_cfg.obs.wrist_image,
+                action=ds_cfg.obs.action,
+                state=ds_cfg.obs.state,
+                prompt=ds_cfg.obs.prompt,
+            )
+        )
+        data_configs.append(data_config)
+        logging.info(f"Added dataset: {ds_cfg.repo_id}")
+
+    # Create model config from hydra config
+    model_config = PredictorConfig(
+        in_channel=cfg.model.in_channel,
+        hidden_size=cfg.model.hidden_size,
+        num_heads=cfg.model.num_heads,
+        num_layers=cfg.model.num_layers,
+        video_depth=cfg.model.video_depth,
+        horizon=future_len,
+        history_len=history_len,
+        num_denoise_steps=cfg.model.num_denoise_steps,
+        num_cross_view_layers=cfg.model.num_cross_view_layers,
+    )
+
+    # Create training config from hydra config
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    config = TrainingConfig(
+        model_config=model_config,
+        batch_size=cfg.training.batch_size,
+        learning_rate=cfg.training.learning_rate,
+        num_train_steps=cfg.training.num_train_steps,
+        warmup_steps=cfg.training.warmup_steps,
+        weight_decay=cfg.training.weight_decay,
+        gradient_clip=cfg.training.gradient_clip,
+        use_amp=cfg.training.use_amp,
+        ema_decay=cfg.training.ema_decay,
+        log_interval=cfg.training.log_interval,
+        save_interval=cfg.training.save_interval,
+        eval_interval=cfg.training.eval_interval,
+        checkpoint_dir=cfg.training.checkpoint_dir,
+        exp_name=cfg.exp_name,
+        project_name=cfg.project_name,
+        wandb_enabled=cfg.training.wandb_enabled,
+        resume=cfg.training.resume,
+        resume_checkpoint=cfg.training.resume_checkpoint,
+        optimizer_type=cfg.training.optimizer_type,
+        adam_beta1=cfg.training.adam_beta1,
+        adam_beta2=cfg.training.adam_beta2,
+        adam_eps=cfg.training.adam_eps,
+        lr_schedule=cfg.training.lr_schedule,
+        min_lr=cfg.training.min_lr,
+        device=device,
+        num_workers=cfg.training.num_workers,
+    )
+
+    # DataLoader configuration
+    loader_config = DataLoaderConfig(
+        batch_size=config.batch_size,
+        num_workers=config.num_workers,
+        shuffle=cfg.training.shuffle,
+        pin_memory=cfg.training.pin_memory,
+        drop_last=cfg.training.drop_last,
+    )
+
+    # Create data loader (supports multiple datasets via ConcatDataset)
+    train_loader = create_data_loader(data_configs, loader_config, action_horizon)
+    logging.info(f"Created data loader with {len(train_loader.dataset)} samples from {len(data_configs)} dataset(s)")
+
+    # Create trainer
+    trainer = Trainer(config)
+
+    # Resume if needed
+    if config.resume and config.resume_checkpoint:
+        trainer.load_checkpoint(config.resume_checkpoint)
+
+    # Start training
+    trainer.train(train_loader)
+
+
+if __name__ == "__main__":
+    main()

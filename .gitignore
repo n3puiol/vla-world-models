@@ -2,3 +2,18 @@ outputs
 outputs.zip
 artifacts
 wandb
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# uv / venv
+.venv/
+.python-version
+
+checkpoints/
+
+.idea/
