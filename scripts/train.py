@@ -15,7 +15,7 @@ import wandb
 from tqdm import tqdm
 
 from models.predictor import Predictor, PredictorConfig
-from datasets import create_data_loader, DataLoaderConfig, LeRobotDataConfig, ObservationMapping
+from data import create_data_loader, DataLoaderConfig, LeRobotDataConfig, ObservationMapping
 
 
 def init_logging():
