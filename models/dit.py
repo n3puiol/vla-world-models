@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 
 def sinusoidal_embedding(
-    t: torch.Tensor, dim: int, max_period: float = 10_000.0
+        t: torch.Tensor, dim: int, max_period: float = 10_000.0
 ) -> torch.Tensor:
     """Generate sinusoidal embeddings for timesteps."""
     half = dim // 2
@@ -50,7 +50,7 @@ def get_2d_sincos_pos_embed(embed_dim: int, grid: Tuple[int, int], device: torch
 
 
 def make_block_causal_mask_with_spatial(
-    T: int, N: int, num_history: int, device: torch.device
+        T: int, N: int, num_history: int, device: torch.device
 ) -> torch.Tensor:
     """
     Creates a mask for Cross-Attention with explicit spatial dimension handling.
@@ -134,11 +134,11 @@ class TimestepEmbedder(nn.Module):
 
 class TransformerBlock(nn.Module):
     def __init__(
-        self,
-        dim: int,
-        num_heads: int,
-        mlp_ratio: float = 2.0,
-        dropout: float = 0.0,
+            self,
+            dim: int,
+            num_heads: int,
+            mlp_ratio: float = 2.0,
+            dropout: float = 0.0,
     ):
         super().__init__()
         self.norm1 = nn.LayerNorm(dim, eps=1e-6)
@@ -171,12 +171,12 @@ class MultiViewVideoTransformer(nn.Module):
     """Video Transformer that handles multiple camera views with cross-attention."""
 
     def __init__(
-        self,
-        in_channel: int,
-        dim: int,
-        depth: int = 8,
-        num_heads: int = 8,
-        num_cross_attn_layers: int = 2,
+            self,
+            in_channel: int,
+            dim: int,
+            depth: int = 8,
+            num_heads: int = 8,
+            num_cross_attn_layers: int = 2,
     ):
         super().__init__()
         self.token = nn.Parameter(torch.zeros(1, 1, dim))
@@ -304,10 +304,10 @@ class CrossAttention(nn.Module):
         )
 
     def forward(
-        self,
-        x_q: torch.Tensor,
-        x_kv: torch.Tensor,
-        mask: Optional[torch.Tensor] = None,
+            self,
+            x_q: torch.Tensor,
+            x_kv: torch.Tensor,
+            mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # PyTorch MultiheadAttention expects mask where True means masked
         # Convert our mask (True=allowed) to their format (True=masked)
@@ -349,13 +349,13 @@ class DiTBlock(nn.Module):
         self.mod = AdaLNModulator(hidden_size)
 
     def forward(
-        self,
-        x: torch.Tensor,
-        t_fea: torch.Tensor,
-        context_fea: torch.Tensor,
-        shape: Tuple[int, int, int, int],
-        block_type: str,
-        context_mask: Optional[torch.Tensor] = None,
+            self,
+            x: torch.Tensor,
+            t_fea: torch.Tensor,
+            context_fea: torch.Tensor,
+            shape: Tuple[int, int, int, int],
+            block_type: str,
+            context_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         B, T, N, _ = shape
 
@@ -436,11 +436,11 @@ class DiffusionTransformer(nn.Module):
         nn.init.zeros_(self.final_linear.bias)
 
     def forward(
-        self,
-        x_noisy: torch.Tensor,
-        history_features: torch.Tensor,
-        timestep: torch.Tensor,
-        action_tokens: Optional[torch.Tensor] = None,
+            self,
+            x_noisy: torch.Tensor,
+            history_features: torch.Tensor,
+            timestep: torch.Tensor,
+            action_tokens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         B, T, N, C = x_noisy.shape
 

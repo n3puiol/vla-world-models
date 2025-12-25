@@ -6,10 +6,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+
 @dataclasses.dataclass
 class NormStat:
     mean: np.ndarray
     std: np.ndarray
+
 
 @dataclasses.dataclass
 class NormStats:

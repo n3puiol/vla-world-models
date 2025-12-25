@@ -240,9 +240,9 @@ class Trainer:
         return self.optimizer.param_groups[0]['lr']
 
     def train_step(
-        self,
-        observation: Dict[str, torch.Tensor],
-        actions: torch.Tensor,
+            self,
+            observation: Dict[str, torch.Tensor],
+            actions: torch.Tensor,
     ) -> Dict[str, float]:
         """Single training step."""
         self.model.train()
@@ -310,10 +310,10 @@ class Trainer:
 
     @torch.no_grad()
     def _log_predictions(
-        self,
-        observation: Dict[str, torch.Tensor],
-        actions: torch.Tensor,
-        step: int,
+            self,
+            observation: Dict[str, torch.Tensor],
+            actions: torch.Tensor,
+            step: int,
     ) -> None:
         """Log predicted future images to wandb."""
         self.model.eval()
@@ -332,10 +332,6 @@ class Trainer:
 
         # Log predicted future frames from first example (concatenated horizontally)
         horizon_frames = predicted_images[0]  # (horizon, H, W, C)
-        # print min and max values for debugging
-        logging.debug(f"Predicted frames min: {horizon_frames.min()}, max: {horizon_frames.max()}")
-        # Convert from [-1, 1] to [0, 255] uint8
-        # horizon_frames = ((horizon_frames + 1) * 127.5).clip(0, 255).astype(np.uint8)
         horizon_frames = (horizon_frames * 255).astype(np.uint8)
         concat_frames = np.concatenate(
             [horizon_frames[t] for t in range(horizon_frames.shape[0])], axis=1

@@ -43,6 +43,7 @@ def create_lerobot_dataset(data_config: LeRobotDataConfig, action_horizon: int) 
 
     return LeRobotTransformed(dataset, data_config, norm_stats)
 
+
 def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
     """
     Collate function for batching Observation dataclass instances.
@@ -72,9 +73,9 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
 
 
 def create_data_loader(
-    data_configs: list[LeRobotDataConfig],
-    loader_config: DataLoaderConfig,
-    action_horizon: int,
+        data_configs: list[LeRobotDataConfig],
+        loader_config: DataLoaderConfig,
+        action_horizon: int,
 ) -> torch.utils.data.DataLoader:
     """
     Create a DataLoader for the LeRobot dataset.
