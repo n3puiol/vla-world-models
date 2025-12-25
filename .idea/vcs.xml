@@ -3,7 +3,5 @@
   <component name="VcsDirectoryMappings">
     <mapping directory="" vcs="Git" />
     <mapping directory="$PROJECT_DIR$" vcs="Git" />
-    <mapping directory="$PROJECT_DIR$/lerobot" vcs="Git" />
-    <mapping directory="$PROJECT_DIR$/vjepa2" vcs="Git" />
   </component>
 </project>
