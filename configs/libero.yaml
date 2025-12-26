@@ -1,0 +1,35 @@
+defaults:
+  - model: default
+  - training: finetune
+  - _self_
+
+# Multiple datasets (concatenated)
+datasets:
+  - repo_id: IPEC-COMMUNITY/libero_90_no_noops_lerobot
+    sequence_keys:
+      - action
+      - observation.images.image
+      - observation.images.wrist_image
+    norm_stats_dir: ./assets/IPEC-COMMUNITY/libero_90_no_noops_lerobot
+    obs:
+      image: observation.images.image
+      wrist_image: observation.images.wrist_image
+      action: action
+      state: observation.state
+      prompt: task
+
+# Horizon settings
+history_len: 5
+future_len: 5
+
+# Experiment settings
+exp_name: predictor_libero_finetune_${model.hidden_size}_${training.batch_size}
+project_name: hallucinator
+
+# Hydra settings
+hydra:
+  run:
+    dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}
+  sweep:
+    dir: multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}
+    subdir: ${hydra.job.num}

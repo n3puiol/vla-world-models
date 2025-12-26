@@ -32,6 +32,11 @@ uv run python scripts/train.py training.batch_size=16 model.hidden_size=512
 uv run python scripts/train.py --config-name=multi_dataset model=small
 ```
 
+### Finetuning from a checkpoint
+```bash
+uv run python scripts/train.py --config-name=libero training.resume_checkpoint="path/to/checkpoint.pt"
+```
+
 ## Habròk setup
 There are issues with uv in Habròk clusters, so to run the code there, please follow these steps:
 
