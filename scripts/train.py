@@ -482,11 +482,11 @@ def main(cfg: DictConfig) -> None:
         hidden_size=cfg.model.hidden_size,
         num_heads=cfg.model.num_heads,
         num_layers=cfg.model.num_layers,
-        video_depth=cfg.model.video_depth,
         horizon=future_len,
         history_len=history_len,
         num_denoise_steps=cfg.model.num_denoise_steps,
-        num_cross_view_layers=cfg.model.num_cross_view_layers,
+        vjepa_repo=cfg.model.vjepa_repo,
+        vjepa_dim=cfg.model.vjepa_dim,
     )
 
     # Create training config from hydra config

@@ -3,6 +3,8 @@ in_channel: 4
 hidden_size: 256
 num_heads: 4
 num_layers: 6
-video_depth: 4
 num_denoise_steps: 8
-num_cross_view_layers: 1
+
+# VJEPA2 configuration (using same model, different hidden projection)
+vjepa_repo: "facebook/vjepa2-vitl-fpc64-256"
+vjepa_dim: 1024
