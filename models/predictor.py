@@ -29,6 +29,7 @@ class PredictorConfig:
     vjepa_dim: int = 1024  # Output dim of VJEPA2 ViT-L
 
     action_dim: int = 7
+    state_dim: int = 14  # Robot proprioception dimension (joint positions + gripper)
     action_horizon: int = 10
     max_token_len: int = 100
 
@@ -123,7 +124,19 @@ class Predictor(nn.Module):
         ]).to(config.device)
 
         # Action embedder
-        self._action_embedder = nn.Linear(config.action_dim, config.hidden_size).to(config.device)
+        # self._action_embedder = nn.Linear(config.action_dim, config.hidden_size).to(config.device)
+        self._action_embedder = nn.Sequential(
+            nn.Linear(config.action_dim, config.hidden_size),
+            nn.SiLU(),
+            nn.Linear(config.hidden_size, config.hidden_size),
+        ).to(config.device)
+
+        # State embedder - embeds robot proprioception as a conditioning token
+        self._state_embedder = nn.Sequential(
+            nn.Linear(config.state_dim, config.hidden_size),
+            nn.SiLU(),
+            nn.Linear(config.hidden_size, config.hidden_size),
+        ).to(config.device)
 
         # Diffusion transformer
         self._diffusion_transformer = DiffusionTransformer(
@@ -260,6 +273,7 @@ class Predictor(nn.Module):
             self,
             observation: Dict[str, torch.Tensor],
             actions: torch.Tensor,
+            state: torch.Tensor = None,
             train: bool = True,
     ) -> torch.Tensor:
         """
@@ -268,6 +282,7 @@ class Predictor(nn.Module):
         Args:
             observation: Dict mapping view names to images [B*T, H, W, C]
             actions: Action sequence [B, T, action_dim]
+            state: Robot proprioception state [B, state_dim]
             train: Whether in training mode
 
         Returns:
@@ -288,6 +303,12 @@ class Predictor(nn.Module):
         else:
             action_features = None
 
+        # State features - embed as a single token [B, 1, hidden_size]
+        if state is not None:
+            state_features = self._state_embedder(state).unsqueeze(1)  # [B, 1, hidden_size]
+        else:
+            state_features = None
+
         # Generate noise and timesteps
         noise = torch.randn_like(future)
         timestep = torch.rand(b, device=future.device) * 0.96 + 0.02
@@ -301,6 +322,7 @@ class Predictor(nn.Module):
             x_noisy=x_t,
             history_features=history_features,
             action_tokens=action_features,
+            state_tokens=state_features,
             timestep=timestep,
         )
 
@@ -343,6 +365,7 @@ class Predictor(nn.Module):
             self,
             observation: Dict[str, torch.Tensor],
             actions: torch.Tensor,
+            state: torch.Tensor = None,
             decode_to_images: bool = False,
     ) -> torch.Tensor:
         """Predict future states using flow matching inference.
@@ -350,6 +373,7 @@ class Predictor(nn.Module):
         Args:
             observation: Dict mapping view names to images [B*T, H, W, C]
             actions: Action sequence [B, T, action_dim]
+            state: Robot proprioception state [B, state_dim]
             decode_to_images: Whether to decode latents to images
 
         Returns:
@@ -369,6 +393,12 @@ class Predictor(nn.Module):
         else:
             action_features = None
 
+        # State features - embed as a single token [B, 1, hidden_size]
+        if state is not None:
+            state_features = self._state_embedder(state).unsqueeze(1)  # [B, 1, hidden_size]
+        else:
+            state_features = None
+
         # Initialize with noise
         x_t = torch.randn(b, self._horizon, n_vae, c, device=vae_latents.device)
 
@@ -387,6 +417,7 @@ class Predictor(nn.Module):
                     x_noisy=x_t,
                     history_features=history_features,
                     action_tokens=action_features,
+                    state_tokens=state_features,
                     timestep=t_batch,
                 )
                 x_pred = x_t + k1 * step_size
@@ -395,6 +426,7 @@ class Predictor(nn.Module):
                     x_noisy=x_pred,
                     history_features=history_features,
                     action_tokens=action_features,
+                    state_tokens=state_features,
                     timestep=t_next_batch,
                 )
                 x_t = x_t + (k1 + k2) * (step_size / 2.0)
@@ -405,6 +437,7 @@ class Predictor(nn.Module):
                     x_noisy=x_t,
                     history_features=history_features,
                     action_tokens=action_features,
+                    state_tokens=state_features,
                     timestep=t_batch,
                 )
                 x_t = x_t + v_pred * step_size

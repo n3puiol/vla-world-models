@@ -242,6 +242,7 @@ class Trainer:
             self,
             observation: Dict[str, torch.Tensor],
             actions: torch.Tensor,
+            state: torch.Tensor = None,
     ) -> Dict[str, float]:
         """Single training step."""
         self.model.train()
@@ -255,9 +256,9 @@ class Trainer:
         # Forward pass with mixed precision
         if self.config.use_amp:
             with autocast(device_type=self.config.device):
-                loss = self.model.compute_loss(observation, actions, train=True)
+                loss = self.model.compute_loss(observation, actions, state=state, train=True)
         else:
-            loss = self.model.compute_loss(observation, actions, train=True)
+            loss = self.model.compute_loss(observation, actions, state=state, train=True)
 
         # Backward pass
         self.optimizer.zero_grad()
@@ -400,9 +401,10 @@ class Trainer:
                 # Move batch to device
                 observation = {k: v.to(self.device) for k, v in batch['observation'].items()}
                 actions = batch['actions'].to(self.device)
+                state = batch['state'].to(self.device) if 'state' in batch else None
 
                 # Training step
-                metrics = self.train_step(observation, actions)
+                metrics = self.train_step(observation, actions, state=state)
 
                 # Accumulate metrics
                 for k, v in metrics.items():
@@ -487,6 +489,7 @@ def main(cfg: DictConfig) -> None:
         num_denoise_steps=cfg.model.num_denoise_steps,
         vjepa_repo=cfg.model.vjepa_repo,
         vjepa_dim=cfg.model.vjepa_dim,
+        state_dim=cfg.model.get('state_dim', 14),  # Robot state dimension
     )
 
     # Create training config from hydra config

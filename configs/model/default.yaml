@@ -8,3 +8,6 @@ num_denoise_steps: 12
 # VJEPA2 configuration
 vjepa_repo: "facebook/vjepa2-vitl-fpc64-256"
 vjepa_dim: 1024
+
+# Robot state dimension (proprioception: joint positions + gripper)
+state_dim: 14
