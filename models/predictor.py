@@ -29,7 +29,7 @@ class PredictorConfig:
     vjepa_dim: int = 1024  # Output dim of VJEPA2 ViT-L
 
     action_dim: int = 7
-    state_dim: int = 14  # Robot proprioception dimension (joint positions + gripper)
+    state_dim: int = 8
     action_horizon: int = 10
     max_token_len: int = 100
 
@@ -138,22 +138,12 @@ class Predictor(nn.Module):
             nn.Linear(config.hidden_size, config.hidden_size),
         ).to(config.device)
 
-        # Diffusion transformer
+        # Diffusion transformer for VAE latent space
         self._diffusion_transformer = DiffusionTransformer(
             in_channel=config.in_channel,
             hidden_size=config.hidden_size,
             num_heads=config.num_heads,
             n_layers=config.num_layers,
-        ).to(config.device)
-
-        # VAE-to-VJEPA projection: maps predicted VAE latents to VJEPA feature space
-        # This allows gradient flow for the vjepa_loss without going through frozen decoders
-        self._vae_to_vjepa_proj = nn.Sequential(
-            nn.Linear(config.in_channel, config.hidden_size),
-            nn.SiLU(),
-            nn.Linear(config.hidden_size, config.hidden_size),
-            nn.SiLU(),
-            nn.Linear(config.hidden_size, config.vjepa_dim),
         ).to(config.device)
 
     def _encode_with_vae(self, images: torch.Tensor) -> torch.Tensor:
@@ -235,7 +225,7 @@ class Predictor(nn.Module):
             self,
             observation: Dict[str, torch.Tensor],
             train: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
         """
         Encode observations using VAE and VJEPA2, then fuse with cross-attention.
 
@@ -246,7 +236,7 @@ class Predictor(nn.Module):
         Returns:
             Tuple of:
                 - fused_history_features: [B, history_len * N_vae, hidden_size]
-                - primary_embedding: [B, T, N_vae, in_channel] for all timesteps
+                - vae_latents: [B, T, N_vae, in_channel] for all timesteps
                 - n_vae: Number of VAE spatial tokens
         """
         # Get primary view images
@@ -269,17 +259,15 @@ class Predictor(nn.Module):
         # Get history frames for VJEPA2
         images = primary_images.reshape(b, t, *primary_images.shape[1:])
         history_images = images[:, :self._history_len]  # [B, history_len, H, W, C]
-        future_images = images[:, self._history_len:]  # [B, future_len, H, W, C]
 
         # Encode history with VJEPA2
         vjepa_history = self._encode_with_vjepa(history_images)  # [B, N_vjepa, vjepa_dim]
-        vjepa_future = self._encode_with_vjepa(future_images)  # [B, N_vjepa, vjepa_dim]
 
         # Fuse VAE history features with VJEPA2 features
         vae_history = vae_latents[:, :self._history_len]  # [B, history_len, N_vae, C]
         fused_history = self._fuse_vae_vjepa(vae_history, vjepa_history)
 
-        return fused_history, vae_latents, vjepa_future, n_vae
+        return fused_history, vae_latents, n_vae
 
     def compute_loss(
             self,
@@ -287,9 +275,9 @@ class Predictor(nn.Module):
             actions: torch.Tensor,
             state: torch.Tensor = None,
             train: bool = True,
-    ) -> Dict[str, torch.Tensor]:
+    ) -> torch.Tensor:
         """
-        Compute training loss for video prediction.
+        Compute training loss for video prediction (VAE flow matching).
 
         Args:
             observation: Dict mapping view names to images [B*T, H, W, C]
@@ -298,12 +286,12 @@ class Predictor(nn.Module):
             train: Whether in training mode
 
         Returns:
-            Dict with 'loss' (combined), 'vae_loss', and 'vjepa_loss'
+            loss: Scalar loss value
         """
         b = actions.shape[0]
 
         # Encode with VAE + VJEPA2 fusion
-        history_features, vae_latents, vjepa_future, n_vae = self.embed_inputs(observation, train=train)
+        history_features, vae_latents, n_vae = self.embed_inputs(observation, train=train)
 
         # Future VAE latents (target for prediction)
         future = vae_latents[:, self._history_len:]  # [B, horizon, N_vae, C]
@@ -338,31 +326,8 @@ class Predictor(nn.Module):
             timestep=timestep,
         )
 
-        vae_loss = F.mse_loss(v_pred, target_velocity)
-
-        # VJEPA loss: project predicted VAE latents to VJEPA space
-        # Reconstruct predicted x_1 from x_t and v_pred: x_1 = x_t + (1-t) * v
-        x_1_pred = x_t + (1 - t_expanded) * v_pred  # [B, horizon, N_vae, C]
-
-        # Project predicted VAE latents to VJEPA feature space
-        # Flatten spatial dims, project, then pool to match VJEPA output shape
-        b, horizon, n_vae, c = x_1_pred.shape
-        x_1_flat = x_1_pred.reshape(b, horizon * n_vae, c)  # [B, horizon*N_vae, C]
-        vjepa_pred = self._vae_to_vjepa_proj(x_1_flat)  # [B, horizon*N_vae, vjepa_dim]
-
-        # Pool to get [B, vjepa_dim] and compare with pooled future VJEPA features
-        vjepa_pred_pooled = vjepa_pred.mean(dim=1)  # [B, vjepa_dim]
-        vjepa_future_pooled = vjepa_future.mean(dim=1)  # [B, vjepa_dim]
-
-        vjepa_loss = F.mse_loss(vjepa_pred_pooled, vjepa_future_pooled)
-
-        loss = vae_loss + vjepa_loss
-
-        return {
-            'loss': loss,
-            'vae_loss': vae_loss,
-            'vjepa_loss': vjepa_loss,
-        }
+        loss = F.mse_loss(v_pred, target_velocity)
+        return loss
 
     def _decode_with_vae(self, latents: torch.Tensor) -> torch.Tensor:
         """Decode latents back to images using the VAE decoder.
@@ -417,7 +382,7 @@ class Predictor(nn.Module):
         b = actions.shape[0]
 
         # Encode with VAE + VJEPA2 fusion
-        history_features, vae_latents, vjepa_future, n_vae = self.embed_inputs(observation, train=False)
+        history_features, vae_latents, n_vae = self.embed_inputs(observation, train=False)
 
         c = self.config.in_channel
 
