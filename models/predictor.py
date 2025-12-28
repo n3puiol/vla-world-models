@@ -27,6 +27,7 @@ class PredictorConfig:
     # VJEPA2 config
     vjepa_repo: str = "facebook/vjepa2-vitl-fpc64-256"
     vjepa_dim: int = 1024  # Output dim of VJEPA2 ViT-L
+    num_fusion_layers: int = 4  # Number of VAE-VJEPA cross-attention layers
 
     action_dim: int = 7
     state_dim: int = 8
@@ -120,11 +121,10 @@ class Predictor(nn.Module):
         # Cross-attention layers for fusing VAE and VJEPA2 features
         self._vae_vjepa_cross_attn = nn.ModuleList([
             VAEVJEPACrossAttention(config.hidden_size, config.num_heads)
-            for _ in range(2)
+            for _ in range(config.num_fusion_layers)
         ]).to(config.device)
 
         # Action embedder
-        # self._action_embedder = nn.Linear(config.action_dim, config.hidden_size).to(config.device)
         self._action_embedder = nn.Sequential(
             nn.Linear(config.action_dim, config.hidden_size),
             nn.SiLU(),
