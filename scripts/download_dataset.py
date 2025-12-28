@@ -22,6 +22,7 @@ def download_dataset(repo_id: str) -> bool:
         print(f"An unexpected error occurred: {e}")
         return False
 
+
 if __name__ == "__main__":
     import argparse
 
