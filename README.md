@@ -37,6 +37,13 @@ uv run python scripts/train.py --config-name=multi_dataset model=small
 uv run python scripts/train.py --config-name=libero training.resume_checkpoint="path/to/checkpoint.pt"
 ```
 
+### Downloading and preparing a dataset
+```bash
+uv run python scripts/download_dataset.py --repo-id=your_dataset_repo_id
+uv run python -m lerobot.datasets.v30.convert_dataset_v21_to_v30 --repo-id=your_dataset_repo_id
+uv run python scripts/compute_norm_stats.py --repo-id=your_dataset_repo_id --output-dir=path/to/save/stats
+```
+
 ## Habròk setup
 There are issues with uv in Habròk clusters, so to run the code there, please follow these steps:
 
