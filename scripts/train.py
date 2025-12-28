@@ -489,7 +489,7 @@ def main(cfg: DictConfig) -> None:
         num_denoise_steps=cfg.model.num_denoise_steps,
         vjepa_repo=cfg.model.vjepa_repo,
         vjepa_dim=cfg.model.vjepa_dim,
-        state_dim=cfg.model.get('state_dim', 14),  # Robot state dimension
+        state_dim=cfg.model.get('state_dim', 8),  # Robot state dimension
     )
 
     # Create training config from hydra config
