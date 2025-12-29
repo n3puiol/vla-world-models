@@ -30,7 +30,7 @@ DATASETS=(
 for repo_id in "${DATASETS[@]}"; do
     echo "Processing dataset: $repo_id"
     conda activate pipredictor
-    python scripts/download_datasets.py --repo-id="$repo_id"
+    python scripts/download_dataset.py --repo-id="$repo_id"
     conda activate hallucinator
     python -m lerobot.datasets.v30.convert_dataset_v21_to_v30 --repo-id="$repo_id" --push-to-hub=false
     python scripts/compute_norm_stats.py --repo-id="$repo_id" --output-dir="./assets/$repo_id"

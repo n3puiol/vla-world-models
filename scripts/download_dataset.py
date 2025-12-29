@@ -1,4 +1,5 @@
 import requests
+import time
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 
@@ -15,7 +16,6 @@ def download_dataset(repo_id: str) -> bool:
     except requests.exceptions.HTTPError as e:
         print(f"Error downloading dataset: {e}")
         print("Waiting for 5 minutes before retrying...")
-        import time
         time.sleep(300)
         return download_dataset(repo_id)
     except Exception as e:
