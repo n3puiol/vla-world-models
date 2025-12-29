@@ -88,7 +88,7 @@ class NormStats:
 @dataclasses.dataclass
 class ObservationMapping:
     image: str = "observation.images.image"
-    wrist_image: str = "observation.images.wrist_image"
+    # wrist_image: str = "observation.images.wrist_image"
     action: str = "action"
     state: str = "observation.state"
     prompt: str = "task"
@@ -105,7 +105,7 @@ class LeRobotDataConfig:
 @dataclasses.dataclass
 class Observation:
     image: torch.Tensor  # [t, h, w, c], float32, [-1, 1], 224x224 (batched: [b, t, h, w, c])
-    wrist_image: torch.Tensor  # [t, h, w, c], float32, [-1, 1], 224x224 (batched: [b, t, h, w, c])
+    # wrist_image: torch.Tensor  # [t, h, w, c], float32, [-1, 1], 224x224 (batched: [b, t, h, w, c])
     action: torch.Tensor  # [t, a], normalized (batched: [b, t, a])
     state: torch.Tensor  # [s], normalized (batched: [b, s])
     prompt: str
@@ -149,7 +149,7 @@ class Observation:
     def from_dict(cls, data: dict, mapping: ObservationMapping, norm_stats: NormStats) -> "Observation":
         # Process images: float32, [-1, 1], 224x224, [t, h, w, c] (batch added by DataLoader)
         image = cls._process_image(data[mapping.image])
-        wrist_image = cls._process_image(data[mapping.wrist_image])
+        # wrist_image = cls._process_image(data[mapping.wrist_image])
 
         # Process actions: [t, a], normalized (batch added by DataLoader)
         action = data[mapping.action].to(torch.float32)
@@ -161,7 +161,7 @@ class Observation:
 
         return cls(
             image=image,
-            wrist_image=wrist_image,
+            # wrist_image=wrist_image,
             action=action,
             state=state,
             prompt=data[mapping.prompt]

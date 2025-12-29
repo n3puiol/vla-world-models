@@ -9,11 +9,11 @@ datasets:
     sequence_keys:
       - action
       - observation.images.agentview_rgb
-      - observation.images.eye_in_hand_rgb
+#      - observation.images.eye_in_hand_rgb
     norm_stats_dir: ./assets/IPEC-COMMUNITY/viola_lerobot
     obs:
       image: observation.images.agentview_rgb
-      wrist_image: observation.images.eye_in_hand_rgb
+#      wrist_image: observation.images.eye_in_hand_rgb
       action: action
       state: observation.state
       prompt: task
@@ -22,11 +22,11 @@ datasets:
     sequence_keys:
       - action
       - observation.images.image
-      - observation.images.wrist_image
+#      - observation.images.wrist_image
     norm_stats_dir: ./assets/IPEC-COMMUNITY/stanford_hydra_dataset_lerobot
     obs:
       image: observation.images.image
-      wrist_image: observation.images.wrist_image
+#      wrist_image: observation.images.wrist_image
       action: action
       state: observation.state
       prompt: task
@@ -35,11 +35,11 @@ datasets:
     sequence_keys:
       - action
       - observation.images.image
-      - observation.images.wrist_image
+#      - observation.images.wrist_image
     norm_stats_dir: ./assets/IPEC-COMMUNITY/utaustin_mutex_lerobot
     obs:
       image: observation.images.image
-      wrist_image: observation.images.wrist_image
+#      wrist_image: observation.images.wrist_image
       action: action
       state: observation.state
       prompt: task
@@ -72,11 +72,11 @@ datasets:
     sequence_keys:
       - action
       - observation.images.image
-      - observation.images.image_wrist
+#      - observation.images.image_wrist
     norm_stats_dir: ./assets/lerobot/jaco_play
     obs:
       image: observation.images.image
-      wrist_image: observation.images.image_wrist
+#      wrist_image: observation.images.image_wrist
       action: action
       state: observation.state
       prompt: language_instruction
@@ -85,11 +85,11 @@ datasets:
     sequence_keys:
       - action
       - observation.images.image
-      - observation.images.wrist_image
+#      - observation.images.wrist_image
     norm_stats_dir: ./assets/lerobot/austin_sirius_dataset
     obs:
       image: observation.images.image
-      wrist_image: observation.images.wrist_image
+#      wrist_image: observation.images.wrist_image
       action: action
       state: observation.state
       prompt: language_instruction

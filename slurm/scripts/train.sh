@@ -15,4 +15,4 @@ conda activate hallucinator
 # Navigate to project root
 cd "${SLURM_SUBMIT_DIR:-.}" || exit
 
-python scripts/train.py --config-name=multi_dataset
+python scripts/train.py --config-name=pretrain

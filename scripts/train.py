@@ -469,7 +469,7 @@ def main(cfg: DictConfig) -> None:
             norm_stats_dir=ds_cfg.norm_stats_dir,
             obs=ObservationMapping(
                 image=ds_cfg.obs.image,
-                wrist_image=ds_cfg.obs.wrist_image,
+                # wrist_image=ds_cfg.obs.wrist_image,
                 action=ds_cfg.obs.action,
                 state=ds_cfg.obs.state,
                 prompt=ds_cfg.obs.prompt,
