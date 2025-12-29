@@ -57,30 +57,6 @@ datasets:
       state: observation.state
       prompt: task
 
-  - repo_id: IPEC-COMMUNITY/bc_z_lerobot
-    sequence_keys:
-      - action
-      - observation.images.image
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/bc_z_lerobot
-    obs:
-      image: observation.images.image
-      action: action
-      state: observation.state
-      prompt: task
-
-  - repo_id: IPEC-COMMUNITY/berkeley_autolab_ur5_lerobot
-    sequence_keys:
-      - action
-      - observation.images.image
-      - observation.images.hand_image
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/berkeley_autolab_ur5_lerobot
-    obs:
-      image: observation.images.image
-      wrist_image: observation.images.hand_image
-      action: action
-      state: observation.state
-      prompt: task
-
   - repo_id: IPEC-COMMUNITY/berkeley_mvp_lerobot
     sequence_keys:
       - action
@@ -92,103 +68,153 @@ datasets:
       state: observation.state
       prompt: task
 
-  - repo_id: IPEC-COMMUNITY/austin_buds_dataset_lerobot
-    sequence_keys:
-      - action
-      - observation.images.image
-      - observation.images.wrist_image
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/austin_buds_dataset_lerobot
-    obs:
-      image: observation.images.image
-      wrist_image: observation.images.wrist_image
-      action: action
-      state: observation.state
-      prompt: task
-
-  - repo_id: IPEC-COMMUNITY/toto_lerobot
-    sequence_keys:
-      - action
-      - observation.images.image
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/toto_lerobot
-    obs:
-      image: observation.images.image
-      action: action
-      state: observation.state
-      prompt: task
-
-  - repo_id: IPEC-COMMUNITY/nyu_franka_play_dataset_lerobot
-    sequence_keys:
-      - action
-      - observation.images.image
-      - observation.images.image_additional_view
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/nyu_franka_play_dataset_lerobot
-    obs:
-      image: observation.images.image
-      wrist_image: observation.images.image_additional_view
-      action: action
-      state: observation.state
-      prompt: task
-
-  - repo_id: IPEC-COMMUNITY/austin_sirius_dataset_lerobot
-    sequence_keys:
-      - action
-      - observation.images.image
-      - observation.images.wrist_image
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/austin_sirius_dataset_lerobot
-    obs:
-      image: observation.images.image
-      wrist_image: observation.images.wrist_image
-      action: action
-      state: observation.state
-      prompt: task
-
-  - repo_id: IPEC-COMMUNITY/austin_sailor_dataset_lerobot
-    sequence_keys:
-      - action
-      - observation.images.image
-      - observation.images.wrist_image
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/austin_sailor_dataset_lerobot
-    obs:
-      image: observation.images.image
-      wrist_image: observation.images.wrist_image
-      action: action
-      state: observation.state
-      prompt: task
-
-  - repo_id: IPEC-COMMUNITY/jaco_play_lerobot
+  - repo_id: lerobot/jaco_play
     sequence_keys:
       - action
       - observation.images.image
       - observation.images.image_wrist
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/jaco_play_lerobot
+    norm_stats_dir: ./assets/lerobot/jaco_play
     obs:
       image: observation.images.image
       wrist_image: observation.images.image_wrist
       action: action
       state: observation.state
-      prompt: task
+      prompt: language_instruction
 
-  - repo_id: IPEC-COMMUNITY/fractal20220817_data_lerobot
+  - repo_id: lerobot/austin_sirius_dataset
     sequence_keys:
       - action
       - observation.images.image
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/fractal20220817_data_lerobot
+      - observation.images.wrist_image
+    norm_stats_dir: ./assets/lerobot/austin_sirius_dataset
     obs:
       image: observation.images.image
+      wrist_image: observation.images.wrist_image
       action: action
       state: observation.state
-      prompt: task
+      prompt: language_instruction
 
-  - repo_id: IPEC-COMMUNITY/kuka_lerobot
-    sequence_keys:
-      - action
-      - observation.images.image
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/kuka_lerobot
-    obs:
-      image: observation.images.image
-      action: action
-      state: observation.state
-      prompt: task
+#  - repo_id: IPEC-COMMUNITY/bc_z_lerobot
+#    sequence_keys:
+#      - action
+#      - observation.images.image
+#    norm_stats_dir: ./assets/IPEC-COMMUNITY/bc_z_lerobot
+#    obs:
+#      image: observation.images.image
+#      action: action
+#      state: observation.state
+#      prompt: task
+
+#  - repo_id: IPEC-COMMUNITY/berkeley_autolab_ur5_lerobot
+#    sequence_keys:
+#      - action
+#      - observation.images.image
+#      - observation.images.hand_image
+#    norm_stats_dir: ./assets/IPEC-COMMUNITY/berkeley_autolab_ur5_lerobot
+#    obs:
+#      image: observation.images.image
+#      wrist_image: observation.images.hand_image
+#      action: action
+#      state: observation.state
+#      prompt: task
+
+#  - repo_id: IPEC-COMMUNITY/austin_buds_dataset_lerobot
+#    sequence_keys:
+#      - action
+#      - observation.images.image
+#      - observation.images.wrist_image
+#    norm_stats_dir: ./assets/IPEC-COMMUNITY/austin_buds_dataset_lerobot
+#    obs:
+#      image: observation.images.image
+#      wrist_image: observation.images.wrist_image
+#      action: action
+#      state: observation.state
+#      prompt: task
+
+#  - repo_id: IPEC-COMMUNITY/toto_lerobot
+#    sequence_keys:
+#      - action
+#      - observation.images.image
+#    norm_stats_dir: ./assets/IPEC-COMMUNITY/toto_lerobot
+#    obs:
+#      image: observation.images.image
+#      action: action
+#      state: observation.state
+#      prompt: task
+
+#  - repo_id: IPEC-COMMUNITY/nyu_franka_play_dataset_lerobot
+#    sequence_keys:
+#      - action
+#      - observation.images.image
+#      - observation.images.image_additional_view
+#    norm_stats_dir: ./assets/IPEC-COMMUNITY/nyu_franka_play_dataset_lerobot
+#    obs:
+#      image: observation.images.image
+#      wrist_image: observation.images.image_additional_view
+#      action: action
+#      state: observation.state
+#      prompt: task
+
+#  - repo_id: IPEC-COMMUNITY/austin_sirius_dataset_lerobot
+#    sequence_keys:
+#      - action
+#      - observation.images.image
+#      - observation.images.wrist_image
+#    norm_stats_dir: ./assets/IPEC-COMMUNITY/austin_sirius_dataset_lerobot
+#    obs:
+#      image: observation.images.image
+#      wrist_image: observation.images.wrist_image
+#      action: action
+#      state: observation.state
+#      prompt: task
+
+#  - repo_id: IPEC-COMMUNITY/austin_sailor_dataset_lerobot
+#    sequence_keys:
+#      - action
+#      - observation.images.image
+#      - observation.images.wrist_image
+#    norm_stats_dir: ./assets/IPEC-COMMUNITY/austin_sailor_dataset_lerobot
+#    obs:
+#      image: observation.images.image
+#      wrist_image: observation.images.wrist_image
+#      action: action
+#      state: observation.state
+#      prompt: task
+
+#  - repo_id: IPEC-COMMUNITY/jaco_play_lerobot
+#    sequence_keys:
+#      - action
+#      - observation.images.image
+#      - observation.images.image_wrist
+#    norm_stats_dir: ./assets/IPEC-COMMUNITY/jaco_play_lerobot
+#    obs:
+#      image: observation.images.image
+#      wrist_image: observation.images.image_wrist
+#      action: action
+#      state: observation.state
+#      prompt: task
+
+#  - repo_id: IPEC-COMMUNITY/fractal20220817_data_lerobot
+#    sequence_keys:
+#      - action
+#      - observation.images.image
+#    norm_stats_dir: ./assets/IPEC-COMMUNITY/fractal20220817_data_lerobot
+#    obs:
+#      image: observation.images.image
+#      action: action
+#      state: observation.state
+#      prompt: task
+
+#  - repo_id: IPEC-COMMUNITY/kuka_lerobot
+#    sequence_keys:
+#      - action
+#      - observation.images.image
+#    norm_stats_dir: ./assets/IPEC-COMMUNITY/kuka_lerobot
+#    obs:
+#      image: observation.images.image
+#      action: action
+#      state: observation.state
+#      prompt: task
 
 # Horizon settings
 history_len: 5
