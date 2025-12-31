@@ -5,15 +5,15 @@ defaults:
 
 # Multiple datasets (concatenated)
 datasets:
-  - repo_id: IPEC-COMMUNITY/libero_90_no_noops_lerobot
+  - repo_id: lerobot/libero
     sequence_keys:
       - action
       - observation.images.image
-      - observation.images.wrist_image
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/libero_90_no_noops_lerobot
+#      - observation.images.image2
+    norm_stats_dir: ./assets/lerobot/libero
     obs:
       image: observation.images.image
-      wrist_image: observation.images.wrist_image
+#      wrist_image: observation.images.image2
       action: action
       state: observation.state
       prompt: task
