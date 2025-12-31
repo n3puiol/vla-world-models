@@ -24,7 +24,6 @@ def compute_norm_stats(
     output_dir: str,
     obs_mapping: ObservationMapping | None = None,
     max_samples: int | None = None,
-    batch_size: int = 256,
 ) -> None:
     """Compute and save normalization statistics for a dataset.
 
@@ -33,7 +32,6 @@ def compute_norm_stats(
         output_dir: Directory to save the norm_stats.json file.
         obs_mapping: Observation key mapping. Uses defaults if None.
         max_samples: Maximum number of samples to process. None for all.
-        batch_size: Number of samples to process per batch for progress bar.
     """
     if obs_mapping is None:
         obs_mapping = ObservationMapping()
