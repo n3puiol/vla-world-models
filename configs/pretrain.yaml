@@ -79,7 +79,7 @@ datasets:
 #      wrist_image: observation.images.image_wrist
       action: action
       state: observation.state
-      prompt: language_instruction
+      prompt: task
 
   - repo_id: lerobot/austin_sirius_dataset
     sequence_keys:
@@ -92,7 +92,31 @@ datasets:
 #      wrist_image: observation.images.wrist_image
       action: action
       state: observation.state
-      prompt: language_instruction
+      prompt: task
+
+  - repo_id: lerobot/austin_sailor_dataset
+    sequence_keys:
+      - action
+      - observation.images.image
+    #      - observation.images.wrist_image
+    norm_stats_dir: ./assets/lerobot/austin_sailor_dataset
+    obs:
+      image: observation.images.image
+      #      wrist_image: observation.images.wrist_image
+      action: action
+      state: observation.state
+      prompt: task
+
+  - repo_id: lerobot/toto
+    sequence_keys:
+      - action
+      - observation.images.image
+    norm_stats_dir: ./assets/lerobot/toto
+    obs:
+      image: observation.images.image
+      action: action
+      state: observation.state
+      prompt: task
 
 #  - repo_id: IPEC-COMMUNITY/bc_z_lerobot
 #    sequence_keys:
