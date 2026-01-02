@@ -80,6 +80,7 @@ class TrainingConfig:
     # Resume
     resume: bool = False
     resume_checkpoint: Optional[str] = None
+    reset_step: bool = False  # Reset step counter when resuming (for fine-tuning)
 
     # Optimizer
     optimizer_type: str = "adamw"
@@ -212,25 +213,40 @@ class Trainer:
         latest_path = self.checkpoint_dir / "checkpoint_latest.pt"
         torch.save(checkpoint, latest_path)
 
-    def load_checkpoint(self, checkpoint_path: str):
-        """Load training checkpoint."""
+    def load_checkpoint(self, checkpoint_path: str, reset_step: bool = False):
+        """Load training checkpoint.
+
+        Args:
+            checkpoint_path: Path to checkpoint file.
+            reset_step: If True, reset step/epoch counters and optimizer/scheduler state
+                       (useful for fine-tuning on a different dataset).
+        """
         checkpoint = torch.load(checkpoint_path, map_location=self.device)
 
         self.model.load_state_dict(checkpoint['model_state_dict'])
-        self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        self.step = checkpoint['step']
-        self.epoch = checkpoint['epoch']
 
-        if self.scheduler is not None and 'scheduler_state_dict' in checkpoint:
-            self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+        if reset_step:
+            # For fine-tuning: only load model weights, reset everything else
+            self.step = 0
+            self.epoch = 0
+            logging.info(f"Loaded model weights from {checkpoint_path} (reset step to 0 for fine-tuning)")
+        else:
+            # Normal resume: restore full training state
+            self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+            self.step = checkpoint['step']
+            self.epoch = checkpoint['epoch']
 
+            if self.scheduler is not None and 'scheduler_state_dict' in checkpoint:
+                self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+
+            if self.scaler is not None and 'scaler_state_dict' in checkpoint:
+                self.scaler.load_state_dict(checkpoint['scaler_state_dict'])
+
+            logging.info(f"Loaded checkpoint from {checkpoint_path} (step {self.step})")
+
+        # Always load EMA if available (contains model weight averages)
         if self.ema is not None and 'ema_shadow' in checkpoint:
             self.ema.shadow = checkpoint['ema_shadow']
-
-        if self.scaler is not None and 'scaler_state_dict' in checkpoint:
-            self.scaler.load_state_dict(checkpoint['scaler_state_dict'])
-
-        logging.info(f"Loaded checkpoint from {checkpoint_path} (step {self.step})")
 
     def get_lr(self) -> float:
         """Get current learning rate with warmup."""
@@ -513,6 +529,7 @@ def main(cfg: DictConfig) -> None:
         wandb_enabled=cfg.training.wandb_enabled,
         resume=cfg.training.resume,
         resume_checkpoint=cfg.training.resume_checkpoint,
+        reset_step=cfg.training.get('reset_step', False),
         optimizer_type=cfg.training.optimizer_type,
         adam_beta1=cfg.training.adam_beta1,
         adam_beta2=cfg.training.adam_beta2,
@@ -541,7 +558,7 @@ def main(cfg: DictConfig) -> None:
 
     # Resume if needed
     if config.resume and config.resume_checkpoint:
-        trainer.load_checkpoint(config.resume_checkpoint)
+        trainer.load_checkpoint(config.resume_checkpoint, reset_step=config.reset_step)
 
     # Start training
     trainer.train(train_loader)
