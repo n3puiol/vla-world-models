@@ -5,7 +5,7 @@ defaults:
 
 # Multiple datasets (concatenated)
 datasets:
-  - repo_id: lerobot/libero
+  - repo_id: HuggingFaceVLA/libero
     sequence_keys:
       - action
       - observation.images.image
