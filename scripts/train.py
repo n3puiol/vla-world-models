@@ -76,6 +76,7 @@ class TrainingConfig:
 
     # WandB
     wandb_enabled: bool = True
+    log_sanity_check_images: bool = False
 
     # Resume
     resume: bool = False
@@ -174,19 +175,22 @@ class Trainer:
         # Training state
         self.step = 0
         self.epoch = 0
+        self.best_loss = float('inf')
+        self.best_step = None
 
         # Setup checkpoint directory
         self.checkpoint_dir = Path(config.checkpoint_dir) / config.exp_name
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
-    def save_checkpoint(self, step: int, is_best: bool = False):
-        """Save training checkpoint."""
+    def save_checkpoint(self, step: int, loss: float = None):
+        """Save training checkpoint. If loss is better than previous best, delete old best."""
         checkpoint = {
             'step': step,
             'epoch': self.epoch,
             'model_state_dict': self.model.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(),
             'config': dataclasses.asdict(self.config),
+            'best_loss': self.best_loss,
         }
 
         if self.scheduler is not None:
@@ -198,16 +202,25 @@ class Trainer:
         if self.scaler is not None:
             checkpoint['scaler_state_dict'] = self.scaler.state_dict()
 
-        # Save regular checkpoint
+        # Check if this is the best checkpoint
+        is_best = loss is not None and loss < self.best_loss
+        if is_best:
+            # Delete previous best checkpoint if it exists
+            if self.best_step is not None:
+                old_best_path = self.checkpoint_dir / f"checkpoint_{self.best_step}.pt"
+                if old_best_path.exists():
+                    old_best_path.unlink()
+                    logging.info(f"Deleted previous best checkpoint: {old_best_path}")
+
+            # Update best tracking
+            self.best_loss = loss
+            self.best_step = step
+            checkpoint['best_loss'] = self.best_loss
+
+        # Save checkpoint
         checkpoint_path = self.checkpoint_dir / f"checkpoint_{step}.pt"
         torch.save(checkpoint, checkpoint_path)
-        logging.info(f"Saved checkpoint to {checkpoint_path}")
-
-        # Save best checkpoint
-        if is_best:
-            best_path = self.checkpoint_dir / "checkpoint_best.pt"
-            torch.save(checkpoint, best_path)
-            logging.info(f"Saved best checkpoint to {best_path}")
+        logging.info(f"Saved checkpoint to {checkpoint_path}" + (f" (new best: {loss:.4f})" if is_best else ""))
 
         # Save latest checkpoint
         latest_path = self.checkpoint_dir / "checkpoint_latest.pt"
@@ -380,30 +393,52 @@ class Trainer:
         logging.info(f"Starting training from step {self.step}")
 
         # Initialize WandB
-        if self.config.wandb_enabled and self.step == 0:
-            wandb.init(
-                project=self.config.project_name,
-                name=self.config.exp_name,
-                config=dataclasses.asdict(self.config),
-            )
-            # Save wandb ID
-            (self.checkpoint_dir / "wandb_id.txt").write_text(wandb.run.id)
+        if self.config.wandb_enabled:
+            wandb_id_file = self.checkpoint_dir / "wandb_id.txt"
+            if self.step == 0:
+                # New run
+                wandb.init(
+                    project=self.config.project_name,
+                    name=self.config.exp_name,
+                    config=dataclasses.asdict(self.config),
+                )
+                wandb_id_file.write_text(wandb.run.id)
 
-            # Sanity check: log images from first batch
-            first_batch = next(iter(train_loader))
-            obs = first_batch['observation']
-            # Images are [B*T, H, W, C] in range [-1, 1]
-            num_samples = min(5, obs['image'].shape[0])
-            images_to_log = []
-            for i in range(num_samples):
-                # Concatenate all camera views horizontally
-                views = [obs[key][i].numpy() for key in obs.keys()]
-                concat_img = np.concatenate(views, axis=1)
-                # Convert from [-1, 1] to [0, 255] uint8
-                concat_img = ((concat_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
-                images_to_log.append(wandb.Image(concat_img))
-            wandb.log({"camera_views": images_to_log}, step=0)
-            logging.info(f"Logged {num_samples} sanity check images to wandb")
+                # Sanity check: log images from first batch
+                if self.config.log_sanity_check_images:
+                    first_batch = next(iter(train_loader))
+                    obs = first_batch['observation']
+                    # Images are [B*T, H, W, C] in range [-1, 1]
+                    num_samples = min(5, obs['image'].shape[0])
+                    images_to_log = []
+                    for i in range(num_samples):
+                        # Concatenate all camera views horizontally
+                        views = [obs[key][i].numpy() for key in obs.keys()]
+                        concat_img = np.concatenate(views, axis=1)
+                        # Convert from [-1, 1] to [0, 255] uint8
+                        concat_img = ((concat_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
+                        images_to_log.append(wandb.Image(concat_img))
+                    wandb.log({"camera_views": images_to_log}, step=0)
+                    logging.info(f"Logged {num_samples} sanity check images to wandb")
+            elif wandb_id_file.exists():
+                # Resume existing run
+                wandb_id = wandb_id_file.read_text().strip()
+                wandb.init(
+                    project=self.config.project_name,
+                    id=wandb_id,
+                    resume="must",
+                    config=dataclasses.asdict(self.config),
+                )
+                logging.info(f"Resumed wandb run: {wandb_id}")
+            else:
+                # Resuming but no wandb ID found - start new run
+                wandb.init(
+                    project=self.config.project_name,
+                    name=self.config.exp_name,
+                    config=dataclasses.asdict(self.config),
+                )
+                wandb_id_file.write_text(wandb.run.id)
+                logging.info(f"Started new wandb run (no previous ID found): {wandb.run.id}")
 
         pbar = tqdm(
             total=self.config.num_train_steps,
@@ -443,7 +478,8 @@ class Trainer:
 
                 # Checkpointing
                 if self.step % self.config.save_interval == 0 and self.step > 0:
-                    self.save_checkpoint(self.step)
+                    avg_loss = sum(accumulated_metrics.get('loss', [metrics['loss']])) / max(len(accumulated_metrics.get('loss', [1])), 1)
+                    self.save_checkpoint(self.step, loss=avg_loss)
 
                 # Log predicted future images
                 if self.config.wandb_enabled and self.step % self.config.eval_interval == 0 and self.step > 0:
@@ -457,8 +493,8 @@ class Trainer:
 
             self.epoch += 1
 
-        # Final checkpoint
-        self.save_checkpoint(self.step, is_best=True)
+        # Final checkpoint (use best_loss to ensure it's saved)
+        self.save_checkpoint(self.step, loss=self.best_loss)
         logging.info("Training completed!")
         pbar.close()
 
@@ -527,6 +563,7 @@ def main(cfg: DictConfig) -> None:
         exp_name=cfg.exp_name,
         project_name=cfg.project_name,
         wandb_enabled=cfg.training.wandb_enabled,
+        log_sanity_check_images=cfg.training.get('log_sanity_check_images', False),
         resume=cfg.training.resume,
         resume_checkpoint=cfg.training.resume_checkpoint,
         reset_step=cfg.training.get('reset_step', False),
