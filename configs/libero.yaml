@@ -23,7 +23,8 @@ history_len: 5
 future_len: 5
 
 # Experiment settings
-exp_name: predictor_libero_finetune_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}_${now:%H-%M-%S}
+description: ""
+exp_name: predictor_libero_finetune_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
 project_name: hallucinator
 
 # Hydra settings
