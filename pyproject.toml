@@ -15,7 +15,7 @@ dependencies = [
     "pillow>=9.5.0",
     "hydra-core>=1.3.0",
     "omegaconf>=2.3.0",
-    "lerobot>=0.4.0",
+    "lerobot",
     "matplotlib>=3.10.8",
 ]
 
@@ -26,5 +26,11 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["models", "scripts"]
 
+[tool.hatch.metadata]
+allow-direct-references = true
+
 [tool.uv]
 dev-dependencies = []
+
+[tool.uv.sources]
+lerobot = { path = "./lerobot", editable = true }
