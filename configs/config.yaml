@@ -10,12 +10,7 @@ datasets:
       - action
       - observation.images.agentview_rgb
       - observation.images.eye_in_hand_rgb
-    obs:
-      image: observation.images.agentview_rgb
-      wrist_image: observation.images.eye_in_hand_rgb
-      action: action
-      state: observation.state
-      prompt: task
+    image_key: observation.images.agentview_rgb
 
 # Horizon settings
 history_len: 5

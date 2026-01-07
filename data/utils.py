@@ -104,16 +104,22 @@ class NormStats:
 class ObservationMapping:
     image: str = "observation.images.image"
     # wrist_image: str = "observation.images.wrist_image"
-    action: str = "action"
-    state: str = "observation.state"
-    prompt: str = "task"
+
+    # Fixed mappings (always the same across datasets)
+    action: str = dataclasses.field(default="action", init=False)
+    state: str = dataclasses.field(default="observation.state", init=False)
+    prompt: str = dataclasses.field(default="task", init=False)
 
 
 @dataclasses.dataclass
 class LeRobotDataConfig:
     repo_id: str
-    obs: ObservationMapping
     sequence_keys: list[str]
+    image_key: str = "observation.images.image"
+
+    @property
+    def obs(self) -> ObservationMapping:
+        return ObservationMapping(image=self.image_key)
 
 
 @dataclasses.dataclass

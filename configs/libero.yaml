@@ -9,13 +9,7 @@ datasets:
     sequence_keys:
       - action
       - observation.images.image
-#      - observation.images.image2
-    obs:
-      image: observation.images.image
-#      wrist_image: observation.images.image2
-      action: action
-      state: observation.state
-      prompt: task
+    image_key: observation.images.image
 
 # Horizon settings
 history_len: 5

@@ -15,7 +15,7 @@ import wandb
 from tqdm import tqdm
 
 from models.predictor import Predictor, PredictorConfig
-from data import create_data_loader, DataLoaderConfig, LeRobotDataConfig, ObservationMapping
+from data import create_data_loader, DataLoaderConfig, LeRobotDataConfig
 
 
 def init_logging():
@@ -518,13 +518,7 @@ def main(cfg: DictConfig) -> None:
         data_config = LeRobotDataConfig(
             repo_id=ds_cfg.repo_id,
             sequence_keys=list(ds_cfg.sequence_keys),
-            obs=ObservationMapping(
-                image=ds_cfg.obs.image,
-                # wrist_image=ds_cfg.obs.wrist_image,
-                action=ds_cfg.obs.action,
-                state=ds_cfg.obs.state,
-                prompt=ds_cfg.obs.prompt,
-            )
+            image_key=ds_cfg.image_key,
         )
         data_configs.append(data_config)
         logging.info(f"Added dataset: {ds_cfg.repo_id}")

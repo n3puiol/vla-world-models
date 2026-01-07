@@ -9,115 +9,61 @@ datasets:
     sequence_keys:
       - action
       - observation.images.agentview_rgb
-    #      - observation.images.eye_in_hand_rgb
-    obs:
-      image: observation.images.agentview_rgb
-      #      wrist_image: observation.images.eye_in_hand_rgb
-      action: action
-      state: observation.state
-      prompt: task
+    image_key: observation.images.agentview_rgb
 
   - repo_id: IPEC-COMMUNITY/stanford_hydra_dataset_lerobot
     sequence_keys:
       - action
       - observation.images.image
-    #      - observation.images.wrist_image
-    obs:
-      image: observation.images.image
-      #      wrist_image: observation.images.wrist_image
-      action: action
-      state: observation.state
-      prompt: task
+    image_key: observation.images.image
 
   - repo_id: IPEC-COMMUNITY/utaustin_mutex_lerobot
     sequence_keys:
       - action
       - observation.images.image
-    #      - observation.images.wrist_image
-    obs:
-      image: observation.images.image
-      #      wrist_image: observation.images.wrist_image
-      action: action
-      state: observation.state
-      prompt: task
+    image_key: observation.images.image
 
   - repo_id: IPEC-COMMUNITY/taco_play_lerobot
     sequence_keys:
       - action
       - observation.images.rgb_static
-      - observation.images.rgb_gripper
-    obs:
-      image: observation.images.rgb_static
-      wrist_image: observation.images.rgb_gripper
-      action: action
-      state: observation.state
-      prompt: task
+    image_key: observation.images.rgb_static
 
   - repo_id: lerobot/jaco_play
     sequence_keys:
       - action
       - observation.images.image
-    #      - observation.images.image_wrist
-    obs:
-      image: observation.images.image
-      #      wrist_image: observation.images.image_wrist
-      action: action
-      state: observation.state
-      prompt: task
+    image_key: observation.images.image
 
   - repo_id: lerobot/austin_sirius_dataset
     sequence_keys:
       - action
       - observation.images.image
-    #      - observation.images.wrist_image
-    obs:
-      image: observation.images.image
-      #      wrist_image: observation.images.wrist_image
-      action: action
-      state: observation.state
-      prompt: task
+    image_key: observation.images.image
 
   - repo_id: lerobot/austin_sailor_dataset
     sequence_keys:
       - action
       - observation.images.image
-    #      - observation.images.wrist_image
-    obs:
-      image: observation.images.image
-      #      wrist_image: observation.images.wrist_image
-      action: action
-      state: observation.state
-      prompt: task
+    image_key: observation.images.image
 
   - repo_id: lerobot/toto
     sequence_keys:
       - action
       - observation.images.image
-    obs:
-      image: observation.images.image
-      action: action
-      state: observation.state
-      prompt: task
+    image_key: observation.images.image
 
   - repo_id: BrunoM42/fractal20220817_data_lerobot
     sequence_keys:
       - action
       - observation.images.image
-    obs:
-      image: observation.images.image
-      action: action
-      state: observation.state
-      prompt: task
+    image_key: observation.images.image
 
   - repo_id: lerobot/droid_1.0.1
     sequence_keys:
       - action
       - camera_extrinsics.exterior_1_left
-    obs:
-      image: camera_extrinsics.exterior_1_left
-      action: action
-      state: observation.state
-      prompt: task
+    image_key: camera_extrinsics.exterior_1_left
 
 # Horizon settings
 history_len: 5
