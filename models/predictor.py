@@ -9,13 +9,14 @@ from diffusers import AutoencoderKL
 from transformers import AutoVideoProcessor, AutoModel
 
 from .dit import DiffusionTransformer
+from .fusion import Fusion
 from .utils import apply_augmentations
 
 
 @dataclasses.dataclass
 class PredictorConfig:
     in_channel: int = 4
-    hidden_size: int = 1024
+    hidden_size: int = 1024  # Also used as vjepa_dim (must match VJEPA output dim)
     num_heads: int = 16
     num_layers: int = 24
     horizon: int = 5
@@ -24,9 +25,11 @@ class PredictorConfig:
     primary_image_key: str = "image"
     ignore_image_keys: list = dataclasses.field(default_factory=list)
 
+    # VAE config
+    vae_repo: str = "stabilityai/sd-vae-ft-mse"
+
     # VJEPA2 config
     vjepa_repo: str = "facebook/vjepa2-vitl-fpc64-256"
-    vjepa_dim: int = 1024  # Output dim of VJEPA2 ViT-L
     num_fusion_layers: int = 4  # Number of VAE-VJEPA cross-attention layers
 
     action_dim: int = 7
@@ -37,53 +40,6 @@ class PredictorConfig:
     # Device configuration
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
     dtype: torch.dtype = torch.float32
-
-
-class VAEVJEPACrossAttention(nn.Module):
-    """Cross-attention block for fusing VAE and VJEPA2 features."""
-
-    def __init__(self, dim: int, num_heads: int, mlp_ratio: float = 4.0):
-        super().__init__()
-        self.norm_vae = nn.LayerNorm(dim, eps=1e-6)
-        self.norm_vjepa = nn.LayerNorm(dim, eps=1e-6)
-        self.cross_attn = nn.MultiheadAttention(
-            embed_dim=dim,
-            num_heads=num_heads,
-            batch_first=True,
-        )
-        self.norm_out = nn.LayerNorm(dim, eps=1e-6)
-        self.mlp = nn.Sequential(
-            nn.Linear(dim, int(dim * mlp_ratio)),
-            nn.GELU(),
-            nn.Linear(int(dim * mlp_ratio), dim),
-        )
-
-    def forward(
-            self,
-            vae_features: torch.Tensor,
-            vjepa_features: torch.Tensor,
-    ) -> torch.Tensor:
-        """
-        Args:
-            vae_features: [B, N_vae, C] - VAE encoded features (query)
-            vjepa_features: [B, N_vjepa, C] - VJEPA2 encoded features (key/value)
-
-        Returns:
-            fused_features: [B, N_vae, C]
-        """
-        # Cross-attention: VAE features attend to VJEPA features
-        vae_norm = self.norm_vae(vae_features)
-        vjepa_norm = self.norm_vjepa(vjepa_features)
-
-        attn_out, _ = self.cross_attn(
-            vae_norm, vjepa_norm, vjepa_norm, need_weights=False
-        )
-        vae_features = vae_features + attn_out
-
-        # MLP
-        vae_features = vae_features + self.mlp(self.norm_out(vae_features))
-
-        return vae_features
 
 
 class Predictor(nn.Module):
@@ -100,7 +56,7 @@ class Predictor(nn.Module):
 
         # Load VAE
         self._vae = AutoencoderKL.from_pretrained(
-            "stabilityai/sd-vae-ft-mse",
+            config.vae_repo,
             torch_dtype=config.dtype
         ).to(config.device)
         self._vae.eval()
@@ -120,7 +76,7 @@ class Predictor(nn.Module):
 
         # Cross-attention layers for fusing VAE and VJEPA2 features
         self._vae_vjepa_cross_attn = nn.ModuleList([
-            VAEVJEPACrossAttention(config.hidden_size, config.num_heads)
+            Fusion(config.hidden_size, config.num_heads)
             for _ in range(config.num_fusion_layers)
         ]).to(config.device)
 

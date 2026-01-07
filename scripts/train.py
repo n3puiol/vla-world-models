@@ -532,8 +532,8 @@ def main(cfg: DictConfig) -> None:
         horizon=future_len,
         history_len=history_len,
         num_denoise_steps=cfg.model.num_denoise_steps,
+        vae_repo=cfg.model.vae_repo,
         vjepa_repo=cfg.model.vjepa_repo,
-        vjepa_dim=cfg.model.vjepa_dim,
         state_dim=cfg.model.get('state_dim', 8),  # Robot state dimension
     )
 
