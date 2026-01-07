@@ -108,7 +108,7 @@ class ObservationMapping:
     # Fixed mappings (always the same across datasets)
     action: str = dataclasses.field(default="action", init=False)
     state: str = dataclasses.field(default="observation.state", init=False)
-    prompt: str = dataclasses.field(default="task", init=False)
+    task: str = dataclasses.field(default="task", init=False)
 
 
 @dataclasses.dataclass
@@ -128,7 +128,7 @@ class Observation:
     # wrist_image: torch.Tensor  # [t, h, w, c], float32, [-1, 1], 224x224 (batched: [b, t, h, w, c])
     action: torch.Tensor  # [t, a], normalized (batched: [b, t, a])
     state: torch.Tensor  # [s], normalized (batched: [b, s])
-    prompt: str
+    task: str
 
     @staticmethod
     def _process_image(image: torch.Tensor) -> torch.Tensor:
@@ -184,5 +184,5 @@ class Observation:
             # wrist_image=wrist_image,
             action=action,
             state=state,
-            prompt=data[mapping.prompt]
+            task=data[mapping.task]
         )
