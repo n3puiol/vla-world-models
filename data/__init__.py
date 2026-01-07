@@ -11,5 +11,4 @@ from .utils import (
     NormStats,
     Observation,
     ObservationMapping,
-    RunningStats,
 )

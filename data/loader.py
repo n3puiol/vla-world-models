@@ -3,6 +3,7 @@ from typing import Dict, List
 
 import torch
 from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata, LeRobotDataset
+from lerobot.datasets.transforms import ImageTransformsConfig, ImageTransforms
 
 from .utils import LeRobotDataConfig, Observation, NormStats
 
@@ -31,13 +32,21 @@ class LeRobotTransformed(torch.utils.data.Dataset):
 
 def create_lerobot_dataset(data_config: LeRobotDataConfig, action_horizon: int) -> torch.utils.data.Dataset:
     dataset_meta = LeRobotDatasetMetadata(data_config.repo_id)
+    transforms_config = ImageTransformsConfig(
+        enable=True,
+        max_num_transforms=3,
+        random_order=True,
+    )
     horizon = range(action_horizon)
+    image_transforms = ImageTransforms(transforms_config)
+    delta_timestamps = {
+        key: [t / dataset_meta.fps for t in horizon]
+        for key in data_config.sequence_keys
+    }
     dataset = LeRobotDataset(
         data_config.repo_id,
-        delta_timestamps={
-            key: [t / dataset_meta.fps for t in horizon]
-            for key in data_config.sequence_keys
-        },
+        image_transforms=image_transforms,
+        delta_timestamps=delta_timestamps,
     )
     norm_stats = NormStats.from_dataset(dataset)
 

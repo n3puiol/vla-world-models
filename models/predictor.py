@@ -10,7 +10,6 @@ from transformers import AutoVideoProcessor, AutoModel
 
 from .dit import DiffusionTransformer
 from .fusion import Fusion
-from .utils import apply_augmentations
 
 
 @dataclasses.dataclass
@@ -180,14 +179,12 @@ class Predictor(nn.Module):
     def embed_inputs(
             self,
             observation: Dict[str, torch.Tensor],
-            train: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, int]:
         """
         Encode observations using VAE and VJEPA2, then fuse with cross-attention.
 
         Args:
             observation: Dict mapping view names to images [B*T, H, W, C] in [-1, 1]
-            train: Whether in training mode (apply augmentations)
 
         Returns:
             Tuple of:
@@ -197,9 +194,6 @@ class Predictor(nn.Module):
         """
         # Get primary view images
         primary_images = observation[self._primary_image_key]  # [B*T, H, W, C]
-
-        if train:
-            primary_images = apply_augmentations(primary_images, self._primary_image_key)
 
         # Encode with VAE
         vae_latents = self._encode_with_vae(primary_images)  # [B*T, C, H', W']
@@ -230,7 +224,6 @@ class Predictor(nn.Module):
             observation: Dict[str, torch.Tensor],
             actions: torch.Tensor,
             state: torch.Tensor = None,
-            train: bool = True,
     ) -> torch.Tensor:
         """
         Compute training loss for video prediction (VAE flow matching).
@@ -239,7 +232,6 @@ class Predictor(nn.Module):
             observation: Dict mapping view names to images [B*T, H, W, C]
             actions: Action sequence [B, T, action_dim]
             state: Robot proprioception state [B, state_dim]
-            train: Whether in training mode
 
         Returns:
             loss: Scalar loss value
@@ -247,7 +239,7 @@ class Predictor(nn.Module):
         b = actions.shape[0]
 
         # Encode with VAE + VJEPA2 fusion
-        history_features, vae_latents, n_vae = self.embed_inputs(observation, train=train)
+        history_features, vae_latents, n_vae = self.embed_inputs(observation)
 
         # Future VAE latents (target for prediction)
         future = vae_latents[:, self._history_len:]  # [B, horizon, N_vae, C]

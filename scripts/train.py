@@ -285,9 +285,9 @@ class Trainer:
         # Forward pass with mixed precision
         if self.config.use_amp:
             with autocast(device_type=self.config.device):
-                loss = self.model.compute_loss(observation, actions, state=state, train=True)
+                loss = self.model.compute_loss(observation, actions, state=state)
         else:
-            loss = self.model.compute_loss(observation, actions, state=state, train=True)
+            loss = self.model.compute_loss(observation, actions, state=state)
 
         # Backward pass
         self.optimizer.zero_grad()
