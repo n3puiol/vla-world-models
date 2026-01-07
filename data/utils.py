@@ -1,6 +1,4 @@
 import dataclasses
-import json
-import pathlib
 
 import numpy as np
 import torch
@@ -30,23 +28,6 @@ class NormStats:
             actions=NormStat(
                 mean=np.array(stats["action"]["mean"]),
                 std=np.array(stats["action"]["std"]),
-            )
-        )
-
-    @classmethod
-    def load(cls, directory: str) -> "NormStats":
-        path = pathlib.Path(directory) / "norm_stats.json"
-        if not path.exists():
-            raise FileNotFoundError(f"Norm stats file not found at: {path}")
-        content = json.loads(path.read_text())["norm_stats"]
-        return cls(
-            state=NormStat(
-                mean=np.array(content["state"]["mean"]),
-                std=np.array(content["state"]["std"]),
-            ),
-            actions=NormStat(
-                mean=np.array(content["actions"]["mean"]),
-                std=np.array(content["actions"]["std"]),
             )
         )
 
