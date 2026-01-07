@@ -68,6 +68,21 @@ class NormStats:
     actions: NormStat
 
     @classmethod
+    def from_dataset(cls, dataset) -> "NormStats":
+        """Create NormStats from LeRobotDataset metadata statistics."""
+        stats = dataset.meta.stats
+        return cls(
+            state=NormStat(
+                mean=np.array(stats["observation.state"]["mean"]),
+                std=np.array(stats["observation.state"]["std"]),
+            ),
+            actions=NormStat(
+                mean=np.array(stats["action"]["mean"]),
+                std=np.array(stats["action"]["std"]),
+            )
+        )
+
+    @classmethod
     def load(cls, directory: str) -> "NormStats":
         path = pathlib.Path(directory) / "norm_stats.json"
         if not path.exists():
@@ -99,7 +114,6 @@ class LeRobotDataConfig:
     repo_id: str
     obs: ObservationMapping
     sequence_keys: list[str]
-    norm_stats_dir: str
 
 
 @dataclasses.dataclass

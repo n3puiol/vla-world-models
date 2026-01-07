@@ -10,7 +10,6 @@ datasets:
       - action
       - observation.images.agentview_rgb
     #      - observation.images.eye_in_hand_rgb
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/viola_lerobot
     obs:
       image: observation.images.agentview_rgb
       #      wrist_image: observation.images.eye_in_hand_rgb
@@ -23,7 +22,6 @@ datasets:
       - action
       - observation.images.image
     #      - observation.images.wrist_image
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/stanford_hydra_dataset_lerobot
     obs:
       image: observation.images.image
       #      wrist_image: observation.images.wrist_image
@@ -36,7 +34,6 @@ datasets:
       - action
       - observation.images.image
     #      - observation.images.wrist_image
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/utaustin_mutex_lerobot
     obs:
       image: observation.images.image
       #      wrist_image: observation.images.wrist_image
@@ -49,7 +46,6 @@ datasets:
       - action
       - observation.images.rgb_static
       - observation.images.rgb_gripper
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/taco_play_lerobot
     obs:
       image: observation.images.rgb_static
       wrist_image: observation.images.rgb_gripper
@@ -62,7 +58,6 @@ datasets:
       - action
       - observation.images.image
     #      - observation.images.image_wrist
-    norm_stats_dir: ./assets/lerobot/jaco_play
     obs:
       image: observation.images.image
       #      wrist_image: observation.images.image_wrist
@@ -75,7 +70,6 @@ datasets:
       - action
       - observation.images.image
     #      - observation.images.wrist_image
-    norm_stats_dir: ./assets/lerobot/austin_sirius_dataset
     obs:
       image: observation.images.image
       #      wrist_image: observation.images.wrist_image
@@ -88,7 +82,6 @@ datasets:
       - action
       - observation.images.image
     #      - observation.images.wrist_image
-    norm_stats_dir: ./assets/lerobot/austin_sailor_dataset
     obs:
       image: observation.images.image
       #      wrist_image: observation.images.wrist_image
@@ -100,7 +93,6 @@ datasets:
     sequence_keys:
       - action
       - observation.images.image
-    norm_stats_dir: ./assets/lerobot/toto
     obs:
       image: observation.images.image
       action: action
@@ -111,7 +103,6 @@ datasets:
     sequence_keys:
       - action
       - observation.images.image
-    norm_stats_dir: ./assets/BrunoM42/fractal20220817_data_lerobot
     obs:
       image: observation.images.image
       action: action
@@ -122,7 +113,6 @@ datasets:
     sequence_keys:
       - action
       - camera_extrinsics.exterior_1_left
-    norm_stats_dir: ./assets/lerobot/droid_1.0.1
     obs:
       image: camera_extrinsics.exterior_1_left
       action: action

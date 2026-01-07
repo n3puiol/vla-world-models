@@ -518,7 +518,6 @@ def main(cfg: DictConfig) -> None:
         data_config = LeRobotDataConfig(
             repo_id=ds_cfg.repo_id,
             sequence_keys=list(ds_cfg.sequence_keys),
-            norm_stats_dir=ds_cfg.norm_stats_dir,
             obs=ObservationMapping(
                 image=ds_cfg.obs.image,
                 # wrist_image=ds_cfg.obs.wrist_image,

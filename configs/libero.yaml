@@ -10,7 +10,6 @@ datasets:
       - action
       - observation.images.image
 #      - observation.images.image2
-    norm_stats_dir: ./assets/lerobot/libero
     obs:
       image: observation.images.image
 #      wrist_image: observation.images.image2

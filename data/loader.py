@@ -39,7 +39,7 @@ def create_lerobot_dataset(data_config: LeRobotDataConfig, action_horizon: int) 
             for key in data_config.sequence_keys
         },
     )
-    norm_stats = NormStats.load(data_config.norm_stats_dir)
+    norm_stats = NormStats.from_dataset(dataset)
 
     return LeRobotTransformed(dataset, data_config, norm_stats)
 

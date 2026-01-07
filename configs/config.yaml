@@ -10,7 +10,6 @@ datasets:
       - action
       - observation.images.agentview_rgb
       - observation.images.eye_in_hand_rgb
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/viola_lerobot
     obs:
       image: observation.images.agentview_rgb
       wrist_image: observation.images.eye_in_hand_rgb
