@@ -22,10 +22,10 @@ from datatrove.pipeline.base import PipelineStep
 
 class PortSSV2Shards(PipelineStep):
     def __init__(
-        self,
-        data_dir: Path | str,
-        repo_id: str,
-        split_filter: str | None = None,
+            self,
+            data_dir: Path | str,
+            repo_id: str,
+            split_filter: str | None = None,
     ):
         super().__init__()
         self.data_dir = Path(data_dir)
@@ -36,7 +36,7 @@ class PortSSV2Shards(PipelineStep):
         from datasets.utils.tqdm import disable_progress_bars
 
         from lerobot.utils.utils import init_logging
-        from ssv2_to_lerobot import port_ssv2, validate_dataset
+        from data.ssv2.ssv2_to_lerobot import port_ssv2, validate_dataset
 
         init_logging()
         disable_progress_bars()
@@ -105,17 +105,17 @@ def get_num_videos(data_dir: Path, split_filter: str | None = None) -> int:
 
 
 def make_port_executor(
-    data_dir,
-    repo_id,
-    job_name,
-    logs_dir,
-    workers,
-    partition,
-    cpus_per_task,
-    mem_per_cpu,
-    split_filter,
-    tasks,
-    slurm=True,
+        data_dir,
+        repo_id,
+        job_name,
+        logs_dir,
+        workers,
+        partition,
+        cpus_per_task,
+        mem_per_cpu,
+        split_filter,
+        tasks,
+        slurm=True,
 ):
     kwargs = {
         "pipeline": [
