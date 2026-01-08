@@ -11,7 +11,6 @@ import argparse
 import json
 import logging
 import os
-import shutil
 import tarfile
 import time
 import zipfile
@@ -25,6 +24,7 @@ os.environ["AV_LOG_FORCE_NOCOLOR"] = "1"
 os.environ["LIBAV_LOG_LEVEL"] = "quiet"
 
 import av
+
 av.logging.set_level(av.logging.PANIC)
 
 import cv2
@@ -98,8 +98,20 @@ def decode_video(video_path: str, target_height: int, target_width: int):
         ret, frame = cap.read()
         if not ret:
             break
-        # frame = cv2.resize(frame, (target_width, target_height), interpolation=cv2.INTER_LINEAR)
         h, w, _ = frame.shape
+
+        # Pad frame if smaller than target dimensions
+        if h < target_height or w < target_width:
+            pad_h = max(0, target_height - h)
+            pad_w = max(0, target_width - w)
+            top = pad_h // 2
+            bottom = pad_h - top
+            left = pad_w // 2
+            right = pad_w - left
+            frame = cv2.copyMakeBorder(frame, top, bottom, left, right, cv2.BORDER_CONSTANT, value=[0, 0, 0])
+            h, w, _ = frame.shape
+
+        # Center crop
         start_x = (w - target_width) // 2
         start_y = (h - target_height) // 2
         frame = frame[start_y:start_y + target_height, start_x:start_x + target_width]
@@ -369,10 +381,11 @@ def port_ssv2(
     validate_dataset(repo_id)
     logging.info("Dataset validation complete.")
 
-    # Clean up extract directory only if we weren't using pre-extracted videos
+    # Clean up extracted videos only if we weren't using pre-extracted videos
     if not use_extracted and videos_extract_dir.exists():
-        logging.info("Cleaning up extraction directory...")
-        shutil.rmtree(videos_extract_dir)
+        logging.info("Cleaning up extracted videos...")
+        for video_file in videos_extract_dir.glob("*.webm"):
+            video_file.unlink()
 
     if push_to_hub:
         logging.info("Pushing to HuggingFace Hub...")
