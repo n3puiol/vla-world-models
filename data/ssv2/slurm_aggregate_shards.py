@@ -20,7 +20,7 @@ from pathlib import Path
 from datatrove.executor import LocalPipelineExecutor
 from datatrove.executor.slurm import SlurmPipelineExecutor
 from datatrove.pipeline.base import PipelineStep
-from port_droid import DROID_SHARDS
+from data.ssv2.ssv2_to_lerobot import SSV2_SHARDS
 
 
 class AggregateDatasets(PipelineStep):
@@ -103,7 +103,7 @@ def main():
     parser.add_argument(
         "--job-name",
         type=str,
-        default="aggr_droid",
+        default="aggr_slurm",
         help="Job name used in slurm, and name of the directory created inside the provided logs directory.",
     )
     parser.add_argument(
@@ -140,7 +140,7 @@ def main():
     kwargs = vars(args)
     kwargs["slurm"] = kwargs.pop("slurm") == 1
 
-    repo_ids = [f"{args.repo_id}_world_{DROID_SHARDS}_rank_{rank}" for rank in range(DROID_SHARDS)]
+    repo_ids = [f"{args.repo_id}_world_{SSV2_SHARDS}_rank_{rank}" for rank in range(SSV2_SHARDS)]
     aggregate_executor = make_aggregate_executor(repo_ids, **kwargs)
     aggregate_executor.run()
 

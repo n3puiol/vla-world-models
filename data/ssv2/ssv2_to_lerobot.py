@@ -8,6 +8,7 @@ Usage:
 """
 
 import argparse
+import fcntl
 import json
 import logging
 import os
@@ -38,6 +39,7 @@ SSV2_FPS = 12
 SSV2_ROBOT_TYPE = "unknown"
 SSV2_IMAGE_HEIGHT = 224
 SSV2_IMAGE_WIDTH = 224
+SSV2_SHARDS = 27
 
 
 def get_features() -> dict:
@@ -217,13 +219,25 @@ def port_ssv2(
     if not videos_tar_path.exists():
         raise FileNotFoundError(f"20bn-something-something-v2.tar.gz not found in {data_dir}")
 
-    # Extract labels
+    # Extract labels with file lock to prevent race conditions in distributed mode
     labels_extract_dir = data_dir / "labels_extracted"
-    labels_extract_dir.mkdir(exist_ok=True)
+    labels_done_marker = data_dir / "labels_extracted.done"
+    labels_lock_file = data_dir / "labels_extracted.lock"
 
-    logging.info("Extracting labels...")
-    with zipfile.ZipFile(labels_zip_path, "r") as zip_ref:
-        zip_ref.extractall(labels_extract_dir)
+    # Use file lock to ensure only one worker extracts labels
+    with open(labels_lock_file, "w") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+        try:
+            if not labels_done_marker.exists():
+                logging.info("Extracting labels...")
+                labels_extract_dir.mkdir(exist_ok=True)
+                with zipfile.ZipFile(labels_zip_path, "r") as zip_ref:
+                    zip_ref.extractall(labels_extract_dir)
+                labels_done_marker.touch()
+            else:
+                logging.info("Labels already extracted, skipping...")
+        finally:
+            fcntl.flock(lock_f, fcntl.LOCK_UN)
 
     annotations = load_annotations(str(labels_extract_dir))
     logging.info(f"Loaded {len(annotations)} annotations")

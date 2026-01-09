@@ -130,7 +130,7 @@ def make_port_executor(
                 "job_name": job_name,
                 "tasks": tasks,
                 "workers": workers,
-                "time": "04:00:00",
+                "time": "02:00:00",
                 "partition": partition,
                 "cpus_per_task": cpus_per_task,
                 "sbatch_args": {"mem-per-cpu": mem_per_cpu},
