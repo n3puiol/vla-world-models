@@ -18,7 +18,7 @@ class DataLoaderConfig:
 
 
 class LeRobotTransformed(torch.utils.data.Dataset):
-    def __init__(self, dataset: LeRobotDataset, data_config: LeRobotDataConfig, norm_stats: NormStats):
+    def __init__(self, dataset: LeRobotDataset, data_config: LeRobotDataConfig, norm_stats: NormStats | None):
         self.dataset = dataset
         self.data_config = data_config
         self.norm_stats = norm_stats
@@ -48,7 +48,9 @@ def create_lerobot_dataset(data_config: LeRobotDataConfig, action_horizon: int) 
         image_transforms=image_transforms,
         delta_timestamps=delta_timestamps,
     )
-    norm_stats = NormStats.from_dataset(dataset)
+    norm_stats = None
+    if {"observation.state", "action"}.issubset(dataset_meta.features):
+        norm_stats = NormStats.from_dataset(dataset)
 
     return LeRobotTransformed(dataset, data_config, norm_stats)
 
@@ -70,19 +72,23 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
     images_flat = images.reshape(b * t, *images.shape[2:])  # [B*T, H, W, C]
     # wrist_images_flat = wrist_images.reshape(b * t, *wrist_images.shape[2:])  # [B*T, H, W, C]
 
-    # Stack actions: [B, T, action_dim]
-    actions = torch.stack([obs.action for obs in batch], dim=0)  # [B, T, A]
+    actions, state = None, None
 
-    # Stack state: [B, state_dim]
-    state = torch.stack([obs.state for obs in batch], dim=0)  # [B, S]
+    if batch[0].action is not None:
+        # Stack actions: [B, T, action_dim]
+        actions = torch.stack([obs.action for obs in batch], dim=0)  # [B, T, A]
+
+    if batch[0].state is not None:
+        # Stack state: [B, state_dim]
+        state = torch.stack([obs.state for obs in batch], dim=0)  # [B, S]
 
     return {
-        'observation': {
-            'image': images_flat,
+        "observation": {
+            "image": images_flat,
             # 'wrist_image': wrist_images_flat,
         },
-        'actions': actions,
-        'state': state,
+        "actions": actions,
+        "state": state,
     }
 
 

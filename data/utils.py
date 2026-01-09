@@ -37,7 +37,6 @@ class ObservationMapping:
     image: str = "observation.images.image"
     # wrist_image: str = "observation.images.wrist_image"
 
-    # Fixed mappings (always the same across datasets)
     action: str = dataclasses.field(default="action", init=False)
     state: str = dataclasses.field(default="observation.state", init=False)
     task: str = dataclasses.field(default="task", init=False)
@@ -98,18 +97,20 @@ class Observation:
         return (x - mean) / (std + 1e-6)
 
     @classmethod
-    def from_dict(cls, data: dict, mapping: ObservationMapping, norm_stats: NormStats) -> "Observation":
+    def from_dict(cls, data: dict, mapping: ObservationMapping, norm_stats: NormStats | None) -> "Observation":
         # Process images: float32, [-1, 1], 224x224, [t, h, w, c] (batch added by DataLoader)
         image = cls._process_image(data[mapping.image])
         # wrist_image = cls._process_image(data[mapping.wrist_image])
 
-        # Process actions: [t, a], normalized (batch added by DataLoader)
-        action = data[mapping.action].to(torch.float32)
-        action = cls._normalize(action, norm_stats.actions)
+        action, state = None, None
+        if norm_stats is not None:
+            # Process actions: [t, a], normalized (batch added by DataLoader)
+            action = data[mapping.action].to(torch.float32)
+            action = cls._normalize(action, norm_stats.actions)
 
-        # Process state: [s], normalized (batch added by DataLoader)
-        state = data[mapping.state].to(torch.float32)
-        state = cls._normalize(state, norm_stats.state)
+            # Process state: [s], normalized (batch added by DataLoader)
+            state = data[mapping.state].to(torch.float32)
+            state = cls._normalize(state, norm_stats.state)
 
         return cls(
             image=image,

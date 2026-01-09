@@ -222,7 +222,7 @@ class Predictor(nn.Module):
     def compute_loss(
             self,
             observation: Dict[str, torch.Tensor],
-            actions: torch.Tensor,
+            actions: torch.Tensor = None,
             state: torch.Tensor = None,
     ) -> torch.Tensor:
         """
@@ -236,7 +236,7 @@ class Predictor(nn.Module):
         Returns:
             loss: Scalar loss value
         """
-        b = actions.shape[0]
+        b = observation[self._primary_image_key].shape[0] // self._action_horizon
 
         # Encode with VAE + VJEPA2 fusion
         history_features, vae_latents, n_vae = self.embed_inputs(observation)

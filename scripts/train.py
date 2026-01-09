@@ -270,7 +270,7 @@ class Trainer:
     def train_step(
             self,
             observation: Dict[str, torch.Tensor],
-            actions: torch.Tensor,
+            actions: torch.Tensor = None,
             state: torch.Tensor = None,
     ) -> Dict[str, float]:
         """Single training step."""
@@ -450,12 +450,12 @@ class Trainer:
         while self.step < self.config.num_train_steps:
             for batch in train_loader:
                 # Move batch to device
-                observation = {k: v.to(self.device) for k, v in batch['observation'].items()}
-                actions = batch['actions'].to(self.device)
-                state = batch['state'].to(self.device) if 'state' in batch else None
+                observation = {k: v.to(self.device) for k, v in batch["observation"].items()}
+                actions = batch["actions"].to(self.device) if batch["actions"] is not None else None
+                state = batch["state"].to(self.device) if batch["state"] is not None else None
 
                 # Training step
-                metrics = self.train_step(observation, actions, state=state)
+                metrics = self.train_step(observation, actions=actions, state=state)
 
                 # Accumulate metrics
                 for k, v in metrics.items():
