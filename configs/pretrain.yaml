@@ -23,7 +23,7 @@ datasets:
       - observation.images.image
     image_key: observation.images.image
 
-  - repo_id: IPEC-COMMUNITY/taco_play_lerobot
+  - repo_id: lerobot/taco_play
     sequence_keys:
       - action
       - observation.images.rgb_static
@@ -59,11 +59,17 @@ datasets:
       - observation.images.image
     image_key: observation.images.image
 
-  - repo_id: lerobot/droid_1.0.1
+#  - repo_id: lerobot/droid_1.0.1
+#    sequence_keys:
+#      - action
+#      - camera_extrinsics.exterior_1_left
+#    image_key: camera_extrinsics.exterior_1_left
+
+  - repo_id: n3puiol/berkeley_autolab_ur5
     sequence_keys:
       - action
-      - camera_extrinsics.exterior_1_left
-    image_key: camera_extrinsics.exterior_1_left
+      - observation.images.image
+    image_key: observation.images.image
 
 # Horizon settings
 history_len: 5
