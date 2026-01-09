@@ -9,7 +9,6 @@ datasets:
     sequence_keys:
       - action
       - observation.images.agentview_rgb
-      - observation.images.eye_in_hand_rgb
     image_key: observation.images.agentview_rgb
 
 # Horizon settings
