@@ -71,6 +71,12 @@ datasets:
       - observation.images.image
     image_key: observation.images.image
 
+  - repo_id: n3puiol/ssv2_test
+    sequence_keys:
+      - observation.images.image
+    image_key: observation.images.image
+
+
 # Horizon settings
 history_len: 5
 future_len: 5
