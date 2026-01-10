@@ -23,11 +23,11 @@ datasets:
       - observation.images.image
     image_key: observation.images.image
 
-  - repo_id: lerobot/taco_play
-    sequence_keys:
-      - action
-      - observation.images.rgb_static
-    image_key: observation.images.rgb_static
+  # - repo_id: lerobot/taco_play
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.rgb_static
+  #   image_key: observation.images.rgb_static
 
   - repo_id: lerobot/jaco_play
     sequence_keys:
@@ -59,11 +59,12 @@ datasets:
       - observation.images.image
     image_key: observation.images.image
 
-#  - repo_id: lerobot/droid_1.0.1
-#    sequence_keys:
-#      - action
-#      - camera_extrinsics.exterior_1_left
-#    image_key: camera_extrinsics.exterior_1_left
+  - repo_id: cadene/droid_1.0.1_v30
+    sequence_keys:
+      - action.original
+      - observation.images.exterior_1_left
+    image_key: observation.images.exterior_1_left
+    action_key: action.original
 
   - repo_id: n3puiol/berkeley_autolab_ur5
     sequence_keys:
@@ -71,7 +72,7 @@ datasets:
       - observation.images.image
     image_key: observation.images.image
 
-  - repo_id: n3puiol/ssv2_test
+  - repo_id: n3puiol/something_something_v2_lerobot
     sequence_keys:
       - observation.images.image
     image_key: observation.images.image
