@@ -518,7 +518,10 @@ def main(cfg: DictConfig) -> None:
         data_config = LeRobotDataConfig(
             repo_id=ds_cfg.repo_id,
             sequence_keys=list(ds_cfg.sequence_keys),
-            image_key=ds_cfg.image_key,
+            image_key=ds_cfg.get('image_key', 'observation.images.image'),
+            action_key=ds_cfg.get('action_key', 'action'),
+            state_key=ds_cfg.get('state_key', 'observation.state'),
+            task_key=ds_cfg.get('task_key', 'task'),
         )
         data_configs.append(data_config)
         logging.info(f"Added dataset: {ds_cfg.repo_id}")

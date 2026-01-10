@@ -49,8 +49,8 @@ def create_lerobot_dataset(data_config: LeRobotDataConfig, action_horizon: int) 
         delta_timestamps=delta_timestamps,
     )
     norm_stats = None
-    if {"observation.state", "action"}.issubset(dataset_meta.features):
-        norm_stats = NormStats.from_dataset(dataset)
+    if {data_config.obs.state, data_config.obs.action}.issubset(dataset_meta.features):
+        norm_stats = NormStats.from_dataset(dataset, data_config.obs)
 
     return LeRobotTransformed(dataset, data_config, norm_stats)
 
@@ -66,11 +66,9 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
     """
     # Stack images: [B, T, H, W, C] then flatten to [B*T, H, W, C]
     images = torch.stack([obs.image for obs in batch], dim=0)  # [B, T, H, W, C]
-    # wrist_images = torch.stack([obs.wrist_image for obs in batch], dim=0)  # [B, T, H, W, C]
 
     b, t = images.shape[:2]
     images_flat = images.reshape(b * t, *images.shape[2:])  # [B*T, H, W, C]
-    # wrist_images_flat = wrist_images.reshape(b * t, *wrist_images.shape[2:])  # [B*T, H, W, C]
 
     actions, state = None, None
 

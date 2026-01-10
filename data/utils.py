@@ -6,6 +6,27 @@ import torch.nn.functional as F
 
 
 @dataclasses.dataclass
+class ObservationMapping:
+    image: str
+    action: str
+    state: str
+    task: str
+
+
+@dataclasses.dataclass
+class LeRobotDataConfig:
+    repo_id: str
+    sequence_keys: list[str]
+    image_key: str
+    action_key: str
+    state_key: str
+    task_key: str
+
+    @property
+    def obs(self) -> ObservationMapping:
+        return ObservationMapping(image=self.image_key, action=self.action_key, state=self.state_key, task=self.task_key)
+    
+@dataclasses.dataclass
 class NormStat:
     mean: np.ndarray
     std: np.ndarray
@@ -17,48 +38,26 @@ class NormStats:
     actions: NormStat
 
     @classmethod
-    def from_dataset(cls, dataset) -> "NormStats":
+    def from_dataset(cls, dataset, mapping: ObservationMapping) -> "NormStats":
         """Create NormStats from LeRobotDataset metadata statistics."""
         stats = dataset.meta.stats
         return cls(
             state=NormStat(
-                mean=np.array(stats["observation.state"]["mean"]),
-                std=np.array(stats["observation.state"]["std"]),
+                mean=np.array(stats[mapping.state]["mean"]),
+                std=np.array(stats[mapping.state]["std"]),
             ),
             actions=NormStat(
-                mean=np.array(stats["action"]["mean"]),
-                std=np.array(stats["action"]["std"]),
+                mean=np.array(stats[mapping.action]["mean"]),
+                std=np.array(stats[mapping.action]["std"]),
             )
         )
 
 
 @dataclasses.dataclass
-class ObservationMapping:
-    image: str = "observation.images.image"
-    # wrist_image: str = "observation.images.wrist_image"
-
-    action: str = dataclasses.field(default="action", init=False)
-    state: str = dataclasses.field(default="observation.state", init=False)
-    task: str = dataclasses.field(default="task", init=False)
-
-
-@dataclasses.dataclass
-class LeRobotDataConfig:
-    repo_id: str
-    sequence_keys: list[str]
-    image_key: str = "observation.images.image"
-
-    @property
-    def obs(self) -> ObservationMapping:
-        return ObservationMapping(image=self.image_key)
-
-
-@dataclasses.dataclass
 class Observation:
     image: torch.Tensor  # [t, h, w, c], float32, [-1, 1], 224x224 (batched: [b, t, h, w, c])
-    # wrist_image: torch.Tensor  # [t, h, w, c], float32, [-1, 1], 224x224 (batched: [b, t, h, w, c])
-    action: torch.Tensor  # [t, a], normalized (batched: [b, t, a])
-    state: torch.Tensor  # [s], normalized (batched: [b, s])
+    action: torch.Tensor | None  # [t, a], normalized (batched: [b, t, a])
+    state: torch.Tensor | None  # [s], normalized (batched: [b, s])
     task: str
 
     @staticmethod
@@ -100,7 +99,6 @@ class Observation:
     def from_dict(cls, data: dict, mapping: ObservationMapping, norm_stats: NormStats | None) -> "Observation":
         # Process images: float32, [-1, 1], 224x224, [t, h, w, c] (batch added by DataLoader)
         image = cls._process_image(data[mapping.image])
-        # wrist_image = cls._process_image(data[mapping.wrist_image])
 
         action, state = None, None
         if norm_stats is not None:
@@ -114,7 +112,6 @@ class Observation:
 
         return cls(
             image=image,
-            # wrist_image=wrist_image,
             action=action,
             state=state,
             task=data[mapping.task]
