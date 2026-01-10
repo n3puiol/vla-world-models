@@ -39,7 +39,7 @@ SSV2_FPS = 12
 SSV2_ROBOT_TYPE = "unknown"
 SSV2_IMAGE_HEIGHT = 224
 SSV2_IMAGE_WIDTH = 224
-SSV2_SHARDS = 27
+SSV2_SHARDS = 220
 
 
 def get_features() -> dict:
