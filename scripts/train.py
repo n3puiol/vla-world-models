@@ -222,9 +222,11 @@ class Trainer:
         torch.save(checkpoint, checkpoint_path)
         logging.info(f"Saved checkpoint to {checkpoint_path}" + (f" (new best: {loss:.4f})" if is_best else ""))
 
-        # Save latest checkpoint
+        # Create latest checkpoint as symlink instead of duplicate save
         latest_path = self.checkpoint_dir / "checkpoint_latest.pt"
-        torch.save(checkpoint, latest_path)
+        if latest_path.exists() or latest_path.is_symlink():
+            latest_path.unlink()
+        latest_path.symlink_to(checkpoint_path.name)
 
     def load_checkpoint(self, checkpoint_path: str, reset_step: bool = False):
         """Load training checkpoint.
