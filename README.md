@@ -11,37 +11,37 @@ uv sync
 ### Default training (viola dataset, default model)
 
 ```bash
-uv run python scripts/train.py
+uv run scripts/train.py
 ```  
 
 ### Multi-dataset training
 
 ```bash
-uv run python scripts/train.py --config-name=multi_dataset
+uv run scripts/train.py --config-name=multi_dataset
 ```
 
 ### Override model and training configs
 
 ```bash
-uv run python scripts/train.py model=small training=fast
+uv run scripts/train.py model=small training=fast
 ```  
 
 ### Override individual parameters
 
 ```bash
-uv run python scripts/train.py training.batch_size=16 model.hidden_size=512
+uv run scripts/train.py training.batch_size=16 model.hidden_size=512
 ```  
 
 ### Use multi-dataset with small model
 
 ```bash
-uv run python scripts/train.py --config-name=multi_dataset model=small
+uv run scripts/train.py --config-name=multi_dataset model=small
 ```
 
 ### Finetuning from a checkpoint
 
 ```bash
-uv run python scripts/train.py --config-name=libero training.resume_checkpoint="path/to/checkpoint.pt"
+uv run scripts/train.py --config-name=libero training.resume_checkpoint="path/to/checkpoint.pt"
 ```
 
 ### Downloading and preparing a LeRobot dataset
