@@ -441,6 +441,7 @@ class DiffusionTransformer(nn.Module):
             history_features: torch.Tensor,
             timestep: torch.Tensor,
             action_tokens: Optional[torch.Tensor] = None,
+            state_tokens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         B, T, N, C = x_noisy.shape
 
@@ -454,15 +455,28 @@ class DiffusionTransformer(nn.Module):
         # Time embedding
         t_fea = self.time_encoder(torch.log(timestep + 1e-8))
 
-        # Build context: [history | actions (optional)]
-        context_parts = [history_features]
+        # Build context: [state (optional) | history | actions (optional)]
+        # State token comes first as it represents initial conditions
+        context_parts = []
 
+        # Add state tokens first (always visible, provides grounding)
+        num_state = 0
+        if state_tokens is not None:
+            context_parts.append(state_tokens)
+            num_state = state_tokens.shape[1]
+
+        # Add history features
+        context_parts.append(history_features)
         num_history = history_features.shape[1]
 
+        # Add action tokens with causal masking
         if action_tokens is not None:
             context_parts.append(action_tokens)
             # Use mask with spatial dimension handling
-            ctx_mask = make_block_causal_mask_with_spatial(T, N, num_history, x.device)
+            # State + history tokens are always visible, actions are causally masked
+            ctx_mask = make_block_causal_mask_with_spatial(
+                T, N, num_state + num_history, x.device
+            )
         else:
             ctx_mask = None
 

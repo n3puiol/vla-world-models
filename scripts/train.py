@@ -15,7 +15,7 @@ import wandb
 from tqdm import tqdm
 
 from models.predictor import Predictor, PredictorConfig
-from data import create_data_loader, DataLoaderConfig, LeRobotDataConfig, ObservationMapping
+from data import create_data_loader, DataLoaderConfig, LeRobotDataConfig
 
 
 def init_logging():
@@ -76,10 +76,12 @@ class TrainingConfig:
 
     # WandB
     wandb_enabled: bool = True
+    log_sanity_check_images: bool = False
 
     # Resume
     resume: bool = False
     resume_checkpoint: Optional[str] = None
+    reset_step: bool = False  # Reset step counter when resuming (for fine-tuning)
 
     # Optimizer
     optimizer_type: str = "adamw"
@@ -173,19 +175,22 @@ class Trainer:
         # Training state
         self.step = 0
         self.epoch = 0
+        self.best_loss = float('inf')
+        self.best_step = None
 
         # Setup checkpoint directory
         self.checkpoint_dir = Path(config.checkpoint_dir) / config.exp_name
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
-    def save_checkpoint(self, step: int, is_best: bool = False):
-        """Save training checkpoint."""
+    def save_checkpoint(self, step: int, loss: float = None):
+        """Save training checkpoint. If loss is better than previous best, delete old best."""
         checkpoint = {
             'step': step,
             'epoch': self.epoch,
             'model_state_dict': self.model.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(),
             'config': dataclasses.asdict(self.config),
+            'best_loss': self.best_loss,
         }
 
         if self.scheduler is not None:
@@ -197,40 +202,66 @@ class Trainer:
         if self.scaler is not None:
             checkpoint['scaler_state_dict'] = self.scaler.state_dict()
 
-        # Save regular checkpoint
+        # Check if this is the best checkpoint
+        is_best = loss is not None and loss < self.best_loss
+        if is_best:
+            # Delete previous best checkpoint if it exists
+            if self.best_step is not None:
+                old_best_path = self.checkpoint_dir / f"checkpoint_{self.best_step}.pt"
+                if old_best_path.exists():
+                    old_best_path.unlink()
+                    logging.info(f"Deleted previous best checkpoint: {old_best_path}")
+
+            # Update best tracking
+            self.best_loss = loss
+            self.best_step = step
+            checkpoint['best_loss'] = self.best_loss
+
+        # Save checkpoint
         checkpoint_path = self.checkpoint_dir / f"checkpoint_{step}.pt"
         torch.save(checkpoint, checkpoint_path)
-        logging.info(f"Saved checkpoint to {checkpoint_path}")
+        logging.info(f"Saved checkpoint to {checkpoint_path}" + (f" (new best: {loss:.4f})" if is_best else ""))
 
-        # Save best checkpoint
-        if is_best:
-            best_path = self.checkpoint_dir / "checkpoint_best.pt"
-            torch.save(checkpoint, best_path)
-            logging.info(f"Saved best checkpoint to {best_path}")
-
-        # Save latest checkpoint
+        # Create latest checkpoint as symlink instead of duplicate save
         latest_path = self.checkpoint_dir / "checkpoint_latest.pt"
-        torch.save(checkpoint, latest_path)
+        if latest_path.exists() or latest_path.is_symlink():
+            latest_path.unlink()
+        latest_path.symlink_to(checkpoint_path.name)
 
-    def load_checkpoint(self, checkpoint_path: str):
-        """Load training checkpoint."""
+    def load_checkpoint(self, checkpoint_path: str, reset_step: bool = False):
+        """Load training checkpoint.
+
+        Args:
+            checkpoint_path: Path to checkpoint file.
+            reset_step: If True, reset step/epoch counters and optimizer/scheduler state
+                       (useful for fine-tuning on a different dataset).
+        """
         checkpoint = torch.load(checkpoint_path, map_location=self.device)
 
         self.model.load_state_dict(checkpoint['model_state_dict'])
-        self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        self.step = checkpoint['step']
-        self.epoch = checkpoint['epoch']
 
-        if self.scheduler is not None and 'scheduler_state_dict' in checkpoint:
-            self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+        if reset_step:
+            # For fine-tuning: only load model weights, reset everything else
+            self.step = 0
+            self.epoch = 0
+            logging.info(f"Loaded model weights from {checkpoint_path} (reset step to 0 for fine-tuning)")
+        else:
+            # Normal resume: restore full training state
+            self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+            self.step = checkpoint['step']
+            self.epoch = checkpoint['epoch']
 
+            if self.scheduler is not None and 'scheduler_state_dict' in checkpoint:
+                self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+
+            if self.scaler is not None and 'scaler_state_dict' in checkpoint:
+                self.scaler.load_state_dict(checkpoint['scaler_state_dict'])
+
+            logging.info(f"Loaded checkpoint from {checkpoint_path} (step {self.step})")
+
+        # Always load EMA if available (contains model weight averages)
         if self.ema is not None and 'ema_shadow' in checkpoint:
             self.ema.shadow = checkpoint['ema_shadow']
-
-        if self.scaler is not None and 'scaler_state_dict' in checkpoint:
-            self.scaler.load_state_dict(checkpoint['scaler_state_dict'])
-
-        logging.info(f"Loaded checkpoint from {checkpoint_path} (step {self.step})")
 
     def get_lr(self) -> float:
         """Get current learning rate with warmup."""
@@ -241,7 +272,8 @@ class Trainer:
     def train_step(
             self,
             observation: Dict[str, torch.Tensor],
-            actions: torch.Tensor,
+            actions: torch.Tensor = None,
+            state: torch.Tensor = None,
     ) -> Dict[str, float]:
         """Single training step."""
         self.model.train()
@@ -255,9 +287,9 @@ class Trainer:
         # Forward pass with mixed precision
         if self.config.use_amp:
             with autocast(device_type=self.config.device):
-                loss = self.model.compute_loss(observation, actions, train=True)
+                loss = self.model.compute_loss(observation, actions, state=state)
         else:
-            loss = self.model.compute_loss(observation, actions, train=True)
+            loss = self.model.compute_loss(observation, actions, state=state)
 
         # Backward pass
         self.optimizer.zero_grad()
@@ -363,30 +395,52 @@ class Trainer:
         logging.info(f"Starting training from step {self.step}")
 
         # Initialize WandB
-        if self.config.wandb_enabled and self.step == 0:
-            wandb.init(
-                project=self.config.project_name,
-                name=self.config.exp_name,
-                config=dataclasses.asdict(self.config),
-            )
-            # Save wandb ID
-            (self.checkpoint_dir / "wandb_id.txt").write_text(wandb.run.id)
+        if self.config.wandb_enabled:
+            wandb_id_file = self.checkpoint_dir / "wandb_id.txt"
+            if self.step == 0:
+                # New run
+                wandb.init(
+                    project=self.config.project_name,
+                    name=self.config.exp_name,
+                    config=dataclasses.asdict(self.config),
+                )
+                wandb_id_file.write_text(wandb.run.id)
 
-            # Sanity check: log images from first batch
-            first_batch = next(iter(train_loader))
-            obs = first_batch['observation']
-            # Images are [B*T, H, W, C] in range [-1, 1]
-            num_samples = min(5, obs['image'].shape[0])
-            images_to_log = []
-            for i in range(num_samples):
-                # Concatenate all camera views horizontally
-                views = [obs[key][i].numpy() for key in obs.keys()]
-                concat_img = np.concatenate(views, axis=1)
-                # Convert from [-1, 1] to [0, 255] uint8
-                concat_img = ((concat_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
-                images_to_log.append(wandb.Image(concat_img))
-            wandb.log({"camera_views": images_to_log}, step=0)
-            logging.info(f"Logged {num_samples} sanity check images to wandb")
+                # Sanity check: log images from first batch
+                if self.config.log_sanity_check_images:
+                    first_batch = next(iter(train_loader))
+                    obs = first_batch['observation']
+                    # Images are [B*T, H, W, C] in range [-1, 1]
+                    num_samples = min(5, obs['image'].shape[0])
+                    images_to_log = []
+                    for i in range(num_samples):
+                        # Concatenate all camera views horizontally
+                        views = [obs[key][i].numpy() for key in obs.keys()]
+                        concat_img = np.concatenate(views, axis=1)
+                        # Convert from [-1, 1] to [0, 255] uint8
+                        concat_img = ((concat_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
+                        images_to_log.append(wandb.Image(concat_img))
+                    wandb.log({"camera_views": images_to_log}, step=0)
+                    logging.info(f"Logged {num_samples} sanity check images to wandb")
+            elif wandb_id_file.exists():
+                # Resume existing run
+                wandb_id = wandb_id_file.read_text().strip()
+                wandb.init(
+                    project=self.config.project_name,
+                    id=wandb_id,
+                    resume="must",
+                    config=dataclasses.asdict(self.config),
+                )
+                logging.info(f"Resumed wandb run: {wandb_id}")
+            else:
+                # Resuming but no wandb ID found - start new run
+                wandb.init(
+                    project=self.config.project_name,
+                    name=self.config.exp_name,
+                    config=dataclasses.asdict(self.config),
+                )
+                wandb_id_file.write_text(wandb.run.id)
+                logging.info(f"Started new wandb run (no previous ID found): {wandb.run.id}")
 
         pbar = tqdm(
             total=self.config.num_train_steps,
@@ -398,11 +452,12 @@ class Trainer:
         while self.step < self.config.num_train_steps:
             for batch in train_loader:
                 # Move batch to device
-                observation = {k: v.to(self.device) for k, v in batch['observation'].items()}
-                actions = batch['actions'].to(self.device)
+                observation = {k: v.to(self.device) for k, v in batch["observation"].items()}
+                actions = batch["actions"].to(self.device) if batch["actions"] is not None else None
+                state = batch["state"].to(self.device) if batch["state"] is not None else None
 
                 # Training step
-                metrics = self.train_step(observation, actions)
+                metrics = self.train_step(observation, actions=actions, state=state)
 
                 # Accumulate metrics
                 for k, v in metrics.items():
@@ -425,7 +480,8 @@ class Trainer:
 
                 # Checkpointing
                 if self.step % self.config.save_interval == 0 and self.step > 0:
-                    self.save_checkpoint(self.step)
+                    avg_loss = sum(accumulated_metrics.get('loss', [metrics['loss']])) / max(len(accumulated_metrics.get('loss', [1])), 1)
+                    self.save_checkpoint(self.step, loss=avg_loss)
 
                 # Log predicted future images
                 if self.config.wandb_enabled and self.step % self.config.eval_interval == 0 and self.step > 0:
@@ -439,8 +495,8 @@ class Trainer:
 
             self.epoch += 1
 
-        # Final checkpoint
-        self.save_checkpoint(self.step, is_best=True)
+        # Final checkpoint (use best_loss to ensure it's saved)
+        self.save_checkpoint(self.step, loss=self.best_loss)
         logging.info("Training completed!")
         pbar.close()
 
@@ -464,14 +520,10 @@ def main(cfg: DictConfig) -> None:
         data_config = LeRobotDataConfig(
             repo_id=ds_cfg.repo_id,
             sequence_keys=list(ds_cfg.sequence_keys),
-            norm_stats_dir=ds_cfg.norm_stats_dir,
-            obs=ObservationMapping(
-                image=ds_cfg.obs.image,
-                wrist_image=ds_cfg.obs.wrist_image,
-                action=ds_cfg.obs.action,
-                state=ds_cfg.obs.state,
-                prompt=ds_cfg.obs.prompt,
-            )
+            image_key=ds_cfg.get('image_key', 'observation.images.image'),
+            action_key=ds_cfg.get('action_key', 'action'),
+            state_key=ds_cfg.get('state_key', 'observation.state'),
+            task_key=ds_cfg.get('task_key', 'task'),
         )
         data_configs.append(data_config)
         logging.info(f"Added dataset: {ds_cfg.repo_id}")
@@ -482,11 +534,12 @@ def main(cfg: DictConfig) -> None:
         hidden_size=cfg.model.hidden_size,
         num_heads=cfg.model.num_heads,
         num_layers=cfg.model.num_layers,
-        video_depth=cfg.model.video_depth,
         horizon=future_len,
         history_len=history_len,
         num_denoise_steps=cfg.model.num_denoise_steps,
-        num_cross_view_layers=cfg.model.num_cross_view_layers,
+        vae_repo=cfg.model.vae_repo,
+        vjepa_repo=cfg.model.vjepa_repo,
+        state_dim=cfg.model.get('state_dim', 8),  # Robot state dimension
     )
 
     # Create training config from hydra config
@@ -508,8 +561,10 @@ def main(cfg: DictConfig) -> None:
         exp_name=cfg.exp_name,
         project_name=cfg.project_name,
         wandb_enabled=cfg.training.wandb_enabled,
+        log_sanity_check_images=cfg.training.get('log_sanity_check_images', False),
         resume=cfg.training.resume,
         resume_checkpoint=cfg.training.resume_checkpoint,
+        reset_step=cfg.training.get('reset_step', False),
         optimizer_type=cfg.training.optimizer_type,
         adam_beta1=cfg.training.adam_beta1,
         adam_beta2=cfg.training.adam_beta2,
@@ -538,7 +593,7 @@ def main(cfg: DictConfig) -> None:
 
     # Resume if needed
     if config.resume and config.resume_checkpoint:
-        trainer.load_checkpoint(config.resume_checkpoint)
+        trainer.load_checkpoint(config.resume_checkpoint, reset_step=config.reset_step)
 
     # Start training
     trainer.train(train_loader)

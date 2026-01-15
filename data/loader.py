@@ -3,6 +3,7 @@ from typing import Dict, List
 
 import torch
 from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata, LeRobotDataset
+from lerobot.datasets.transforms import ImageTransformsConfig, ImageTransforms
 
 from .utils import LeRobotDataConfig, Observation, NormStats
 
@@ -17,7 +18,7 @@ class DataLoaderConfig:
 
 
 class LeRobotTransformed(torch.utils.data.Dataset):
-    def __init__(self, dataset: LeRobotDataset, data_config: LeRobotDataConfig, norm_stats: NormStats):
+    def __init__(self, dataset: LeRobotDataset, data_config: LeRobotDataConfig, norm_stats: NormStats | None):
         self.dataset = dataset
         self.data_config = data_config
         self.norm_stats = norm_stats
@@ -26,20 +27,33 @@ class LeRobotTransformed(torch.utils.data.Dataset):
         return len(self.dataset)
 
     def __getitem__(self, index: int) -> Observation:
-        return Observation.from_dict(self.dataset[index], self.data_config.obs, self.norm_stats)
+        try:
+            return Observation.from_dict(self.dataset[index], self.data_config.obs, self.norm_stats)
+        except Exception as e:
+            raise RuntimeError(f"Error processing index {index} in dataset {self.data_config.repo_id}.") from e
 
 
 def create_lerobot_dataset(data_config: LeRobotDataConfig, action_horizon: int) -> torch.utils.data.Dataset:
     dataset_meta = LeRobotDatasetMetadata(data_config.repo_id)
+    transforms_config = ImageTransformsConfig(
+        enable=True,
+        max_num_transforms=3,
+        random_order=True,
+    )
     horizon = range(action_horizon)
+    image_transforms = ImageTransforms(transforms_config)
+    delta_timestamps = {
+        key: [t / dataset_meta.fps for t in horizon]
+        for key in data_config.sequence_keys
+    }
     dataset = LeRobotDataset(
         data_config.repo_id,
-        delta_timestamps={
-            key: [t / dataset_meta.fps for t in horizon]
-            for key in data_config.sequence_keys
-        },
+        image_transforms=image_transforms,
+        delta_timestamps=delta_timestamps,
     )
-    norm_stats = NormStats.load(data_config.norm_stats_dir)
+    norm_stats = None
+    if {data_config.obs.state, data_config.obs.action}.issubset(dataset_meta.features):
+        norm_stats = NormStats.from_dataset(dataset, data_config.obs)
 
     return LeRobotTransformed(dataset, data_config, norm_stats)
 
@@ -51,24 +65,30 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
     Returns a dict with:
         - 'observation': Dict mapping view names to images [B*T, H, W, C]
         - 'actions': Action tensor [B, T, action_dim]
+        - 'state': State tensor [B, state_dim]
     """
     # Stack images: [B, T, H, W, C] then flatten to [B*T, H, W, C]
     images = torch.stack([obs.image for obs in batch], dim=0)  # [B, T, H, W, C]
-    wrist_images = torch.stack([obs.wrist_image for obs in batch], dim=0)  # [B, T, H, W, C]
 
     b, t = images.shape[:2]
     images_flat = images.reshape(b * t, *images.shape[2:])  # [B*T, H, W, C]
-    wrist_images_flat = wrist_images.reshape(b * t, *wrist_images.shape[2:])  # [B*T, H, W, C]
 
-    # Stack actions: [B, T, action_dim]
-    actions = torch.stack([obs.action for obs in batch], dim=0)  # [B, T, A]
+    actions, state = None, None
+
+    if batch[0].action is not None:
+        # Stack actions: [B, T, action_dim]
+        actions = torch.stack([obs.action for obs in batch], dim=0)  # [B, T, A]
+
+    if batch[0].state is not None:
+        # Stack state: [B, state_dim]
+        state = torch.stack([obs.state for obs in batch], dim=0)  # [B, S]
 
     return {
-        'observation': {
-            'image': images_flat,
-            'wrist_image': wrist_images_flat,
+        "observation": {
+            "image": images_flat,
         },
-        'actions': actions,
+        "actions": actions,
+        "state": state,
     }
 
 

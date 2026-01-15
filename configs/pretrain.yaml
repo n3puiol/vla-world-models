@@ -1,0 +1,96 @@
+defaults:
+  - model: default
+  - training: default
+  - _self_
+
+# Multiple datasets (concatenated)
+datasets:
+  - repo_id: IPEC-COMMUNITY/viola_lerobot
+    sequence_keys:
+      - action
+      - observation.images.agentview_rgb
+    image_key: observation.images.agentview_rgb
+
+  - repo_id: IPEC-COMMUNITY/stanford_hydra_dataset_lerobot
+    sequence_keys:
+      - action
+      - observation.images.image
+    image_key: observation.images.image
+
+  - repo_id: IPEC-COMMUNITY/utaustin_mutex_lerobot
+    sequence_keys:
+      - action
+      - observation.images.image
+    image_key: observation.images.image
+
+  # - repo_id: lerobot/taco_play
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.rgb_static
+  #   image_key: observation.images.rgb_static
+
+  - repo_id: lerobot/jaco_play
+    sequence_keys:
+      - action
+      - observation.images.image
+    image_key: observation.images.image
+
+  - repo_id: lerobot/austin_sirius_dataset
+    sequence_keys:
+      - action
+      - observation.images.image
+    image_key: observation.images.image
+
+  - repo_id: lerobot/austin_sailor_dataset
+    sequence_keys:
+      - action
+      - observation.images.image
+    image_key: observation.images.image
+
+  - repo_id: lerobot/toto
+    sequence_keys:
+      - action
+      - observation.images.image
+    image_key: observation.images.image
+
+  - repo_id: BrunoM42/fractal20220817_data_lerobot
+    sequence_keys:
+      - action
+      - observation.images.image
+    image_key: observation.images.image
+
+  - repo_id: cadene/droid_1.0.1_v30
+    sequence_keys:
+      - action.original
+      - observation.images.exterior_1_left
+    image_key: observation.images.exterior_1_left
+    action_key: action.original
+
+  - repo_id: n3puiol/berkeley_autolab_ur5
+    sequence_keys:
+      - action
+      - observation.images.image
+    image_key: observation.images.image
+
+  - repo_id: n3puiol/something_something_v2_lerobot
+    sequence_keys:
+      - observation.images.image
+    image_key: observation.images.image
+
+
+# Horizon settings
+history_len: 5
+future_len: 5
+
+# Experiment settings
+description: ""
+exp_name: predictor_pretrain_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
+project_name: hallucinator
+
+# Hydra settings
+hydra:
+  run:
+    dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}
+  sweep:
+    dir: multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}
+    subdir: ${hydra.job.num}

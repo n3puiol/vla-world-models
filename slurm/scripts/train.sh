@@ -1,6 +1,6 @@
 #!/bin/bash
 
-#SBATCH --time=20:00:00
+#SBATCH --time=24:00:00
 #SBATCH --cpus-per-task=8
 #SBATCH --ntasks=1
 #SBATCH --mem=64G
@@ -8,25 +8,11 @@
 #SBATCH --output=slurm/outputs/%j_%x.out
 #SBATCH --gpus-per-node=a100:1
 
-# Exit on error
-set -e
-
-# Print job info
-echo "Job ID: $SLURM_JOB_ID"
-echo "Node: $SLURM_NODELIST"
-echo "Start time: $(date)"
-echo "Working directory: $(pwd)"
-
-# Load modules
+source "$HOME"/.bashrc
 module load Miniconda3/22.11.1-1
-
-# Activate virtual environment
 conda activate hallucinator
 
 # Navigate to project root
-cd "${SLURM_SUBMIT_DIR:-.}"
+cd "${SLURM_SUBMIT_DIR:-.}" || exit
 
-# Run training
-python scripts/train.py
-
-echo "End time: $(date)"
+python scripts/train.py --config-name=pretrain

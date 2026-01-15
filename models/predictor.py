@@ -6,26 +6,33 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from diffusers import AutoencoderKL
+from transformers import AutoVideoProcessor, AutoModel
 
-from .dit import DiffusionTransformer, MultiViewVideoTransformer
-from .utils import apply_augmentations
+from .dit import DiffusionTransformer
+from .fusion import Fusion
 
 
 @dataclasses.dataclass
 class PredictorConfig:
     in_channel: int = 4
-    hidden_size: int = 1024
+    hidden_size: int = 1024  # Also used as vjepa_dim (must match VJEPA output dim)
     num_heads: int = 16
     num_layers: int = 24
-    video_depth: int = 12
     horizon: int = 5
     history_len: int = 5
     num_denoise_steps: int = 12
-    num_cross_view_layers: int = 2
-    primary_image_key: str = "base_0_rgb"
+    primary_image_key: str = "image"
     ignore_image_keys: list = dataclasses.field(default_factory=list)
 
+    # VAE config
+    vae_repo: str = "stabilityai/sd-vae-ft-mse"
+
+    # VJEPA2 config
+    vjepa_repo: str = "facebook/vjepa2-vitl-fpc64-256"
+    num_fusion_layers: int = 4  # Number of VAE-VJEPA cross-attention layers
+
     action_dim: int = 7
+    state_dim: int = 8
     action_horizon: int = 10
     max_token_len: int = 100
 
@@ -48,28 +55,44 @@ class Predictor(nn.Module):
 
         # Load VAE
         self._vae = AutoencoderKL.from_pretrained(
-            "stabilityai/sd-vae-ft-mse",
+            config.vae_repo,
             torch_dtype=config.dtype
         ).to(config.device)
         self._vae.eval()
-        # Freeze VAE parameters
         for param in self._vae.parameters():
             param.requires_grad = False
         self._vae_scaling_factor = self._vae.config.scaling_factor
 
-        # Video encoder for multi-view processing
-        self._video_encoder = MultiViewVideoTransformer(
-            in_channel=config.in_channel,
-            dim=config.hidden_size,
-            depth=config.video_depth,
-            num_heads=config.num_heads,
-            num_cross_attn_layers=config.num_cross_view_layers,
-        ).to(config.device)
+        # Load VJEPA2
+        self._vjepa = AutoModel.from_pretrained(config.vjepa_repo).to(config.device)
+        self._vjepa_processor = AutoVideoProcessor.from_pretrained(config.vjepa_repo)
+        self._vjepa.eval()
+        for param in self._vjepa.parameters():
+            param.requires_grad = False
+
+        # Project VAE latents (4 channels) to hidden_size
+        self._vae_proj = nn.Linear(config.in_channel, config.hidden_size).to(config.device)
+
+        # Cross-attention layers for fusing VAE and VJEPA2 features
+        self._vae_vjepa_cross_attn = nn.ModuleList(
+            [Fusion(config.hidden_size, config.num_heads).to(config.device) for _ in range(config.num_fusion_layers)]
+        )
 
         # Action embedder
-        self._action_embedder = nn.Linear(config.action_dim, config.hidden_size).to(config.device)
+        self._action_embedder = nn.Sequential(
+            nn.Linear(config.action_dim, config.hidden_size),
+            nn.SiLU(),
+            nn.Linear(config.hidden_size, config.hidden_size),
+        ).to(config.device)
 
-        # Diffusion transformer
+        # State embedder - embeds robot proprioception as a conditioning token
+        self._state_embedder = nn.Sequential(
+            nn.Linear(config.state_dim, config.hidden_size),
+            nn.SiLU(),
+            nn.Linear(config.hidden_size, config.hidden_size),
+        ).to(config.device)
+
+        # Diffusion transformer for VAE latent space
         self._diffusion_transformer = DiffusionTransformer(
             in_channel=config.in_channel,
             hidden_size=config.hidden_size,
@@ -86,7 +109,6 @@ class Predictor(nn.Module):
         Returns:
             latents: [B, C, H', W']
         """
-        # Convert to NCHW format
         images = images.permute(0, 3, 1, 2)  # [B, C, H, W]
 
         with torch.no_grad():
@@ -96,109 +118,147 @@ class Predictor(nn.Module):
 
         return latents
 
-    def embed_inputs_multi_view(
-            self,
-            observation: Dict[str, torch.Tensor],
-            train: bool = False,
-    ) -> tuple[list[torch.Tensor], torch.Tensor]:
-        """
-        Encode all available camera views and return embeddings.
+    def _encode_with_vjepa(self, images: torch.Tensor) -> torch.Tensor:
+        """Encode video frames using VJEPA2.
 
         Args:
-            observation: Dict mapping view names to images [B, H, W, C]
-            train: Whether in training mode (apply augmentations)
+            images: [B, T, H, W, C] in range [-1, 1]
+
+        Returns:
+            features: [B, N, vjepa_dim] where N is number of spatiotemporal tokens
+        """
+        b, t, h, w, c = images.shape
+
+        # Convert from [-1, 1] to [0, 255] uint8 for processor
+        images_uint8 = ((images + 1.0) / 2.0 * 255).clamp(0, 255).to(torch.uint8)
+
+        # Convert to [B, T, C, H, W] format expected by processor
+        images_tchw = images_uint8.permute(0, 1, 4, 2, 3)  # [B, T, C, H, W]
+
+        # Process each batch item
+        all_features = []
+        for i in range(b):
+            video = images_tchw[i]  # [T, C, H, W]
+            processed = self._vjepa_processor(video, return_tensors="pt")
+            processed = {k: v.to(images.device) for k, v in processed.items()}
+
+            with torch.no_grad():
+                features = self._vjepa.get_vision_features(**processed)  # [1, N, C]
+            all_features.append(features)
+
+        return torch.cat(all_features, dim=0)  # [B, N, vjepa_dim]
+
+    def _fuse_vae_vjepa(
+            self,
+            vae_features: torch.Tensor,
+            vjepa_features: torch.Tensor,
+    ) -> torch.Tensor:
+        """Fuse VAE and VJEPA2 features using cross-attention.
+
+        Args:
+            vae_features: [B, T, N_vae, in_channel] - VAE latents
+            vjepa_features: [B, N_vjepa, vjepa_dim] - VJEPA2 features
+
+        Returns:
+            fused_features: [B, T * N_vae, hidden_size]
+        """
+        b, t, n_vae, c = vae_features.shape
+
+        # Project VAE features to hidden_size
+        vae_flat = vae_features.reshape(b, t * n_vae, c)  # [B, T*N_vae, in_channel]
+        vae_proj = self._vae_proj(vae_flat)  # [B, T*N_vae, hidden_size]
+
+        # Apply cross-attention layers
+        fused = vae_proj
+        for cross_attn in self._vae_vjepa_cross_attn:
+            fused = cross_attn(fused, vjepa_features)
+
+        return fused  # [B, T*N_vae, hidden_size]
+
+    def embed_inputs(
+            self,
+            observation: Dict[str, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+        """
+        Encode observations using VAE and VJEPA2, then fuse with cross-attention.
+
+        Args:
+            observation: Dict mapping view names to images [B*T, H, W, C] in [-1, 1]
 
         Returns:
             Tuple of:
-                - List of embeddings for all views, each [B, N, C]
-                - Primary view embedding for loss computation [B, N, C]
+                - fused_history_features: [B, history_len * N_vae, hidden_size]
+                - vae_latents: [B, T, N_vae, in_channel] for all timesteps
+                - n_vae: Number of VAE spatial tokens
         """
-        all_embeddings = []
-        primary_embedding = None
+        # Get primary view images
+        primary_images = observation[self._primary_image_key]  # [B*T, H, W, C]
 
-        # Sort keys to ensure consistent ordering (primary key first)
-        image_keys = sorted(
-            observation.keys(),
-            key=lambda k: (k != self._primary_image_key, k)
-        )
+        # Encode with VAE
+        vae_latents = self._encode_with_vae(primary_images)  # [B*T, C, H', W']
+        bt, c, h_lat, w_lat = vae_latents.shape
+        n_vae = h_lat * w_lat
 
-        for key in image_keys:
-            if key in self._ignore_image_keys:
-                continue
+        # Reshape VAE latents
+        b = bt // self._action_horizon
+        t = self._action_horizon
+        vae_latents = vae_latents.permute(0, 2, 3, 1)  # [B*T, H', W', C]
+        vae_latents = vae_latents.reshape(b, t, h_lat * w_lat, c)  # [B, T, N_vae, C]
 
-            images = observation[key]
+        # Get history frames for VJEPA2
+        images = primary_images.reshape(b, t, *primary_images.shape[1:])
+        history_images = images[:, :self._history_len]  # [B, history_len, H, W, C]
 
-            # Apply augmentations during training
-            if train:
-                images = apply_augmentations(images, key)
+        # Encode history with VJEPA2
+        vjepa_history = self._encode_with_vjepa(history_images)  # [B, N_vjepa, vjepa_dim]
 
-            embedding = self._encode_with_vae(images)
+        # Fuse VAE history features with VJEPA2 features
+        vae_history = vae_latents[:, :self._history_len]  # [B, history_len, N_vae, C]
+        fused_history = self._fuse_vae_vjepa(vae_history, vjepa_history)
 
-            # Reshape: [B, C, H', W'] -> [B, N, C] where N = H' * W'
-            b, c, h, w = embedding.shape
-            embedding = embedding.permute(0, 2, 3, 1).reshape(b, -1, c)  # [B, N, C]
-
-            all_embeddings.append(embedding)
-
-            if key == self._primary_image_key:
-                primary_embedding = embedding
-
-        if primary_embedding is None:
-            primary_embedding = all_embeddings[0]
-
-        return all_embeddings, primary_embedding
+        return fused_history, vae_latents, n_vae
 
     def compute_loss(
             self,
             observation: Dict[str, torch.Tensor],
-            actions: torch.Tensor,
-            train: bool = True,
+            actions: torch.Tensor = None,
+            state: torch.Tensor = None,
     ) -> torch.Tensor:
         """
-        Compute training loss for video prediction.
+        Compute training loss for video prediction (VAE flow matching).
 
         Args:
             observation: Dict mapping view names to images [B*T, H, W, C]
             actions: Action sequence [B, T, action_dim]
-            train: Whether in training mode
+            state: Robot proprioception state [B, state_dim]
 
         Returns:
             loss: Scalar loss value
         """
-        b = actions.shape[0]
-        t = self._action_horizon
+        b = observation[self._primary_image_key].shape[0] // self._action_horizon
 
-        # Multi-view path: encode all views
-        all_view_embeddings, primary_embedding = self.embed_inputs_multi_view(
-            observation, train=train
-        )
+        # Encode with VAE + VJEPA2 fusion
+        history_features, vae_latents, n_vae = self.embed_inputs(observation)
 
-        # Reshape embeddings to [B, T, N, C] format
-        view_embeddings_reshaped = []
-        for emb in all_view_embeddings:
-            emb_reshaped = emb.reshape(b, t, -1, self.config.in_channel)
-            view_embeddings_reshaped.append(emb_reshaped)
+        # Future VAE latents (target for prediction)
+        future = vae_latents[:, self._history_len:]  # [B, horizon, N_vae, C]
 
-        primary_embedding = primary_embedding.reshape(b, t, -1, self.config.in_channel)
-
-        # Extract history portion for each view
-        history_views = [v[:, :self._history_len] for v in view_embeddings_reshaped]
-
-        # Get history features using multi-view encoder
-        history_features = self._video_encoder(history_views)
-
-        # Future is only from primary view (for loss computation)
-        future = primary_embedding[:, self._history_len:]
-
+        # Action features
         if actions is not None:
             action_window = actions[:, self._history_len:]
             action_features = self._action_embedder(action_window)
         else:
             action_features = None
 
+        # State features - embed as a single token [B, 1, hidden_size]
+        if state is not None:
+            state_features = self._state_embedder(state).unsqueeze(1)  # [B, 1, hidden_size]
+        else:
+            state_features = None
+
         # Generate noise and timesteps
         noise = torch.randn_like(future)
-        timestep = torch.rand(b, device=future.device) * 0.96 + 0.02  # [0.02, 0.98]
+        timestep = torch.rand(b, device=future.device) * 0.96 + 0.02
 
         # Flow matching training
         t_expanded = timestep[:, None, None, None]
@@ -209,6 +269,7 @@ class Predictor(nn.Module):
             x_noisy=x_t,
             history_features=history_features,
             action_tokens=action_features,
+            state_tokens=state_features,
             timestep=timestep,
         )
 
@@ -226,7 +287,6 @@ class Predictor(nn.Module):
         """
         b, t, n, c = latents.shape
 
-        # Infer spatial dimensions (assuming square latent space)
         h_latent = int(math.sqrt(n))
         w_latent = h_latent
         if h_latent * w_latent != n:
@@ -235,26 +295,15 @@ class Predictor(nn.Module):
                 f"Expected perfect square."
             )
 
-        # Reshape to [B, T, H', W', C]
         latents = latents.reshape(b, t, h_latent, w_latent, c)
-
-        # Flatten batch and time
         latents_flat = latents.reshape(-1, h_latent, w_latent, c)
-
-        # Scale latents back
         latents_flat = latents_flat / self._vae_scaling_factor
-
-        # Convert to NCHW format
         latents_flat = latents_flat.permute(0, 3, 1, 2)
 
-        # Decode
         with torch.no_grad():
             decoded = self._vae.decode(latents_flat).sample
 
-        # Convert back to NHWC
         decoded = decoded.permute(0, 2, 3, 1)
-
-        # Reshape back to include time dimension
         decoded = decoded.reshape(b, t, *decoded.shape[1:])
 
         return decoded
@@ -262,7 +311,8 @@ class Predictor(nn.Module):
     def predict_future(
             self,
             observation: Dict[str, torch.Tensor],
-            actions: torch.Tensor,
+            actions: torch.Tensor = None,
+            state: torch.Tensor = None,
             decode_to_images: bool = False,
     ) -> torch.Tensor:
         """Predict future states using flow matching inference.
@@ -270,78 +320,71 @@ class Predictor(nn.Module):
         Args:
             observation: Dict mapping view names to images [B*T, H, W, C]
             actions: Action sequence [B, T, action_dim]
+            state: Robot proprioception state [B, state_dim]
             decode_to_images: Whether to decode latents to images
 
         Returns:
             predictions: Either latents [B, horizon, N, C] or images [B, horizon, H, W, C]
         """
-        b = actions.shape[0]
-        t = self._action_horizon
+        b = observation[self._primary_image_key].shape[0] // self._action_horizon
 
-        all_view_embeddings, primary_embedding = self.embed_inputs_multi_view(
-            observation, train=False
-        )
+        # Encode with VAE + VJEPA2 fusion
+        history_features, vae_latents, n_vae = self.embed_inputs(observation)
 
-        view_embeddings_reshaped = []
-        for emb in all_view_embeddings:
-            emb_reshaped = emb.reshape(b, t, -1, self.config.in_channel)
-            view_embeddings_reshaped.append(emb_reshaped)
+        c = self.config.in_channel
 
-        primary_embedding = primary_embedding.reshape(b, t, -1, self.config.in_channel)
-        _, _, N, C = primary_embedding.shape
-
-        history_views = [v[:, :self._history_len] for v in view_embeddings_reshaped]
-        history_features = self._video_encoder(history_views)
-
+        # Action features
         if actions is not None:
-            action_window = actions[
-                :, self._history_len: self._history_len + self._horizon
-            ]
+            action_window = actions[:, self._history_len:self._history_len + self._horizon]
             action_features = self._action_embedder(action_window)
         else:
             action_features = None
 
+        # State features - embed as a single token [B, 1, hidden_size]
+        if state is not None:
+            state_features = self._state_embedder(state).unsqueeze(1)  # [B, 1, hidden_size]
+        else:
+            state_features = None
+
         # Initialize with noise
-        x_t = torch.randn(b, self._horizon, N, C, device=primary_embedding.device)
+        x_t = torch.randn(b, self._horizon, n_vae, c, device=vae_latents.device)
 
         num_steps = self._num_denoise_steps
         step_size = 1.0 / num_steps
         timesteps = torch.linspace(0.0, 1.0 - step_size, num_steps, device=x_t.device)
 
-        # Choose solver based on num_denoise_steps
         use_heun = num_steps >= 10
 
         if use_heun:
-            # Heun's method (second-order)
             for timestep in timesteps:
                 t_batch = torch.full((b,), timestep, device=x_t.device)
                 t_next_batch = torch.full((b,), min(timestep + step_size, 1.0), device=x_t.device)
 
-                # Predictor: Euler step
                 k1 = self._diffusion_transformer(
                     x_noisy=x_t,
                     history_features=history_features,
                     action_tokens=action_features,
+                    state_tokens=state_features,
                     timestep=t_batch,
                 )
                 x_pred = x_t + k1 * step_size
 
-                # Corrector: average slopes
                 k2 = self._diffusion_transformer(
                     x_noisy=x_pred,
                     history_features=history_features,
                     action_tokens=action_features,
+                    state_tokens=state_features,
                     timestep=t_next_batch,
                 )
                 x_t = x_t + (k1 + k2) * (step_size / 2.0)
         else:
-            # Euler method (first-order)
             for timestep in timesteps:
                 t_batch = torch.full((b,), timestep, device=x_t.device)
                 v_pred = self._diffusion_transformer(
                     x_noisy=x_t,
                     history_features=history_features,
                     action_tokens=action_features,
+                    state_tokens=state_features,
                     timestep=t_batch,
                 )
                 x_t = x_t + v_pred * step_size
@@ -353,9 +396,9 @@ class Predictor(nn.Module):
         return predicted_latents
 
     def get_trainable_parameters(self):
-        """Get parameters that should be trained (excluding frozen VAE)."""
+        """Get parameters that should be trained (excluding frozen VAE and VJEPA2)."""
         trainable_params = []
         for name, param in self.named_parameters():
-            if not name.startswith('_vae'):
+            if not name.startswith('_vae') and not name.startswith('_vjepa'):
                 trainable_params.append(param)
         return trainable_params

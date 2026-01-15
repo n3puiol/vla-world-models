@@ -9,21 +9,15 @@ datasets:
     sequence_keys:
       - action
       - observation.images.agentview_rgb
-      - observation.images.eye_in_hand_rgb
-    norm_stats_dir: ./assets/IPEC-COMMUNITY/viola_lerobot
-    obs:
-      image: observation.images.agentview_rgb
-      wrist_image: observation.images.eye_in_hand_rgb
-      action: action
-      state: observation.state
-      prompt: task
+    image_key: observation.images.agentview_rgb
 
 # Horizon settings
 history_len: 5
 future_len: 5
 
 # Experiment settings
-exp_name: predictor_${model.hidden_size}_${training.batch_size}
+description: ""
+exp_name: predictor_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
 project_name: hallucinator
 
 # Hydra settings

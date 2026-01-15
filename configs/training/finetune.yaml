@@ -1,0 +1,42 @@
+# Training configuration
+batch_size: 2
+learning_rate: 1e-6
+num_train_steps: 100000
+warmup_steps: 2000
+weight_decay: 1e-4
+gradient_clip: 1.0
+use_amp: true
+
+# EMA
+ema_decay: 0.999
+
+# Logging and checkpointing
+log_interval: 100
+save_interval: 5000
+eval_interval: 1000
+checkpoint_dir: checkpoints
+
+# WandB
+wandb_enabled: true
+log_sanity_check_images: false
+
+# Resume
+resume: true
+resume_checkpoint: null
+reset_step: true
+
+# Optimizer
+optimizer_type: adamw
+adam_beta1: 0.9
+adam_beta2: 0.999
+adam_eps: 1e-8
+
+# Scheduler
+lr_schedule: cosine
+min_lr: 1e-6
+
+# DataLoader
+num_workers: 4
+shuffle: true
+pin_memory: true
+drop_last: true

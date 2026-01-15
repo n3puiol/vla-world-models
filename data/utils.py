@@ -1,12 +1,31 @@
 import dataclasses
-import json
-import pathlib
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
 
+@dataclasses.dataclass
+class ObservationMapping:
+    image: str
+    action: str
+    state: str
+    task: str
+
+
+@dataclasses.dataclass
+class LeRobotDataConfig:
+    repo_id: str
+    sequence_keys: list[str]
+    image_key: str
+    action_key: str
+    state_key: str
+    task_key: str
+
+    @property
+    def obs(self) -> ObservationMapping:
+        return ObservationMapping(image=self.image_key, action=self.action_key, state=self.state_key, task=self.task_key)
+    
 @dataclasses.dataclass
 class NormStat:
     mean: np.ndarray
@@ -19,47 +38,27 @@ class NormStats:
     actions: NormStat
 
     @classmethod
-    def load(cls, directory: str) -> "NormStats":
-        path = pathlib.Path(directory) / "norm_stats.json"
-        if not path.exists():
-            raise FileNotFoundError(f"Norm stats file not found at: {path}")
-        content = json.loads(path.read_text())["norm_stats"]
+    def from_dataset(cls, dataset, mapping: ObservationMapping) -> "NormStats":
+        """Create NormStats from LeRobotDataset metadata statistics."""
+        stats = dataset.meta.stats
         return cls(
             state=NormStat(
-                mean=np.array(content["state"]["mean"]),
-                std=np.array(content["state"]["std"]),
+                mean=np.array(stats[mapping.state]["mean"]),
+                std=np.array(stats[mapping.state]["std"]),
             ),
             actions=NormStat(
-                mean=np.array(content["actions"]["mean"]),
-                std=np.array(content["actions"]["std"]),
+                mean=np.array(stats[mapping.action]["mean"]),
+                std=np.array(stats[mapping.action]["std"]),
             )
         )
 
 
 @dataclasses.dataclass
-class ObservationMapping:
-    image: str = "observation.images.image"
-    wrist_image: str = "observation.images.wrist_image"
-    action: str = "action"
-    state: str = "observation.state"
-    prompt: str = "task"
-
-
-@dataclasses.dataclass
-class LeRobotDataConfig:
-    repo_id: str
-    obs: ObservationMapping
-    sequence_keys: list[str]
-    norm_stats_dir: str
-
-
-@dataclasses.dataclass
 class Observation:
     image: torch.Tensor  # [t, h, w, c], float32, [-1, 1], 224x224 (batched: [b, t, h, w, c])
-    wrist_image: torch.Tensor  # [t, h, w, c], float32, [-1, 1], 224x224 (batched: [b, t, h, w, c])
-    action: torch.Tensor  # [t, a], normalized (batched: [b, t, a])
-    state: torch.Tensor  # [s], normalized (batched: [b, s])
-    prompt: str
+    action: torch.Tensor | None  # [t, a], normalized (batched: [b, t, a])
+    state: torch.Tensor | None  # [s], normalized (batched: [b, s])
+    task: str
 
     @staticmethod
     def _process_image(image: torch.Tensor) -> torch.Tensor:
@@ -97,23 +96,23 @@ class Observation:
         return (x - mean) / (std + 1e-6)
 
     @classmethod
-    def from_dict(cls, data: dict, mapping: ObservationMapping, norm_stats: NormStats) -> "Observation":
+    def from_dict(cls, data: dict, mapping: ObservationMapping, norm_stats: NormStats | None) -> "Observation":
         # Process images: float32, [-1, 1], 224x224, [t, h, w, c] (batch added by DataLoader)
         image = cls._process_image(data[mapping.image])
-        wrist_image = cls._process_image(data[mapping.wrist_image])
 
-        # Process actions: [t, a], normalized (batch added by DataLoader)
-        action = data[mapping.action].to(torch.float32)
-        action = cls._normalize(action, norm_stats.actions)
+        action, state = None, None
+        if norm_stats is not None:
+            # Process actions: [t, a], normalized (batch added by DataLoader)
+            action = data[mapping.action].to(torch.float32)
+            action = cls._normalize(action, norm_stats.actions)
 
-        # Process state: [s], normalized (batch added by DataLoader)
-        state = data[mapping.state].to(torch.float32)
-        state = cls._normalize(state, norm_stats.state)
+            # Process state: [s], normalized (batch added by DataLoader)
+            state = data[mapping.state].to(torch.float32)
+            state = cls._normalize(state, norm_stats.state)
 
         return cls(
             image=image,
-            wrist_image=wrist_image,
             action=action,
             state=state,
-            prompt=data[mapping.prompt]
+            task=data[mapping.task]
         )
