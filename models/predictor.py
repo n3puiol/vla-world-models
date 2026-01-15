@@ -74,10 +74,9 @@ class Predictor(nn.Module):
         self._vae_proj = nn.Linear(config.in_channel, config.hidden_size).to(config.device)
 
         # Cross-attention layers for fusing VAE and VJEPA2 features
-        self._vae_vjepa_cross_attn = nn.ModuleList([
-            Fusion(config.hidden_size, config.num_heads)
-            for _ in range(config.num_fusion_layers)
-        ]).to(config.device)
+        self._vae_vjepa_cross_attn = nn.ModuleList(
+            [Fusion(config.hidden_size, config.num_heads).to(config.device) for _ in range(config.num_fusion_layers)]
+        )
 
         # Action embedder
         self._action_embedder = nn.Sequential(
