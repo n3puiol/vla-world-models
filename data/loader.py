@@ -27,7 +27,10 @@ class LeRobotTransformed(torch.utils.data.Dataset):
         return len(self.dataset)
 
     def __getitem__(self, index: int) -> Observation:
-        return Observation.from_dict(self.dataset[index], self.data_config.obs, self.norm_stats)
+        try:
+            return Observation.from_dict(self.dataset[index], self.data_config.obs, self.norm_stats)
+        except Exception as e:
+            raise RuntimeError(f"Error processing index {index} in dataset {self.data_config.repo_id}.") from e
 
 
 def create_lerobot_dataset(data_config: LeRobotDataConfig, action_horizon: int) -> torch.utils.data.Dataset:
@@ -83,7 +86,6 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
     return {
         "observation": {
             "image": images_flat,
-            # 'wrist_image': wrist_images_flat,
         },
         "actions": actions,
         "state": state,
