@@ -414,12 +414,37 @@ class DiTBlock(nn.Module):
 
 
 class DiffusionTransformer(nn.Module):
-    """DiT that can handle optional action conditioning."""
+    """DiT that can handle optional action conditioning.
 
-    def __init__(self, in_channel: int, hidden_size: int, num_heads: int, n_layers: int):
+    Args:
+        in_channel: Number of input channels (e.g., 4 for VAE latents)
+        hidden_size: Hidden dimension for transformer
+        num_heads: Number of attention heads
+        n_layers: Number of transformer blocks
+        fused_mode: If True, input/output are already in hidden_size space (no projection needed)
+    """
+
+    def __init__(
+        self,
+        in_channel: int,
+        hidden_size: int,
+        num_heads: int,
+        n_layers: int,
+        fused_mode: bool = False,
+    ):
         super().__init__()
         self.hidden_size = hidden_size
-        self.x_embedder = nn.Linear(in_channel, hidden_size)
+        self.fused_mode = fused_mode
+
+        if fused_mode:
+            # Input already in hidden_size, no projection needed
+            self.x_embedder = nn.Identity()
+            output_dim = hidden_size
+        else:
+            # Original behavior: project from in_channel to hidden_size
+            self.x_embedder = nn.Linear(in_channel, hidden_size)
+            output_dim = in_channel
+
         self.time_encoder = TimestepEmbedder(hidden_size)
 
         self.blocks = nn.ModuleList([
@@ -428,7 +453,7 @@ class DiffusionTransformer(nn.Module):
         ])
 
         self.final_norm = nn.LayerNorm(hidden_size)
-        self.final_linear = nn.Linear(hidden_size, in_channel)
+        self.final_linear = nn.Linear(hidden_size, output_dim)
         # Initialize final linear to zero
         nn.init.zeros_(self.final_linear.weight)
         nn.init.zeros_(self.final_linear.bias)

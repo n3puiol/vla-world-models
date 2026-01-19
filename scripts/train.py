@@ -287,9 +287,12 @@ class Trainer:
         # Forward pass with mixed precision
         if self.config.use_amp:
             with autocast(device_type=self.config.device):
-                loss = self.model.compute_loss(observation, actions, state=state)
+                loss_dict = self.model.compute_loss(observation, actions, state=state)
         else:
-            loss = self.model.compute_loss(observation, actions, state=state)
+            loss_dict = self.model.compute_loss(observation, actions, state=state)
+
+        # Extract total loss for backprop
+        loss = loss_dict["loss"]
 
         # Backward pass
         self.optimizer.zero_grad()
@@ -320,9 +323,12 @@ class Trainer:
         if self.scheduler is not None and self.step >= self.config.warmup_steps:
             self.scheduler.step()
 
-        # Compute metrics
+        # Compute metrics (include individual loss components)
         metrics = {
             'loss': loss.item(),
+            'vae_loss': loss_dict["vae_loss"].item(),
+            'vjepa_loss': loss_dict["vjepa_loss"].item(),
+            'velocity_loss': loss_dict["velocity_loss"].item(),
             'lr': self.get_lr(),
         }
 
@@ -540,6 +546,8 @@ def main(cfg: DictConfig) -> None:
         vae_repo=cfg.model.vae_repo,
         vjepa_repo=cfg.model.vjepa_repo,
         state_dim=cfg.model.get('state_dim', 8),  # Robot state dimension
+        vae_loss_weight=cfg.model.get('vae_loss_weight', 1.0),
+        vjepa_loss_weight=cfg.model.get('vjepa_loss_weight', 1.0),
     )
 
     # Create training config from hydra config

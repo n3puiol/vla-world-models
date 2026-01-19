@@ -36,6 +36,10 @@ class PredictorConfig:
     action_horizon: int = 10
     max_token_len: int = 100
 
+    # Loss weights for dual prediction
+    vae_loss_weight: float = 1.0
+    vjepa_loss_weight: float = 1.0
+
     # Device configuration
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
     dtype: torch.dtype = torch.float32
@@ -92,13 +96,18 @@ class Predictor(nn.Module):
             nn.Linear(config.hidden_size, config.hidden_size),
         ).to(config.device)
 
-        # Diffusion transformer for VAE latent space
+        # Diffusion transformer operates in fused hidden_size space
         self._diffusion_transformer = DiffusionTransformer(
             in_channel=config.in_channel,
             hidden_size=config.hidden_size,
             num_heads=config.num_heads,
             n_layers=config.num_layers,
+            fused_mode=True,
         ).to(config.device)
+
+        # Unfuse projections: map from fused space back to individual components
+        self._vae_unfuse = nn.Linear(config.hidden_size, config.in_channel).to(config.device)
+        self._vjepa_unfuse = nn.Linear(config.hidden_size, config.hidden_size).to(config.device)
 
     def _encode_with_vae(self, images: torch.Tensor) -> torch.Tensor:
         """Encode images using the VAE encoder.
@@ -178,16 +187,19 @@ class Predictor(nn.Module):
     def embed_inputs(
             self,
             observation: Dict[str, torch.Tensor],
-    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+            include_future: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, int]:
         """
         Encode observations using VAE and VJEPA2, then fuse with cross-attention.
 
         Args:
             observation: Dict mapping view names to images [B*T, H, W, C] in [-1, 1]
+            include_future: If True, also fuse future frames (for training targets)
 
         Returns:
             Tuple of:
                 - fused_history_features: [B, history_len * N_vae, hidden_size]
+                - fused_future_features: [B, horizon * N_vae, hidden_size] or None
                 - vae_latents: [B, T, N_vae, in_channel] for all timesteps
                 - n_vae: Number of VAE spatial tokens
         """
@@ -216,16 +228,26 @@ class Predictor(nn.Module):
         vae_history = vae_latents[:, :self._history_len]  # [B, history_len, N_vae, C]
         fused_history = self._fuse_vae_vjepa(vae_history, vjepa_history)
 
-        return fused_history, vae_latents, n_vae
+        # Optionally fuse future frames for training targets
+        fused_future = None
+        if include_future:
+            future_images = images[:, self._history_len:self._history_len + self._horizon]
+            vjepa_future = self._encode_with_vjepa(future_images)  # [B, N_vjepa, vjepa_dim]
+            vae_future = vae_latents[:, self._history_len:self._history_len + self._horizon]
+            fused_future = self._fuse_vae_vjepa(vae_future, vjepa_future)
+
+        return fused_history, fused_future, vae_latents, n_vae
 
     def compute_loss(
             self,
             observation: Dict[str, torch.Tensor],
             actions: torch.Tensor = None,
             state: torch.Tensor = None,
-    ) -> torch.Tensor:
+    ) -> Dict[str, torch.Tensor]:
         """
-        Compute training loss for video prediction (VAE flow matching).
+        Compute training loss for video prediction in fused VAE+VJEPA space.
+
+        Predicts fused embeddings, then unfuses to compute separate VAE and VJEPA losses.
 
         Args:
             observation: Dict mapping view names to images [B*T, H, W, C]
@@ -233,48 +255,82 @@ class Predictor(nn.Module):
             state: Robot proprioception state [B, state_dim]
 
         Returns:
-            loss: Scalar loss value
+            Dict with 'loss' (total), 'vae_loss', and 'vjepa_loss' values
         """
         b = observation[self._primary_image_key].shape[0] // self._action_horizon
 
-        # Encode with VAE + VJEPA2 fusion
-        history_features, vae_latents, n_vae = self.embed_inputs(observation)
+        # Encode with VAE + VJEPA2 fusion (including future for targets)
+        history_features, fused_future, vae_latents, n_vae = self.embed_inputs(
+            observation, include_future=True
+        )
 
-        # Future VAE latents (target for prediction)
-        future = vae_latents[:, self._history_len:]  # [B, horizon, N_vae, C]
+        # Future VAE latents (for VAE loss target)
+        vae_future = vae_latents[:, self._history_len:self._history_len + self._horizon]
+        # Shape: [B, horizon, N_vae, in_channel]
+
+        # Reshape fused future targets for diffusion: [B, horizon*N_vae, hidden] -> [B, horizon, N_vae, hidden]
+        fused_future_4d = fused_future.reshape(b, self._horizon, n_vae, self.config.hidden_size)
 
         # Action features
         if actions is not None:
-            action_window = actions[:, self._history_len:]
+            action_window = actions[:, self._history_len:self._history_len + self._horizon]
             action_features = self._action_embedder(action_window)
         else:
             action_features = None
 
         # State features - embed as a single token [B, 1, hidden_size]
         if state is not None:
-            state_features = self._state_embedder(state).unsqueeze(1)  # [B, 1, hidden_size]
+            state_features = self._state_embedder(state).unsqueeze(1)
         else:
             state_features = None
 
-        # Generate noise and timesteps
-        noise = torch.randn_like(future)
-        timestep = torch.rand(b, device=future.device) * 0.96 + 0.02
+        # Generate noise in fused space (hidden_size dimension)
+        noise = torch.randn_like(fused_future_4d)
+        timestep = torch.rand(b, device=fused_future_4d.device) * 0.96 + 0.02
 
-        # Flow matching training
+        # Flow matching training in fused space
         t_expanded = timestep[:, None, None, None]
-        x_t = (1 - t_expanded) * noise + t_expanded * future
-        target_velocity = future - noise
+        x_t = (1 - t_expanded) * noise + t_expanded * fused_future_4d
+        target_velocity = fused_future_4d - noise
 
+        # Predict velocity in fused space
         v_pred = self._diffusion_transformer(
             x_noisy=x_t,
             history_features=history_features,
             action_tokens=action_features,
             state_tokens=state_features,
             timestep=timestep,
+        )  # [B, horizon, N_vae, hidden_size]
+
+        # Compute predicted fused embeddings at time t=1
+        # Using integration: x_1_pred = x_t + v_pred * (1 - t)
+        fused_pred = x_t + v_pred * (1 - t_expanded)
+
+        # Unfuse predictions to get VAE and VJEPA components
+        vae_pred = self._vae_unfuse(fused_pred)  # [B, horizon, N_vae, in_channel]
+        vjepa_pred = self._vjepa_unfuse(fused_pred)  # [B, horizon, N_vae, hidden_size]
+
+        # Compute losses
+        # VAE loss: compare unfused VAE prediction to raw VAE latents
+        vae_loss = F.mse_loss(vae_pred, vae_future)
+        # VJEPA loss: compare unfused VJEPA prediction to fused targets (preserves VJEPA info)
+        vjepa_loss = F.mse_loss(vjepa_pred, fused_future_4d)
+        # Also include velocity loss for stable flow matching training
+        velocity_loss = F.mse_loss(v_pred, target_velocity)
+
+        # Weighted total loss (velocity loss included for flow matching stability)
+        total_loss = (
+            self.config.vae_loss_weight * vae_loss +
+            self.config.vjepa_loss_weight * vjepa_loss +
+            velocity_loss
         )
 
-        loss = F.mse_loss(v_pred, target_velocity)
-        return loss
+        return {
+            "loss": total_loss,
+            "vae_loss": vae_loss,
+            "vjepa_loss": vjepa_loss,
+            "velocity_loss": velocity_loss,
+        }
 
     def _decode_with_vae(self, latents: torch.Tensor) -> torch.Tensor:
         """Decode latents back to images using the VAE decoder.
@@ -315,7 +371,7 @@ class Predictor(nn.Module):
             state: torch.Tensor = None,
             decode_to_images: bool = False,
     ) -> torch.Tensor:
-        """Predict future states using flow matching inference.
+        """Predict future states using flow matching inference in fused space.
 
         Args:
             observation: Dict mapping view names to images [B*T, H, W, C]
@@ -328,10 +384,8 @@ class Predictor(nn.Module):
         """
         b = observation[self._primary_image_key].shape[0] // self._action_horizon
 
-        # Encode with VAE + VJEPA2 fusion
-        history_features, vae_latents, n_vae = self.embed_inputs(observation)
-
-        c = self.config.in_channel
+        # Encode with VAE + VJEPA2 fusion (no future needed for inference)
+        history_features, _, vae_latents, n_vae = self.embed_inputs(observation, include_future=False)
 
         # Action features
         if actions is not None:
@@ -342,12 +396,15 @@ class Predictor(nn.Module):
 
         # State features - embed as a single token [B, 1, hidden_size]
         if state is not None:
-            state_features = self._state_embedder(state).unsqueeze(1)  # [B, 1, hidden_size]
+            state_features = self._state_embedder(state).unsqueeze(1)
         else:
             state_features = None
 
-        # Initialize with noise
-        x_t = torch.randn(b, self._horizon, n_vae, c, device=vae_latents.device)
+        # Initialize with noise in fused space (hidden_size dimension)
+        x_t = torch.randn(
+            b, self._horizon, n_vae, self.config.hidden_size,
+            device=vae_latents.device, dtype=vae_latents.dtype
+        )
 
         num_steps = self._num_denoise_steps
         step_size = 1.0 / num_steps
@@ -389,7 +446,11 @@ class Predictor(nn.Module):
                 )
                 x_t = x_t + v_pred * step_size
 
-        predicted_latents = x_t
+        # Predicted fused embeddings
+        fused_pred = x_t  # [B, horizon, N_vae, hidden_size]
+
+        # Unfuse to get VAE latents for decoding
+        predicted_latents = self._vae_unfuse(fused_pred)  # [B, horizon, N_vae, in_channel]
 
         if decode_to_images:
             return self._decode_with_vae(predicted_latents)

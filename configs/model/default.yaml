@@ -10,3 +10,7 @@ vae_repo: "stabilityai/sd-vae-ft-mse"
 
 # VJEPA2 configuration
 vjepa_repo: "facebook/vjepa2-vitl-fpc64-256"
+
+# Dual loss weights
+vae_loss_weight: 1.0
+vjepa_loss_weight: 1.0
