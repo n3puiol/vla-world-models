@@ -67,12 +67,12 @@ def make_block_causal_mask_with_spatial(
     # Query time indices: each spatial token in a time block gets the same time index
     query_time_idx = torch.arange(T, device=device).repeat_interleave(N)
 
-    # History tokens are always visible: (T*N, num_history)
-    history_mask = torch.ones((T * N, num_history), dtype=torch.bool, device=device)
+    # History tokens are always visible (False = not masked): (T*N, num_history)
+    history_mask = torch.zeros((T * N, num_history), dtype=torch.bool, device=device)
 
-    # Action tokens are causally masked: (T*N, T)
+    # Action tokens are causally masked (True = masked out): (T*N, T)
     key_action_time_idx = torch.arange(T, device=device)
-    action_mask = query_time_idx[:, None] >= key_action_time_idx[None, :]
+    action_mask = query_time_idx[:, None] < key_action_time_idx[None, :]
 
     # Concatenate: [history | actions]
     full_mask = torch.cat([history_mask, action_mask], dim=1)
@@ -309,11 +309,9 @@ class CrossAttention(nn.Module):
             x_kv: torch.Tensor,
             mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # PyTorch MultiheadAttention expects mask where True means masked
-        # Convert our mask (True=allowed) to their format (True=masked)
         attn_mask = None
         if mask is not None:
-            attn_mask = ~mask.squeeze(0).squeeze(0)  # Remove batch and head dims
+            attn_mask = mask.squeeze(0).squeeze(0)  # Remove batch and head dims
 
         output, _ = self.attn(x_q, x_kv, x_kv, attn_mask=attn_mask, need_weights=False)
         return output
