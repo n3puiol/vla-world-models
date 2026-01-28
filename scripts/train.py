@@ -14,7 +14,8 @@ from torch.amp import autocast, GradScaler
 import wandb
 from tqdm import tqdm
 
-from models.predictor import Predictor, PredictorConfig
+from models.predictor import Predictor
+from models import PredictorConfig
 from data import create_data_loader, DataLoaderConfig, LeRobotDataConfig
 
 
