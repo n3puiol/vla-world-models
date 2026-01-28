@@ -1,0 +1,81 @@
+import torch
+from diffusers import AutoencoderKL
+from torch import nn
+import torch.nn.functional as F
+from transformers import AutoModel, AutoVideoProcessor
+
+from models import PredictorConfig
+
+
+class ImageEncoder(nn.Module):
+    def __init__(self, config: PredictorConfig):
+        super().__init__()
+        self.vae = AutoencoderKL.from_pretrained(
+            config.vae_repo,
+            torch_dtype=config.dtype
+        ).to(config.device)
+        self.vae.eval()
+        for param in self.vae.parameters():
+            param.requires_grad = False
+        self.vae_scaling_factor = self.vae.config.scaling_factor
+
+    def forward(self, x: torch.Tensor):
+        b, t, c, h, w = x.shape
+        inputs = x.view(b * t, c, h, w)
+        with torch.no_grad():
+            posterior = self.vae.encode(inputs).latent_dist
+            latents = posterior.sample()
+            latents = latents * self.vae.config.scaling_factor
+
+        _, c, h_latent, w_latent = latents.shape
+        latents = latents.view(b, t, c, h_latent * w_latent)
+
+        return latents
+
+    def decode(self, z):
+        # Placeholder for decoding logic
+        pass
+
+
+class VideoEncoder(nn.Module):
+    def __init__(self, config: PredictorConfig):
+        super().__init__()
+        self._vjepa = AutoModel.from_pretrained(config.vjepa_repo).to(config.device)
+        self._vjepa_processor = AutoVideoProcessor.from_pretrained(config.vjepa_repo)
+        self._vjepa.eval()
+        for param in self._vjepa.parameters():
+            param.requires_grad = False
+
+        self._patch_size = int(self._vjepa.config.patch_size)  # 16
+        self._tubelet_size = int(self._vjepa.config.tubelet_size)  # 2
+
+    def forward(self, x: torch.Tensor):
+        b, t, h, w, c = x.shape
+
+        # Convert from [-1, 1] to [0, 255] uint8 for processor
+        inputs = ((x + 1.0) / 2.0 * 255).clamp(0, 255).to(torch.uint8)
+
+        # Process each batch item
+        all_features = []
+        for i in range(b):
+            video = inputs[i]  # [T, C, H, W]
+            processed = self._vjepa_processor(video, return_tensors="pt")
+            processed = {k: v.to(x.device) for k, v in processed.items()}
+
+            with torch.no_grad():
+                features = self._vjepa.get_vision_features(**processed)  # [1, N, C]
+            all_features.append(features)
+
+        hidden_states = torch.cat(all_features, dim=0)
+
+        hidden_states_4d = hidden_states.view(b, t // self._tubelet_size, self._patch_size * self._patch_size,
+                                              hidden_states.shape[-1])
+
+        hidden_states_4d_interp = F.interpolate(
+            hidden_states_4d.permute(0, 3, 1, 2),  # B, D, T, P
+            size=(t, self._patch_size * self._patch_size),
+            mode='bilinear',
+            align_corners=False
+        ).permute(0, 2, 3, 1)  # B, T, P, D
+
+        return hidden_states_4d_interp
