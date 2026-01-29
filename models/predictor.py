@@ -100,15 +100,15 @@ class Predictor(nn.Module):
 
         # Flow matching training
         t_expanded = timestep[:, None, None, None]
-        x_t_vae = (1 - t_expanded) * image_noise + t_expanded * image_future
-        x_t_vjepa = (1 - t_expanded) * video_noise + t_expanded * video_future
-        target_velocity_vae = image_future - image_noise
-        target_velocity_vjepa = video_future - video_noise
+        x_t_image = (1 - t_expanded) * image_noise + t_expanded * image_future
+        x_t_video = (1 - t_expanded) * video_noise + t_expanded * video_future
+        target_velocity_image = image_future - image_noise
+        target_velocity_video = video_future - video_noise
 
         # Predict velocity
         v_image_pred, v_video_pred = self._diffusion_transformer(
-            x_image_noisy=x_t_vae,
-            x_video_noisy=x_t_vjepa,
+            x_image_noisy=x_t_image,
+            x_video_noisy=x_t_video,
             image_history=image_history,
             video_history=video_history,
             action_tokens=action_features,
@@ -116,8 +116,8 @@ class Predictor(nn.Module):
             timestep=timestep,
         )
 
-        vae_loss = F.mse_loss(v_image_pred, target_velocity_vae)
-        vjepa_loss = F.mse_loss(v_video_pred, target_velocity_vjepa)
+        vae_loss = F.mse_loss(v_image_pred, target_velocity_image)
+        vjepa_loss = F.mse_loss(v_video_pred, target_velocity_video)
 
         total_loss = (
                 self.config.vae_loss_weight * vae_loss +
@@ -200,57 +200,65 @@ class Predictor(nn.Module):
 
         # Initialize with noise in fused space (hidden_size dimension)
         x_t_image = torch.rand_like(image_history)
+        x_t_video = torch.rand_like(video_history)
 
         num_steps = self._num_denoise_steps
         step_size = 1.0 / num_steps
-        timesteps = torch.linspace(0.0, 1.0 - step_size, num_steps, device=x_t.device)
+        timesteps = torch.linspace(0.0, 1.0 - step_size, num_steps, device=x_t_image.device)
 
         use_heun = num_steps >= 10
 
         if use_heun:
             for timestep in timesteps:
-                t_batch = torch.full((b,), timestep, device=x_t.device)
-                t_next_batch = torch.full((b,), min(timestep + step_size, 1.0), device=x_t.device)
+                t_batch = torch.full((b,), timestep, device=x_t_image.device)
+                t_next_batch = torch.full((b,), min(timestep + step_size, 1.0), device=x_t_image.device)
 
-                k1 = self._diffusion_transformer(
-                    x_noisy=x_t,
-                    history_features=history_features,
-                    action_tokens=action_features,
-                    state_tokens=state_features,
-                    timestep=t_batch,
-                )
-                x_pred = x_t + k1 * step_size
-
-                k2 = self._diffusion_transformer(
-                    x_noisy=x_pred,
-                    history_features=history_features,
-                    action_tokens=action_features,
-                    state_tokens=state_features,
-                    timestep=t_next_batch,
-                )
-                x_t = x_t + (k1 + k2) * (step_size / 2.0)
-        else:
-            for timestep in timesteps:
-                t_batch = torch.full((b,), timestep, device=x_t.device)
-                v_image_pred, _ = self._diffusion_transformer(
-                    x_image_noisy=x_t,
-                    x_video_noisy=None,
+                k1_img, k1_vid = self._diffusion_transformer(
+                    x_image_noisy=x_t_image,
+                    x_video_noisy=x_t_video,
                     image_history=image_history,
                     video_history=video_history,
                     action_tokens=action_features,
                     state_tokens=state_features,
                     timestep=t_batch,
                 )
-                x_t = x_t + v_image_pred * step_size
+                x_img_pred = x_t_image + k1_img * step_size
+                x_vid_pred = x_t_video + k1_vid * step_size
+
+                k2_img, k2_vid = self._diffusion_transformer(
+                    x_image_noisy=x_img_pred,
+                    x_video_noisy=x_vid_pred,
+                    image_history=image_history,
+                    video_history=video_history,
+                    action_tokens=action_features,
+                    state_tokens=state_features,
+                    timestep=t_batch,
+                )
+                x_t_image = x_t_image + (k1_img + k2_img) * (step_size / 2.0)
+                x_t_video = x_t_video + (k1_vid + k2_vid) * (step_size / 2.0)
+        else:
+            for timestep in timesteps:
+                t_batch = torch.full((b,), timestep, device=x_t_image.device)
+                v_image_pred, v_video_pred = self._diffusion_transformer(
+                    x_image_noisy=x_t_image,
+                    x_video_noisy=x_t_video,
+                    image_history=image_history,
+                    video_history=video_history,
+                    action_tokens=action_features,
+                    state_tokens=state_features,
+                    timestep=t_batch,
+                )
+                x_t_image = x_t_image + v_image_pred * step_size
+                x_t_video = x_t_video + v_video_pred * step_size
 
         if decode_to_images:
-            return self._image_encoder.decode(x_t)
-        return x_t
+            return self._image_encoder.decode(x_t_image)
+        return x_t_image
 
     def get_trainable_parameters(self):
         """Get parameters that should be trained (excluding frozen VAE and VJEPA2)."""
         trainable_params = []
         for name, param in self.named_parameters():
-            if not name.startswith('_vae') and not name.startswith('_vjepa'):
+            if param.requires_grad:
                 trainable_params.append(param)
         return trainable_params
