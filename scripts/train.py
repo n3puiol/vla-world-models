@@ -329,7 +329,6 @@ class Trainer:
             'loss': loss.item(),
             'vae_loss': loss_dict["vae_loss"].item(),
             'vjepa_loss': loss_dict["vjepa_loss"].item(),
-            'velocity_loss': loss_dict["velocity_loss"].item(),
             'lr': self.get_lr(),
         }
 
