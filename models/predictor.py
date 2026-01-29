@@ -77,13 +77,10 @@ class Predictor(nn.Module):
 
         image_features, video_features = self.embed_inputs(observation)
 
-        print("image_features.shape:", image_features.shape)
-        print("video_features.shape:", video_features.shape)
-
         # Split into history and future
         image_history = image_features[:, :self._history_len]
-        image_future = image_features[:, self._history_len:self._history_len + self._horizon]
         video_history = video_features[:, :self._history_len]
+        image_future = image_features[:, self._history_len:self._history_len + self._horizon]
         video_future = video_features[:, self._history_len:self._history_len + self._horizon]
 
         # Action features
@@ -185,27 +182,24 @@ class Predictor(nn.Module):
         """
         b = observation[self._primary_image_key].shape[0] // self._action_horizon
 
-        # Encode with VAE + VJEPA2 fusion (no future needed for inference)
-        history_features, _, vae_latents, n_vae = self.embed_inputs(observation, include_future=False)
+        image_features, video_features = self.embed_inputs(observation)
+
+        image_history = image_features[:, :self._history_len]
+        video_history = video_features[:, :self._history_len]
 
         # Action features
+        action_features = None
         if actions is not None:
             action_window = actions[:, self._history_len:self._history_len + self._horizon]
             action_features = self._action_embedder(action_window)
-        else:
-            action_features = None
 
         # State features - embed as a single token [B, 1, hidden_size]
+        state_features = None
         if state is not None:
             state_features = self._state_embedder(state).unsqueeze(1)
-        else:
-            state_features = None
 
         # Initialize with noise in fused space (hidden_size dimension)
-        x_t = torch.randn(
-            b, self._horizon, n_vae, self.config.hidden_size,
-            device=vae_latents.device, dtype=vae_latents.dtype
-        )
+        x_t_image = torch.rand_like(image_history)
 
         num_steps = self._num_denoise_steps
         step_size = 1.0 / num_steps
@@ -238,24 +232,20 @@ class Predictor(nn.Module):
         else:
             for timestep in timesteps:
                 t_batch = torch.full((b,), timestep, device=x_t.device)
-                v_pred = self._diffusion_transformer(
-                    x_noisy=x_t,
-                    history_features=history_features,
+                v_image_pred, _ = self._diffusion_transformer(
+                    x_image_noisy=x_t,
+                    x_video_noisy=None,
+                    image_history=image_history,
+                    video_history=video_history,
                     action_tokens=action_features,
                     state_tokens=state_features,
                     timestep=t_batch,
                 )
-                x_t = x_t + v_pred * step_size
-
-        # Predicted fused embeddings
-        fused_pred = x_t  # [B, horizon, N_vae, hidden_size]
-
-        # Unfuse to get VAE latents for decoding
-        predicted_latents = self._vae_unfuse(fused_pred)  # [B, horizon, N_vae, in_channel]
+                x_t = x_t + v_image_pred * step_size
 
         if decode_to_images:
-            return self._decode_with_vae(predicted_latents)
-        return predicted_latents
+            return self._image_encoder.decode(x_t)
+        return x_t
 
     def get_trainable_parameters(self):
         """Get parameters that should be trained (excluding frozen VAE and VJEPA2)."""

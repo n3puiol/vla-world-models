@@ -682,7 +682,6 @@ class DiffusionTransformer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         x_image = self.image_encoder(x_image_noisy)
         x_video = self.video_encoder(x_video_noisy)
-        print(f"x_image shape: {x_image.shape}, x_video shape: {x_video.shape}")
 
         # Add positional embeddings
         b, t, n_img, c = x_image.shape
@@ -697,8 +696,6 @@ class DiffusionTransformer(nn.Module):
 
         image_history_features = self.image_encoder(image_history)
         video_history_features = self.video_encoder(video_history)
-        print(
-            f"image_history_features shape: {image_history_features.shape}, video_history_features shape: {video_history_features.shape}")
 
         # Flatten temporal and spatial dimensions
         b, t_hist, n_img_hist, c = image_history_features.shape
@@ -726,10 +723,7 @@ class DiffusionTransformer(nn.Module):
                 block_type=mode,
                 context_mask=context_mask,
             )
-        print(f"x_image shape after blocks: {x_image.shape}, x_video shape after blocks: {x_video.shape}")
 
-        # x_image = self.image_encoder(x_image, mode='decode')
-        print(f"x_image shape: {x_image.shape}, x_video shape: {x_video.shape}")
         x_image = self.final_image_norm(x_image)
         x_image = self.final_image_linear(x_image)
         x_video = self.final_video_norm(x_video)
