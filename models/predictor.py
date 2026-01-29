@@ -232,7 +232,7 @@ class Predictor(nn.Module):
                     video_history=video_history,
                     action_tokens=action_features,
                     state_tokens=state_features,
-                    timestep=t_batch,
+                    timestep=t_next_batch,
                 )
                 x_t_image = x_t_image + (k1_img + k2_img) * (step_size / 2.0)
                 x_t_video = x_t_video + (k1_vid + k2_vid) * (step_size / 2.0)
