@@ -1,3 +1,4 @@
+import math
 import torch
 from diffusers import AutoencoderKL
 from torch import nn
@@ -33,8 +34,25 @@ class ImageEncoder(nn.Module):
         return latents
 
     def decode(self, z):
-        # Placeholder for decoding logic
-        pass
+        b, t, c, n = z.shape
+        h_latent = int(math.sqrt(n))
+        w_latent = h_latent
+        if h_latent * w_latent != n:
+            raise ValueError(
+                f"Cannot reshape flattened spatial dim {n} to square. "
+                f"Expected perfect square."
+            )
+
+        z = z.reshape(b * t, c, h_latent, w_latent)
+        z = z / self.vae_scaling_factor
+
+        with torch.no_grad():
+            decoded = self.vae.decode(z).sample
+
+        _, c_decoded, h_decoded, w_decoded = decoded.shape
+        decoded = decoded.reshape(b, t, c_decoded, h_decoded, w_decoded)
+
+        return decoded
 
 
 class VideoEncoder(nn.Module):
