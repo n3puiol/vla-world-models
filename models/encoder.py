@@ -30,11 +30,12 @@ class ImageEncoder(nn.Module):
 
         _, c, h_latent, w_latent = latents.shape
         latents = latents.view(b, t, c, h_latent * w_latent)
+        latents = latents.permute(0, 1, 3, 2)  # B, T, N, C
 
         return latents
 
     def decode(self, z):
-        b, t, c, n = z.shape
+        b, t, n, c = z.shape
         h_latent = int(math.sqrt(n))
         w_latent = h_latent
         if h_latent * w_latent != n:
@@ -43,6 +44,7 @@ class ImageEncoder(nn.Module):
                 f"Expected perfect square."
             )
 
+        z = z.permute(0, 1, 3, 2)  # B, T, C, N
         z = z.reshape(b * t, c, h_latent, w_latent)
         z = z / self.vae_scaling_factor
 

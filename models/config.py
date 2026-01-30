@@ -5,7 +5,7 @@ import torch
 
 @dataclasses.dataclass
 class PredictorConfig:
-    in_channel: int = 784  # VAE latent dimension (must match VAE output dim)
+    in_channel: int = 4  # VAE latent dimension (must match VAE output dim)
     hidden_size: int = 1024  # Also used as vjepa_dim (must match VJEPA output dim)
     num_heads: int = 16
     num_layers: int = 24
