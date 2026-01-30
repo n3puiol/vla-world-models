@@ -705,8 +705,8 @@ class DiffusionTransformer(nn.Module):
 
         # Concatenate and fuse with transformer
         history_features = torch.cat([img_hist_flat, vid_hist_flat], dim=1)
-        for block in self.history_fusion_transformer:
-            history_features = block(history_features)
+        for fusion_block in self.history_fusion_transformer:
+            history_features = fusion_block(history_features)
 
         context_mask = None
 
