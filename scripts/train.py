@@ -351,6 +351,7 @@ class Trainer:
             self,
             observation: Dict[str, torch.Tensor],
             actions: torch.Tensor,
+            state: torch.Tensor,
             step: int,
     ) -> None:
         """Log predicted future images to wandb."""
@@ -360,6 +361,7 @@ class Trainer:
         predicted_images = self.model.predict_future(
             observation,
             actions,
+            state=state,
             decode_to_images=True,
         )
 
@@ -370,6 +372,7 @@ class Trainer:
 
         # Log predicted future frames from first example (concatenated horizontally)
         horizon_frames = predicted_images[0]  # (horizon, H, W, C)
+        
         # Convert from [-1, 1] to [0, 255] uint8
         horizon_frames = ((horizon_frames + 1) * 127.5).clip(0, 255).astype(np.uint8)
         concat_frames = np.concatenate(
@@ -491,7 +494,7 @@ class Trainer:
 
                 # Log predicted future images
                 if self.config.wandb_enabled and self.step % self.config.eval_interval == 0 and self.step > 0:
-                    self._log_predictions(observation, actions, self.step)
+                    self._log_predictions(observation, actions, state, self.step)
 
                 # Update progress bar
                 pbar.update(1)

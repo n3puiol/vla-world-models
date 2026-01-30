@@ -165,8 +165,8 @@ class Predictor(nn.Module):
     def predict_future(
             self,
             observation: Dict[str, torch.Tensor],
-            actions: torch.Tensor = None,
-            state: torch.Tensor = None,
+            actions: torch.Tensor | None = None,
+            state: torch.Tensor | None = None,
             decode_to_images: bool = False,
     ) -> torch.Tensor:
         """Predict future states using flow matching inference in fused space.
@@ -199,8 +199,9 @@ class Predictor(nn.Module):
             state_features = self._state_embedder(state).unsqueeze(1)
 
         # Initialize with noise in fused space (hidden_size dimension)
-        x_t_image = torch.rand_like(image_history)
-        x_t_video = torch.rand_like(video_history)
+        x_t_image = torch.randn_like(image_features[:, self._history_len:self._history_len + self._horizon])
+        x_t_video = torch.randn_like(video_features[:, self._history_len:self._history_len + self._horizon])
+
 
         num_steps = self._num_denoise_steps
         step_size = 1.0 / num_steps
@@ -253,12 +254,13 @@ class Predictor(nn.Module):
 
         if decode_to_images:
             return self._image_encoder.decode(x_t_image)
+        
         return x_t_image
 
     def get_trainable_parameters(self):
         """Get parameters that should be trained (excluding frozen VAE and VJEPA2)."""
         trainable_params = []
-        for name, param in self.named_parameters():
+        for _, param in self.named_parameters():
             if param.requires_grad:
                 trainable_params.append(param)
         return trainable_params

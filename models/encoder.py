@@ -51,6 +51,7 @@ class ImageEncoder(nn.Module):
 
         _, c_decoded, h_decoded, w_decoded = decoded.shape
         decoded = decoded.reshape(b, t, c_decoded, h_decoded, w_decoded)
+        decoded = decoded.permute(0, 1, 3, 4, 2)  # B, T, H, W, C
 
         return decoded
 
