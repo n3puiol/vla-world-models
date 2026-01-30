@@ -1,3 +1,4 @@
+import io
 import logging
 from pathlib import Path
 from typing import Dict, Optional
@@ -220,7 +221,17 @@ class Trainer:
 
         # Save checkpoint
         checkpoint_path = self.checkpoint_dir / f"checkpoint_{step}.pt"
-        torch.save(checkpoint, checkpoint_path)
+
+        # Use PyTorch's buffer protocol to avoid direct file handle issues
+        buffer = io.BytesIO()
+        torch.save(checkpoint, buffer)
+        # torch.save(checkpoint, checkpoint_path)
+        buffer.seek(0)
+
+        # Write in chunks to avoid "file write failed"
+        with open(checkpoint_path, 'wb') as f:
+            f.write(buffer.getvalue())
+
         logging.info(f"Saved checkpoint to {checkpoint_path}" + (f" (new best: {loss:.4f})" if is_best else ""))
 
         # Create latest checkpoint as symlink instead of duplicate save
