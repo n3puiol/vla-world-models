@@ -397,10 +397,11 @@ class Trainer:
         input_views = []
         for view_name, view_tensor in observation.items():
             # view_tensor is [B*T, H, W, C], take first frame
-            view_img = view_tensor[0].cpu().numpy()
-            # Convert from [-1, 1] to [0, 255] uint8
-            view_img = ((view_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
-            input_views.append(view_img)
+            for view in view_tensor:
+                view_img = view.cpu().numpy()
+                # Convert from [-1, 1] to [0, 255] uint8
+                view_img = ((view_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
+                input_views.append(view_img)
         concat_input = np.concatenate(input_views, axis=1)
         images_to_log.append(
             wandb.Image(concat_input, caption=f"Step {step}: Input camera views")
