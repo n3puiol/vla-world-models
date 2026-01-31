@@ -332,119 +332,6 @@ class AdaLNModulator(nn.Module):
         return torch.chunk(h, 6, dim=-1)
 
 
-# class DiTBlock(nn.Module):
-#     def __init__(self, hidden_size: int, num_heads: int):
-#         super().__init__()
-#         self.norm1 = nn.LayerNorm(hidden_size, eps=1e-6)
-#         self.norm2 = nn.LayerNorm(hidden_size, eps=1e-6)
-#         self.norm3 = nn.LayerNorm(hidden_size, eps=1e-6)
-#         self.norm4 = nn.LayerNorm(hidden_size, eps=1e-6)
-#         self.attn = CrossAttention(hidden_size, num_heads)
-#         self.cross1 = CrossAttention(hidden_size, num_heads)
-#         self.cross2 = CrossAttention(hidden_size, num_heads)
-#         self.mlp1 = MLP(hidden_size, int(hidden_size * 4.0), hidden_size)
-#         self.mlp2 = MLP(hidden_size, int(hidden_size * 4.0), hidden_size)
-#         self.mod1 = AdaLNModulator(hidden_size)
-#         self.mod2 = AdaLNModulator(hidden_size)
-#
-#     def forward(
-#             self,
-#             x_image: torch.Tensor,
-#             x_video: torch.Tensor,
-#             t_embedding: torch.Tensor,
-#             history: torch.Tensor,
-#             block_type: str,
-#             state: Optional[torch.Tensor] = None,
-#             actions: Optional[torch.Tensor] = None,
-#             context_mask: Optional[torch.Tensor] = None,
-#     ) -> tuple[torch.Tensor, torch.Tensor]:
-#         b, t, c, n = x_image.shape
-#         print(f"x_image shape: {x_image.shape}, x_video shape: {x_video.shape}")
-#
-#         if state is not None:
-#             context = torch.cat([state, history], dim=1)
-#         else:
-#             context = history
-#
-#         x_image = x_image.reshape(b, t * c, n)
-#         x_image = x_image + self.cross1(x_image, context, mask=context_mask)
-#         x_image = x_image.reshape(b, t, c, n)
-#
-#         x_video = x_video.reshape(b, t * c, n)
-#         x_video = x_video + self.cross2(x_video, context, mask=context_mask)
-#         x_video = x_video.reshape(b, t, c, n)
-#
-#         print(f"x_image shape after cross-attn: {x_image.shape}, x_video shape after cross-attn: {x_video.shape}")
-#
-#         # 2. Factorized Self-Attention (Spatial or Temporal)
-#         if block_type == "spatial":
-#             x_image_bt = x_image.reshape(b * t, c, n)
-#             x_video_bt = x_video.reshape(b * t, c, n)
-#
-#             # Repeat time embedding for every frame
-#             t_bt = t_embedding.repeat_interleave(t, dim=0)  # [B*T, C]
-#             if actions is not None:
-#                 t_bt = t_bt + actions.reshape(b * t, n)
-#
-#             s_msa_i, sc_msa_i, g_msa_i, s_mlp_i, sc_mlp_i, g_mlp_i = self.mod1(t_bt)
-#             s_msa_v, sc_msa_v, g_msa_v, s_mlp_v, sc_mlp_v, g_mlp_v = self.mod2(t_bt)
-#
-#             # Modulate and apply self-attention
-#             x_i_tmp = modulate(self.norm1(x_image_bt), s_msa_i, sc_msa_i)
-#             x_v_tmp = modulate(self.norm2(x_video_bt), s_msa_v, sc_msa_v)
-#             x_tmp = torch.cat([x_i_tmp, x_v_tmp], dim=1)
-#             y = self.attn(x_tmp, x_tmp)
-#
-#             x_image_bt = x_image_bt + (1.0 + g_msa_i[:, None, :]) * y[:, :c, :]
-#             x_image_bt = x_image_bt + (1.0 + g_mlp_i[:, None, :]) * self.mlp1(
-#                 modulate(self.norm3(x_image_bt), s_mlp_i, sc_mlp_i)
-#             )
-#             x_video_bt = x_video_bt + (1.0 + g_msa_v[:, None, :]) * y[:, c:, :]
-#             x_video_bt = x_video_bt + (1.0 + g_mlp_v[:, None, :]) * self.mlp2(
-#                 modulate(self.norm4(x_video_bt), s_mlp_v, sc_mlp_v)
-#             )
-#
-#             x_image = x_image_bt.reshape(b, t, c, n)
-#             x_video = x_video_bt.reshape(b, t, c, n)
-#
-#         elif block_type == "temporal":
-#             x_image_bc = x_image.permute(0, 3, 1, 2).reshape(b * c, t, n)
-#             x_video_bc = x_video.permute(0, 3, 1, 2).reshape(b * c, t, n)
-#
-#             # Repeat time embedding for every frame
-#             t_bc = t_embedding.repeat_interleave(c, dim=0)
-#             if actions is not None:
-#                 t_bc = t_bc.permute(1, 0) + actions.permute(0, 2, 1).reshape(b * n, t)
-#             print(f"t_bn shape: {t_bc.shape}")
-#
-#             s_msa_i, sc_msa_i, g_msa_i, s_mlp_i, sc_mlp_i, g_mlp_i = self.mod1(t_bn)
-#             s_msa_v, sc_msa_v, g_msa_v, s_mlp_v, sc_mlp_v, g_mlp_v = self.mod2(t_bn)
-#             print(f"s_msa_i shape: {s_msa_i.shape}, sc_msa_i shape: {sc_msa_i.shape}")
-#             print(f"s_msa_v shape: {s_msa_v.shape}, sc_msa_v shape: {sc_msa_v.shape}")
-#             print(f"x_image_bn shape: {x_image_bn.shape}, x_video_bn shape: {x_video_bn.shape}")
-#
-#             # Modulate and apply self-attention
-#             x_i_tmp = modulate(self.norm1(x_image_bn), s_msa_i, sc_msa_i)
-#             x_v_tmp = modulate(self.norm2(x_video_bn), s_msa_v, sc_msa_v)
-#             x_tmp = torch.cat([x_i_tmp, x_v_tmp], dim=1)
-#             y = self.attn(x_tmp, x_tmp)
-#             print(f"y shape: {y.shape}")
-#
-#             x_image_bn = x_image_bn + (1.0 + g_msa_i[:, None, :]) * y
-#             x_image_bn = x_image_bn + (1.0 + g_mlp_i[:, None, :]) * self.mlp1(
-#                 modulate(self.norm3(x_image_bn), s_mlp_i, sc_mlp_i)
-#             )
-#             x_video_bn = x_video_bn + (1.0 + g_msa_v[:, None, :]) * y
-#             x_video_bn = x_video_bn + (1.0 + g_mlp_v[:, None, :]) * self.mlp2(
-#                 modulate(self.norm4(x_video_bn), s_mlp_v, sc_mlp_v)
-#             )
-#
-#             x_image = x_image_bn.reshape(b, n, t, c_i).permute(0, 2, 3, 1)
-#             x_video = x_video_bn.reshape(b, n, t, c_v).permute(0, 2, 3, 1)
-#
-#         return x_image, x_video
-
-
 class DiTBlock(nn.Module):
     def __init__(self, hidden_size: int, num_heads: int):
         super().__init__()
@@ -471,158 +358,95 @@ class DiTBlock(nn.Module):
             actions: Optional[torch.Tensor] = None,
             context_mask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        b, t, c_i, n = x_image.shape
-        _, _, c_v, _ = x_video.shape
+        assert(block_type in ["spatial", "temporal"])
+        assert(x_image.shape == x_video.shape)
+
+        b, t, c, n = x_image.shape
 
         if state is not None:
             context = torch.cat([state, history], dim=1)
         else:
             context = history
 
-        x_image = x_image.reshape(b, t * c_i, n)
+        x_image = x_image.reshape(b, t * c, n)
         x_image = x_image + self.cross1(x_image, context, mask=context_mask)
-        x_image = x_image.reshape(b, t, c_i, n)
+        x_image = x_image.reshape(b, t, c, n)
 
-        x_video = x_video.reshape(b, t * c_v, n)
+        x_video = x_video.reshape(b, t * c, n)
         x_video = x_video + self.cross2(x_video, context, mask=context_mask)
-        x_video = x_video.reshape(b, t, c_v, n)
+        x_video = x_video.reshape(b, t, c, n)
 
         # 2. Factorized Self-Attention (Spatial or Temporal)
-        # if block_type == "spatial":
-        # Spatial: [B, T, C, N] -> [B*T, C, N]
-        x_image_bt = x_image.reshape(b * t, c_i, n)
-        x_video_bt = x_video.reshape(b * t, c_v, n)
+        if block_type == "spatial":
+            # Spatial: [B, T, C, N] -> [B*T, C, N]
+            x_image_bt = x_image.reshape(b * t, c, n)
+            x_video_bt = x_video.reshape(b * t, c, n)
 
-        # Conditioning: [B, N] -> [B*T, N]
-        t_bt = t_embedding.repeat_interleave(t, dim=0)
-        if actions is not None:
-            # actions: [B, T, N] -> [B*T, N]
-            t_bt = t_bt + actions.reshape(b * t, n)
+            # Conditioning: [B, N] -> [B*T, N]
+            t_bt = t_embedding.repeat_interleave(t, dim=0)
+            if actions is not None:
+                # actions: [B, T, N] -> [B*T, N]
+                t_bt = t_bt + actions.reshape(b * t, n)
 
-        s_msa_i, sc_msa_i, g_msa_i, s_mlp_i, sc_mlp_i, g_mlp_i = self.mod1(t_bt)
-        s_msa_v, sc_msa_v, g_msa_v, s_mlp_v, sc_mlp_v, g_mlp_v = self.mod2(t_bt)
+            s_msa_i, sc_msa_i, g_msa_i, s_mlp_i, sc_mlp_i, g_mlp_i = self.mod1(t_bt)
+            s_msa_v, sc_msa_v, g_msa_v, s_mlp_v, sc_mlp_v, g_mlp_v = self.mod2(t_bt)
 
-        x_i_tmp = modulate(self.norm1(x_image_bt), s_msa_i, sc_msa_i)
-        x_v_tmp = modulate(self.norm2(x_video_bt), s_msa_v, sc_msa_v)
-        x_tmp = torch.cat([x_i_tmp, x_v_tmp], dim=1)
-        y = self.attn(x_tmp, x_tmp)
+            x_i_tmp = modulate(self.norm1(x_image_bt), s_msa_i, sc_msa_i)
+            x_v_tmp = modulate(self.norm2(x_video_bt), s_msa_v, sc_msa_v)
+            x_tmp = torch.cat([x_i_tmp, x_v_tmp], dim=1)
+            y = self.attn(x_tmp, x_tmp)
 
-        x_image_bt = x_image_bt + (1.0 + g_msa_i[:, None, :]) * y[:, :c_i, :]
-        x_image_bt = x_image_bt + (1.0 + g_mlp_i[:, None, :]) * self.mlp1(
-            modulate(self.norm3(x_image_bt), s_mlp_i, sc_mlp_i)
-        )
-        x_video_bt = x_video_bt + (1.0 + g_msa_v[:, None, :]) * y[:, c_i:, :]
-        x_video_bt = x_video_bt + (1.0 + g_mlp_v[:, None, :]) * self.mlp2(
-            modulate(self.norm4(x_video_bt), s_mlp_v, sc_mlp_v)
-        )
+            x_image_bt = x_image_bt + (1.0 + g_msa_i[:, None, :]) * y[:, :c, :]
+            x_image_bt = x_image_bt + (1.0 + g_mlp_i[:, None, :]) * self.mlp1(
+                modulate(self.norm3(x_image_bt), s_mlp_i, sc_mlp_i)
+            )
+            x_video_bt = x_video_bt + (1.0 + g_msa_v[:, None, :]) * y[:, c:, :]
+            x_video_bt = x_video_bt + (1.0 + g_mlp_v[:, None, :]) * self.mlp2(
+                modulate(self.norm4(x_video_bt), s_mlp_v, sc_mlp_v)
+            )
 
-        x_image = x_image_bt.reshape(b, t, c_i, n)
-        x_video = x_video_bt.reshape(b, t, c_v, n)
+            x_image = x_image_bt.reshape(b, t, c, n)
+            x_video = x_video_bt.reshape(b, t, c, n)
 
-        # elif block_type == "temporal":
-        #     # Temporal: [B, T, C, N] -> [B*C, T, N]
-        #     x_image_bc = x_image.permute(0, 2, 1, 3).reshape(b * c_i, t, n)
-        #     x_video_bc = x_video.permute(0, 2, 1, 3).reshape(b * c_v, t, n)
-        #
-        #     # Conditioning: [B, N] -> [B*C_i, N] and [B*C_v, N]
-        #     t_bc_i = t_embedding.repeat_interleave(c_i, dim=0)
-        #     t_bc_v = t_embedding.repeat_interleave(c_v, dim=0)
-        #
-        #     # Actions: [B, T, N] -> need to align with [B*C, T, N]
-        #     if actions is not None:
-        #         # Expand actions to match: [B, T, N] -> [B, C, T, N] -> [B*C, T, N]
-        #         actions_i = actions.unsqueeze(1).expand(b, c_i, t, n).reshape(b * c_i, t, n)
-        #         actions_v = actions.unsqueeze(1).expand(b, c_v, t, n).reshape(b * c_v, t, n)
-        #
-        #     s_msa_i, sc_msa_i, g_msa_i, s_mlp_i, sc_mlp_i, g_mlp_i = self.mod1(t_bc_i)
-        #     s_msa_v, sc_msa_v, g_msa_v, s_mlp_v, sc_mlp_v, g_mlp_v = self.mod2(t_bc_v)
-        #
-        #     # Modulate - now shapes are correct: x is [B*C, T, N], modulation is [B*C, N]
-        #     x_i_tmp = modulate(self.norm1(x_image_bc), s_msa_i, sc_msa_i)  # [B*C_i, T, N]
-        #     x_v_tmp = modulate(self.norm2(x_video_bc), s_msa_v, sc_msa_v)  # [B*C_v, T, N]
-        #
-        #     # Self-attention per stream (can't concat different batch sizes)
-        #     y_i = self.attn(x_i_tmp, x_i_tmp)  # [B*C_i, T, N]
-        #     y_v = self.attn(x_v_tmp, x_v_tmp)  # [B*C_v, T, N]
-        #
-        #     # Apply gating with per-timestep action modulation
-        #     if actions is not None:
-        #         x_image_bc = x_image_bc + (1.0 + g_msa_i[:, None, :] + actions_i) * y_i
-        #         x_image_bc = x_image_bc + (1.0 + g_mlp_i[:, None, :] + actions_i) * self.mlp1(
-        #             modulate(self.norm3(x_image_bc), s_mlp_i, sc_mlp_i)
-        #         )
-        #         x_video_bc = x_video_bc + (1.0 + g_msa_v[:, None, :] + actions_v) * y_v
-        #         x_video_bc = x_video_bc + (1.0 + g_mlp_v[:, None, :] + actions_v) * self.mlp2(
-        #             modulate(self.norm4(x_video_bc), s_mlp_v, sc_mlp_v)
-        #         )
-        #     else:
-        #         x_image_bc = x_image_bc + (1.0 + g_msa_i[:, None, :]) * y_i
-        #         x_image_bc = x_image_bc + (1.0 + g_mlp_i[:, None, :]) * self.mlp1(
-        #             modulate(self.norm3(x_image_bc), s_mlp_i, sc_mlp_i)
-        #         )
-        #         x_video_bc = x_video_bc + (1.0 + g_msa_v[:, None, :]) * y_v
-        #         x_video_bc = x_video_bc + (1.0 + g_mlp_v[:, None, :]) * self.mlp2(
-        #             modulate(self.norm4(x_video_bc), s_mlp_v, sc_mlp_v)
-        #         )
-        #
-        #     # Reshape back: [B*C, T, N] -> [B, C, T, N] -> [B, T, C, N]
-        #     x_image = x_image_bc.reshape(b, c_i, t, n).permute(0, 2, 1, 3)
-        #     x_video = x_video_bc.reshape(b, c_v, t, n).permute(0, 2, 1, 3)
+        else:  # temporal
+            # Temporal: [B, T, C, N] -> [B*C, T, N] (attend across time for each spatial token)
+            x_image_bc = x_image.permute(0, 2, 1, 3).reshape(b * c, t, n)
+            x_video_bc = x_video.permute(0, 2, 1, 3).reshape(b * c, t, n)
+
+            # Conditioning: [B, N] -> [B*C, N] (broadcast timestep embedding to each spatial token)
+            t_bc = t_embedding.repeat_interleave(c, dim=0)
+            if actions is not None:
+                # actions: [B, T, N] -> expand to [B, C, T, N] -> [B*C, T, N] -> mean over T -> [B*C, N]
+                actions_bc = actions[:, None, :, :].expand(b, c, t, n).reshape(b * c, t, n).mean(dim=1)
+                t_bc = t_bc + actions_bc
+
+            s_msa_i, sc_msa_i, g_msa_i, s_mlp_i, sc_mlp_i, g_mlp_i = self.mod1(t_bc)
+            s_msa_v, sc_msa_v, g_msa_v, s_mlp_v, sc_mlp_v, g_mlp_v = self.mod2(t_bc)
+
+            x_i_tmp = modulate(self.norm1(x_image_bc), s_msa_i, sc_msa_i)
+            x_v_tmp = modulate(self.norm2(x_video_bc), s_msa_v, sc_msa_v)
+            x_tmp = torch.cat([x_i_tmp, x_v_tmp], dim=1)
+            y = self.attn(x_tmp, x_tmp)
+
+            x_image_bc = x_image_bc + (1.0 + g_msa_i[:, None, :]) * y[:, :t, :]
+            x_image_bc = x_image_bc + (1.0 + g_mlp_i[:, None, :]) * self.mlp1(
+                modulate(self.norm3(x_image_bc), s_mlp_i, sc_mlp_i)
+            )
+            x_video_bc = x_video_bc + (1.0 + g_msa_v[:, None, :]) * y[:, t:, :]
+            x_video_bc = x_video_bc + (1.0 + g_mlp_v[:, None, :]) * self.mlp2(
+                modulate(self.norm4(x_video_bc), s_mlp_v, sc_mlp_v)
+            )
+
+            # Reshape back: [B*C, T, N] -> [B, C, T, N] -> [B, T, C, N]
+            x_image = x_image_bc.reshape(b, c, t, n).permute(0, 2, 1, 3)
+            x_video = x_video_bc.reshape(b, c, t, n).permute(0, 2, 1, 3)
 
         return x_image, x_video
+
 
 # -----------------------------------------------------------------------------
 # Main Diffusion Transformer
 # -----------------------------------------------------------------------------
-
-# class LatentConverter(nn.Module):
-#     def __init__(self, channels=6, hidden_dim=32):
-#         super().__init__()
-#
-#         # Decoder: [B, 6, 256, 1024] → [B, 6, 4, 784]
-#         self.decoder = nn.Sequential(
-#             nn.Conv2d(channels, hidden_dim, kernel_size=3, padding=1),
-#             nn.SiLU(),
-#             nn.Conv2d(hidden_dim, hidden_dim, kernel_size=4, stride=4, padding=0),  # 256→64, 1024→256
-#             nn.SiLU(),
-#             nn.Conv2d(hidden_dim, hidden_dim, kernel_size=4, stride=4, padding=0),  # 64→16, 256→64
-#             nn.SiLU(),
-#             nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1),
-#             nn.SiLU(),
-#             nn.Conv2d(hidden_dim, channels, kernel_size=1),
-#             nn.AdaptiveAvgPool2d((4, 784))  # Ensure exact output size
-#         )
-#
-#         # Encoder: [B, 6, 4, 784] → [B, 6, 256, 1024]
-#         self.encoder = nn.Sequential(
-#             nn.Conv2d(channels, hidden_dim, kernel_size=3, padding=1),
-#             nn.SiLU(),
-#             nn.Upsample(scale_factor=(8, 2), mode='bilinear', align_corners=False),  # 4→32, 784→1568
-#             nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1),
-#             nn.SiLU(),
-#             nn.Upsample(scale_factor=(8, 1), mode='bilinear', align_corners=False),  # 32→256, 1568→1568
-#             nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1),
-#             nn.SiLU(),
-#             nn.Conv2d(hidden_dim, channels, kernel_size=1),
-#             nn.AdaptiveAvgPool2d((256, 1024))  # Ensure exact output size
-#         )
-#
-#     def encode(self, x):
-#         """[B, 6, 4, 784] → [B, 6, 256, 1024]"""
-#         return self.encoder(x)
-#
-#     def decode(self, x):
-#         """[B, 6, 256, 1024] → [B, 6, 4, 784]"""
-#         return self.decoder(x)
-#
-#     def forward(self, x, mode='encode'):
-#         if mode == 'encode':
-#             return self.encode(x)
-#         elif mode == 'decode':
-#             return self.decode(x)
-#         else:
-#             raise ValueError(f"Mode must be 'encode' or 'decode', got {mode}")
-
 
 class DiffusionTransformer(nn.Module):
     """DiT that can handle optional action conditioning.
@@ -647,8 +471,6 @@ class DiffusionTransformer(nn.Module):
         self.time_encoder = TimestepEmbedder(hidden_size)
         self.image_encoder = nn.Linear(in_channel, hidden_size)
         self.video_encoder = nn.Linear(hidden_size, hidden_size)
-
-        # self.image_encoder = LatentConverter()
 
         self.blocks = nn.ModuleList([
             DiTBlock(hidden_size, num_heads)
@@ -684,13 +506,10 @@ class DiffusionTransformer(nn.Module):
         x_video = self.video_encoder(x_video_noisy)
 
         # Add positional embeddings
-        b, t, n_img, c = x_image.shape
-        pos_image = get_2d_sincos_pos_embed(self.hidden_size, (t, n_img), x_image.device)
-        x_image = x_image + pos_image
-
-        _, _, n_vid, _ = x_video.shape
-        pos_video = get_2d_sincos_pos_embed(self.hidden_size, (t, n_vid), x_video.device)
-        x_video = x_video + pos_video
+        b, t, n, c = x_image.shape
+        pos = get_2d_sincos_pos_embed(self.hidden_size, (t, n), x_image.device)
+        x_image = x_image + pos
+        x_video = x_video + pos
 
         t_embedding = self.time_encoder(torch.log(timestep + 1e-8))
 
@@ -698,10 +517,9 @@ class DiffusionTransformer(nn.Module):
         video_history_features = self.video_encoder(video_history)
 
         # Flatten temporal and spatial dimensions
-        b, t_hist, n_img_hist, c = image_history_features.shape
-        _, _, n_vid_hist, _ = video_history_features.shape
-        img_hist_flat = image_history_features.reshape(b, t_hist * n_img_hist, c)
-        vid_hist_flat = video_history_features.reshape(b, t_hist * n_vid_hist, c)
+        b, t, n, c = image_history_features.shape
+        img_hist_flat = image_history_features.reshape(b, t * n, c)
+        vid_hist_flat = video_history_features.reshape(b, t * n, c)
 
         # Concatenate and fuse with transformer
         history_features = torch.cat([img_hist_flat, vid_hist_flat], dim=1)

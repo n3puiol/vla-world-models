@@ -69,6 +69,7 @@ class VideoEncoder(nn.Module):
 
         self._patch_size = int(self._vjepa.config.patch_size)  # 16
         self._tubelet_size = int(self._vjepa.config.tubelet_size)  # 2
+        self._vae_resolution = config.vae_resolution
 
     def forward(self, x: torch.Tensor):
         b, t, h, w, c = x.shape
@@ -89,14 +90,16 @@ class VideoEncoder(nn.Module):
 
         hidden_states = torch.cat(all_features, dim=0)
 
-        hidden_states_4d = hidden_states.view(b, t // self._tubelet_size, self._patch_size * self._patch_size,
+        hidden_states_4d = hidden_states.view(b, t // self._tubelet_size, self._patch_size, self._patch_size,
                                               hidden_states.shape[-1])
 
         hidden_states_4d_interp = F.interpolate(
-            hidden_states_4d.permute(0, 3, 1, 2),  # B, D, T, P
-            size=(t, self._patch_size * self._patch_size),
-            mode='bilinear',
+            hidden_states_4d.permute(0, 4, 1, 2, 3),  # B, D, T, P, P
+            size=(t, self._vae_resolution, self._vae_resolution,),
+            mode='trilinear',
             align_corners=False
-        ).permute(0, 2, 3, 1)  # B, T, P, D
+        ).permute(0, 2, 3, 4, 1)  # B, T, P, P, D
+        hidden_states_4d_interp = hidden_states_4d_interp.view(b, t, self._vae_resolution * self._vae_resolution,
+                                                               hidden_states.shape[-1])
 
         return hidden_states_4d_interp
