@@ -15,6 +15,8 @@ class DataLoaderConfig:
     shuffle: bool = True
     pin_memory: bool = True
     drop_last: bool = True
+    persistent_workers: bool = True  # Keep workers alive between epochs
+    prefetch_factor: int = 4  # Prefetch more batches per worker
 
 
 class LeRobotTransformed(torch.utils.data.Dataset):
@@ -114,6 +116,10 @@ def create_data_loader(
 
     dataset = torch.utils.data.ConcatDataset(datasets)
 
+    # persistent_workers and prefetch_factor require num_workers > 0
+    use_persistent = loader_config.persistent_workers and loader_config.num_workers > 0
+    prefetch = loader_config.prefetch_factor if loader_config.num_workers > 0 else None
+
     return torch.utils.data.DataLoader(
         dataset,
         batch_size=loader_config.batch_size,
@@ -122,4 +128,6 @@ def create_data_loader(
         pin_memory=loader_config.pin_memory,
         drop_last=loader_config.drop_last,
         collate_fn=observation_collate_fn,
+        persistent_workers=use_persistent,
+        prefetch_factor=prefetch,
     )

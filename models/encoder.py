@@ -83,20 +83,20 @@ class VideoEncoder(nn.Module):
         # Convert from [-1, 1] to [0, 255] uint8 for processor
         inputs = ((x + 1.0) / 2.0 * 255).clamp(0, 255).to(torch.uint8)
 
-        # Process each batch item
-        all_features = []
-        for i in range(b):
-            video = inputs[i]  # [T, C, H, W]
-            processed = self._vjepa_processor(video, return_tensors="pt")
-            # Cast to FP16 for VJEPA
-            processed = {k: v.to(device=x.device, dtype=torch.float16) if v.is_floating_point() else v.to(x.device)
-                         for k, v in processed.items()}
+        # Batch process all videos at once
+        # Convert to list of videos for the processor
+        videos = [inputs[i] for i in range(b)]  # List of [T, H, W, C] tensors
 
-            with torch.no_grad():
-                features = self._vjepa.get_vision_features(**processed)  # [1, N, C]
-            all_features.append(features)
+        # Process all videos in a single call
+        processed = self._vjepa_processor(videos, return_tensors="pt")
+        # Cast to FP16 for VJEPA
+        processed = {
+            k: v.to(device=x.device, dtype=torch.float16) if v.is_floating_point() else v.to(x.device)
+            for k, v in processed.items()
+        }
 
-        hidden_states = torch.cat(all_features, dim=0)
+        with torch.no_grad():
+            hidden_states = self._vjepa.get_vision_features(**processed)  # [B, N, C]
 
         hidden_states_4d = hidden_states.view(b, t // self._tubelet_size, self._patch_size, self._patch_size,
                                               hidden_states.shape[-1])
