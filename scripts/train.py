@@ -616,7 +616,7 @@ def main(cfg: DictConfig) -> None:
         weight_decay=cfg.training.weight_decay,
         gradient_clip=cfg.training.gradient_clip,
         use_amp=cfg.training.use_amp,
-        ema_decay=cfg.training.ema_decay,
+        ema_decay=cfg.training.get('ema_decay', None),
         log_interval=cfg.training.log_interval,
         save_interval=cfg.training.save_interval,
         eval_interval=cfg.training.eval_interval,
