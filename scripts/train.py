@@ -65,8 +65,8 @@ class TrainingConfig:
     gradient_clip: float = 1.0
     use_amp: bool = True  # Automatic mixed precision
 
-    # EMA config
-    ema_decay: Optional[float] = 0.999
+    # EMA config (disabled by default to save VRAM)
+    ema_decay: Optional[float] = None
 
     # Logging and checkpointing
     log_interval: int = 100

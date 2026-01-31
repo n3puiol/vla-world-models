@@ -8,7 +8,7 @@ gradient_clip: 1.0
 use_amp: true
 
 # EMA
-ema_decay: 0.999
+#ema_decay: 0.999
 
 # Logging and checkpointing
 log_interval: 100

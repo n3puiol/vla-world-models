@@ -11,9 +11,10 @@ from models import PredictorConfig
 class ImageEncoder(nn.Module):
     def __init__(self, config: PredictorConfig):
         super().__init__()
+        # Use FP16 for frozen VAE to save VRAM
         self.vae = AutoencoderKL.from_pretrained(
             config.vae_repo,
-            torch_dtype=config.dtype
+            torch_dtype=torch.float16
         ).to(config.device)
         self.vae.eval()
         for param in self.vae.parameters():
@@ -22,7 +23,7 @@ class ImageEncoder(nn.Module):
 
     def forward(self, x: torch.Tensor):
         b, t, c, h, w = x.shape
-        inputs = x.view(b * t, c, h, w)
+        inputs = x.view(b * t, c, h, w).to(torch.float16)  # Cast to FP16 for VAE
         with torch.no_grad():
             posterior = self.vae.encode(inputs).latent_dist
             latents = posterior.sample()
@@ -32,7 +33,7 @@ class ImageEncoder(nn.Module):
         latents = latents.view(b, t, c, h_latent * w_latent)
         latents = latents.permute(0, 1, 3, 2)  # B, T, N, C
 
-        return latents
+        return latents.to(torch.float32)  # Return FP32 for downstream processing
 
     def decode(self, z):
         b, t, n, c = z.shape
@@ -47,6 +48,7 @@ class ImageEncoder(nn.Module):
         z = z.permute(0, 1, 3, 2)  # B, T, C, N
         z = z.reshape(b * t, c, h_latent, w_latent)
         z = z / self.vae_scaling_factor
+        z = z.to(torch.float16)  # Cast to FP16 for VAE
 
         with torch.no_grad():
             decoded = self.vae.decode(z).sample
@@ -55,13 +57,17 @@ class ImageEncoder(nn.Module):
         decoded = decoded.reshape(b, t, c_decoded, h_decoded, w_decoded)
         decoded = decoded.permute(0, 1, 3, 4, 2)  # B, T, H, W, C
 
-        return decoded
+        return decoded.to(torch.float32)  # Return FP32
 
 
 class VideoEncoder(nn.Module):
     def __init__(self, config: PredictorConfig):
         super().__init__()
-        self._vjepa = AutoModel.from_pretrained(config.vjepa_repo).to(config.device)
+        # Use FP16 for frozen VJEPA to save VRAM
+        self._vjepa = AutoModel.from_pretrained(
+            config.vjepa_repo,
+            torch_dtype=torch.float16
+        ).to(config.device)
         self._vjepa_processor = AutoVideoProcessor.from_pretrained(config.vjepa_repo)
         self._vjepa.eval()
         for param in self._vjepa.parameters():
@@ -82,7 +88,9 @@ class VideoEncoder(nn.Module):
         for i in range(b):
             video = inputs[i]  # [T, C, H, W]
             processed = self._vjepa_processor(video, return_tensors="pt")
-            processed = {k: v.to(x.device) for k, v in processed.items()}
+            # Cast to FP16 for VJEPA
+            processed = {k: v.to(device=x.device, dtype=torch.float16) if v.is_floating_point() else v.to(x.device)
+                         for k, v in processed.items()}
 
             with torch.no_grad():
                 features = self._vjepa.get_vision_features(**processed)  # [1, N, C]
@@ -93,8 +101,9 @@ class VideoEncoder(nn.Module):
         hidden_states_4d = hidden_states.view(b, t // self._tubelet_size, self._patch_size, self._patch_size,
                                               hidden_states.shape[-1])
 
+        # Cast to float32 for interpolation (more stable)
         hidden_states_4d_interp = F.interpolate(
-            hidden_states_4d.permute(0, 4, 1, 2, 3),  # B, D, T, P, P
+            hidden_states_4d.float().permute(0, 4, 1, 2, 3),  # B, D, T, P, P
             size=(t, self._vae_resolution, self._vae_resolution,),
             mode='trilinear',
             align_corners=False
@@ -102,4 +111,4 @@ class VideoEncoder(nn.Module):
         hidden_states_4d_interp = hidden_states_4d_interp.view(b, t, self._vae_resolution * self._vae_resolution,
                                                                hidden_states.shape[-1])
 
-        return hidden_states_4d_interp
+        return hidden_states_4d_interp  # Already float32 from interpolation

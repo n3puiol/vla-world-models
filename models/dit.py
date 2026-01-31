@@ -4,6 +4,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 # -----------------------------------------------------------------------------
@@ -141,30 +142,39 @@ class TransformerBlock(nn.Module):
             dropout: float = 0.0,
     ):
         super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+
         self.norm1 = nn.LayerNorm(dim, eps=1e-6)
-        self.attn = nn.MultiheadAttention(
-            embed_dim=dim,
-            num_heads=num_heads,
-            dropout=dropout,
-            batch_first=True,
-        )
+        self.q_proj = nn.Linear(dim, dim)
+        self.k_proj = nn.Linear(dim, dim)
+        self.v_proj = nn.Linear(dim, dim)
+        self.out_proj = nn.Linear(dim, dim)
+
         self.norm2 = nn.LayerNorm(dim, eps=1e-6)
         self.ffn = MLP(dim, int(dim * mlp_ratio), dim)
-        self.drop = nn.Dropout(dropout) if dropout > 0 else None
+        self.dropout = dropout
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Self-attention
+        B, N, C = x.shape
+
+        # Self-attention with Flash Attention
         h = self.norm1(x)
-        h, _ = self.attn(h, h, h, need_weights=False)
-        if self.drop is not None:
-            h = self.drop(h)
+        q = self.q_proj(h).reshape(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h).reshape(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(h).reshape(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+
+        h = F.scaled_dot_product_attention(
+            q, k, v,
+            dropout_p=self.dropout if self.training else 0.0,
+        )
+        h = h.transpose(1, 2).reshape(B, N, C)
+        h = self.out_proj(h)
         x = x + h
 
         # FFN
-        h2 = self.ffn(self.norm2(x))
-        if self.drop is not None:
-            h2 = self.drop(h2)
-        return x + h2
+        x = x + self.ffn(self.norm2(x))
+        return x
 
 
 class MultiViewVideoTransformer(nn.Module):
@@ -256,16 +266,19 @@ class MultiViewVideoTransformer(nn.Module):
 
 
 class CrossViewAttentionBlock(nn.Module):
-    """Cross-attention block that allows views to attend to each other."""
+    """Cross-attention block that allows views to attend to each other (Flash Attention)."""
 
     def __init__(self, dim: int, num_heads: int, mlp_ratio: float = 2.0):
         super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+
         self.norm1 = nn.LayerNorm(dim, eps=1e-6)
-        self.cross_attn = nn.MultiheadAttention(
-            embed_dim=dim,
-            num_heads=num_heads,
-            batch_first=True,
-        )
+        self.q_proj = nn.Linear(dim, dim)
+        self.k_proj = nn.Linear(dim, dim)
+        self.v_proj = nn.Linear(dim, dim)
+        self.out_proj = nn.Linear(dim, dim)
+
         self.norm2 = nn.LayerNorm(dim, eps=1e-6)
         self.ffn = MLP(dim, int(dim * mlp_ratio), dim)
 
@@ -282,9 +295,15 @@ class CrossViewAttentionBlock(nn.Module):
         # [B, V, N, C] -> [B*N, V, C]
         x_flat = x.permute(0, 2, 1, 3).reshape(B * N, V, C)
 
-        # Cross-attention: each view attends to all views
+        # Cross-attention with Flash Attention
         x_norm = self.norm1(x_flat)
-        attn_out, _ = self.cross_attn(x_norm, x_norm, x_norm, need_weights=False)
+        q = self.q_proj(x_norm).reshape(B * N, V, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x_norm).reshape(B * N, V, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x_norm).reshape(B * N, V, self.num_heads, self.head_dim).transpose(1, 2)
+
+        attn_out = F.scaled_dot_product_attention(q, k, v)
+        attn_out = attn_out.transpose(1, 2).reshape(B * N, V, C)
+        attn_out = self.out_proj(attn_out)
         x_flat = x_flat + attn_out
 
         # FFN
@@ -295,13 +314,19 @@ class CrossViewAttentionBlock(nn.Module):
 
 
 class CrossAttention(nn.Module):
-    def __init__(self, dim: int, num_heads: int):
+    """Cross-attention using scaled_dot_product_attention (Flash Attention when available)."""
+
+    def __init__(self, dim: int, num_heads: int, dropout: float = 0.0):
         super().__init__()
-        self.attn = nn.MultiheadAttention(
-            embed_dim=dim,
-            num_heads=num_heads,
-            batch_first=True,
-        )
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.scale = self.head_dim ** -0.5
+
+        self.q_proj = nn.Linear(dim, dim)
+        self.k_proj = nn.Linear(dim, dim)
+        self.v_proj = nn.Linear(dim, dim)
+        self.out_proj = nn.Linear(dim, dim)
+        self.dropout = dropout
 
     def forward(
             self,
@@ -309,12 +334,28 @@ class CrossAttention(nn.Module):
             x_kv: torch.Tensor,
             mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        B, N, C = x_q.shape
+        _, S, _ = x_kv.shape
+
+        q = self.q_proj(x_q).reshape(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x_kv).reshape(B, S, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x_kv).reshape(B, S, self.num_heads, self.head_dim).transpose(1, 2)
+
+        # Convert boolean mask to attention bias if provided
         attn_mask = None
         if mask is not None:
-            attn_mask = mask.squeeze(0).squeeze(0)  # Remove batch and head dims
+            # mask shape: [1, 1, N, S] with True = masked out
+            attn_mask = mask.squeeze(0).expand(B, self.num_heads, -1, -1)
+            attn_mask = torch.where(attn_mask, float("-inf"), 0.0)
 
-        output, _ = self.attn(x_q, x_kv, x_kv, attn_mask=attn_mask, need_weights=False)
-        return output
+        out = F.scaled_dot_product_attention(
+            q, k, v,
+            attn_mask=attn_mask,
+            dropout_p=self.dropout if self.training else 0.0,
+        )
+
+        out = out.transpose(1, 2).reshape(B, N, C)
+        return self.out_proj(out)
 
 
 class AdaLNModulator(nn.Module):
@@ -521,26 +562,52 @@ class DiffusionTransformer(nn.Module):
         img_hist_flat = image_history_features.reshape(b, t * n, c)
         vid_hist_flat = video_history_features.reshape(b, t * n, c)
 
-        # Concatenate and fuse with transformer
+        # Concatenate and fuse with transformer (with gradient checkpointing)
         history_features = torch.cat([img_hist_flat, vid_hist_flat], dim=1)
         for fusion_block in self.history_fusion_transformer:
-            history_features = fusion_block(history_features)
+            if self.training:
+                history_features = checkpoint(fusion_block, history_features, use_reentrant=False)
+            else:
+                history_features = fusion_block(history_features)
 
         context_mask = None
 
-        # Transformer blocks
+        # Transformer blocks with gradient checkpointing
         for i, block in enumerate(self.blocks):
             mode = "spatial" if i % 2 == 0 else "temporal"
-            x_image, x_video = block(
-                x_image=x_image,
-                x_video=x_video,
-                t_embedding=t_embedding,
-                history=history_features,
-                state=state_tokens,
-                actions=action_tokens,
-                block_type=mode,
-                context_mask=context_mask,
-            )
+
+            def create_block_forward(block, mode):
+                def block_forward(x_img, x_vid, t_emb, hist, state, actions, ctx_mask):
+                    return block(
+                        x_image=x_img,
+                        x_video=x_vid,
+                        t_embedding=t_emb,
+                        history=hist,
+                        state=state,
+                        actions=actions,
+                        block_type=mode,
+                        context_mask=ctx_mask,
+                    )
+                return block_forward
+
+            if self.training:
+                x_image, x_video = checkpoint(
+                    create_block_forward(block, mode),
+                    x_image, x_video, t_embedding, history_features,
+                    state_tokens, action_tokens, context_mask,
+                    use_reentrant=False,
+                )
+            else:
+                x_image, x_video = block(
+                    x_image=x_image,
+                    x_video=x_video,
+                    t_embedding=t_embedding,
+                    history=history_features,
+                    state=state_tokens,
+                    actions=action_tokens,
+                    block_type=mode,
+                    context_mask=context_mask,
+                )
 
         x_image = self.final_image_norm(x_image)
         x_image = self.final_image_linear(x_image)
