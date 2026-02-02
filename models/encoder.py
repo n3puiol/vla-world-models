@@ -14,7 +14,7 @@ class ImageEncoder(nn.Module):
         # Use FP16 for frozen VAE to save VRAM
         self.vae = AutoencoderKL.from_pretrained(
             config.vae_repo,
-            torch_dtype=torch.float16
+            dtype=torch.float16
         ).to(config.device)
         self.vae.eval()
         for param in self.vae.parameters():

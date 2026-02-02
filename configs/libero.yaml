@@ -12,8 +12,8 @@ datasets:
     image_key: observation.images.image
 
 # Horizon settings
-history_len: 5
-future_len: 5
+history_len: 6
+future_len: 6
 
 # Experiment settings
 description: ""
