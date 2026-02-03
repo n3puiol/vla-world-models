@@ -42,12 +42,16 @@ def create_lerobot_dataset(data_config: LeRobotDataConfig, action_horizon: int) 
         max_num_transforms=3,
         random_order=True,
     )
-    horizon = range(action_horizon)
     image_transforms = ImageTransforms(transforms_config)
+
     delta_timestamps = {
-        key: [t / dataset_meta.fps for t in horizon]
-        for key in data_config.sequence_keys
+        data_config.action_key: [t / dataset_meta.fps for t in range(action_horizon)],
+        data_config.image_key: [t / dataset_meta.fps for t in range(-action_horizon, action_horizon)]
     }
+    # delta_timestamps = {
+    #     key: [t / dataset_meta.fps for t in horizon]
+    #     for key in data_config.sequence_keys
+    # }
     dataset = LeRobotDataset(
         data_config.repo_id,
         image_transforms=image_transforms,
@@ -72,8 +76,8 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
     # Stack images: [B, T, H, W, C] then flatten to [B*T, H, W, C]
     images = torch.stack([obs.image for obs in batch], dim=0)  # [B, T, H, W, C]
 
-    b, t = images.shape[:2]
-    images_flat = images.reshape(b * t, *images.shape[2:])  # [B*T, H, W, C]
+    # b, t = images.shape[:2]
+    # images_flat = images.reshape(b * t, *images.shape[2:])  # [B*T, H, W, C]
 
     actions, state = None, None
 
@@ -87,7 +91,7 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
 
     return {
         "observation": {
-            "image": images_flat,
+            "image": images,
         },
         "actions": actions,
         "state": state,

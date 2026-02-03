@@ -14,7 +14,7 @@ class ImageEncoder(nn.Module):
         # Use FP16 for frozen VAE to save VRAM
         self.vae = AutoencoderKL.from_pretrained(
             config.vae_repo,
-            dtype=torch.float16
+            # torch_dtype=torch.float16
         ).to(config.device)
         self.vae.eval()
         for param in self.vae.parameters():
@@ -66,7 +66,7 @@ class VideoEncoder(nn.Module):
         # Use FP16 for frozen VJEPA to save VRAM
         self._vjepa = AutoModel.from_pretrained(
             config.vjepa_repo,
-            torch_dtype=torch.float16
+            # dtype=torch.float16
         ).to(config.device)
         self._vjepa_processor = AutoVideoProcessor.from_pretrained(config.vjepa_repo)
         self._vjepa.eval()
@@ -110,5 +110,26 @@ class VideoEncoder(nn.Module):
         ).permute(0, 2, 3, 4, 1)  # B, T, P, P, D
         hidden_states_4d_interp = hidden_states_4d_interp.view(b, t, self._vae_resolution * self._vae_resolution,
                                                                hidden_states.shape[-1])
+
+        # First: spatial upsampling per temporal token (bilinear)
+        # hidden_states_4d = hidden_states.view(
+        #     b, t // self._tubelet_size, self._patch_size, self._patch_size, -1
+        # )
+        # hidden_states_4d = F.interpolate(
+        #     hidden_states_4d.float().permute(0, 1, 4, 2, 3).reshape(
+        #         b * (t // self._tubelet_size), -1, self._patch_size, self._patch_size
+        #     ),  # (B*T', D, P, P)
+        #     size=(self._vae_resolution, self._vae_resolution),
+        #     mode='bilinear',
+        #     align_corners=False
+        # ).reshape(b, t // self._tubelet_size, -1, self._vae_resolution, self._vae_resolution)
+        # # (B, T', D, H, W)
+        #
+        # # Second: temporal upsampling (linear or nearest)
+        # hidden_states_4d = F.interpolate(
+        #     hidden_states_4d,  # (B, T', D, H, W) - interpolate along dim 1
+        #     size=(t, self._vae_resolution, self._vae_resolution),
+        #     mode='nearest'  # or use a 1D linear interp separately
+        # ).permute(0, 2, 3, 4, 1)  # (B, T, H, W, D)
 
         return hidden_states_4d_interp  # Already float32 from interpolation

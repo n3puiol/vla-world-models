@@ -79,8 +79,9 @@ datasets:
 
 
 # Horizon settings
-history_len: 6
-future_len: 6
+#history_len: 6
+#future_len: 6
+action_horizon: 15
 
 # Experiment settings
 description: ""

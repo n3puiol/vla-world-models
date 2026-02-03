@@ -18,8 +18,8 @@ class Predictor(nn.Module):
         self._ignore_image_keys = config.ignore_image_keys
 
         self._action_horizon = config.action_horizon
-        self._horizon = config.horizon
-        self._history_len = config.history_len
+        # self._horizon = config.horizon
+        # self._history_len = config.history_len
         self._num_denoise_steps = config.num_denoise_steps
 
         # Encoders
@@ -34,7 +34,8 @@ class Predictor(nn.Module):
 
         # Diffusion transformer operates in fused hidden_size space
         self._diffusion_transformer = DiffusionTransformer(
-            in_channel=config.in_channel,
+            image_channels=config.image_channels,
+            video_channels=config.video_channels,
             hidden_size=config.hidden_size,
             num_heads=config.num_heads,
             n_layers=config.num_layers,
@@ -43,13 +44,14 @@ class Predictor(nn.Module):
     def embed_inputs(
             self, observation: Dict[str, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        primary_images = observation[self._primary_image_key]  # [B*T, H, W, C]
-
-        t = self._action_horizon
-        b = primary_images.shape[0] // t
-
-        images = primary_images.reshape(b, t, *primary_images.shape[1:])
-        images = images.permute(0, 1, 4, 2, 3)  # [B, T, C, H, W]
+        # primary_images = observation[self._primary_image_key]  # [B*T, H, W, C]
+        #
+        # t = self._action_horizon
+        # b = primary_images.shape[0] // t
+        #
+        # images = primary_images.reshape(b, t, *primary_images.shape[1:])
+        # images = images.permute(0, 1, 4, 2, 3)  # [B, T, C, H, W]
+        images = observation[self._primary_image_key].permute(0, 1, 4, 2, 3)
 
         image_features = self._image_encoder(images)
         video_features = self._video_encoder(images)
@@ -73,21 +75,32 @@ class Predictor(nn.Module):
         Returns:
             Dict with 'loss' (total), 'vae_loss', and 'vjepa_loss' values
         """
-        b = observation[self._primary_image_key].shape[0] // self._action_horizon
+        print("image", observation[self._primary_image_key].shape)
+        print("actions", actions.shape)
+
+        # b = observation[self._primary_image_key].shape[0] // self._action_horizon
+        b = observation[self._primary_image_key].shape[0]
 
         image_features, video_features = self.embed_inputs(observation)
+        print("image_features", image_features.shape)
+        print("video_features", video_features.shape)
 
         # Split into history and future
-        image_history = image_features[:, :self._history_len]
-        video_history = video_features[:, :self._history_len]
-        image_future = image_features[:, self._history_len:self._history_len + self._horizon]
-        video_future = video_features[:, self._history_len:self._history_len + self._horizon]
+        image_history = image_features[:, :self._action_horizon]
+        video_history = video_features[:, :self._action_horizon]
+        print("image_history", image_history.shape)
+        print("video_history", video_history.shape)
+        image_future = image_features[:, self._action_horizon:self._action_horizon * 2]
+        video_future = video_features[:, self._action_horizon:self._action_horizon * 2]
+        print("image_future", image_future.shape)
+        print("video_future", video_future.shape)
 
         # Action features
         action_features = None
         if actions is not None:
-            action_window = actions[:, self._history_len:self._history_len + self._horizon]
-            action_features = self._action_embedder(action_window)
+            # action_window = actions[:, self._history_len:self._history_len + self._horizon]
+            # action_features = self._action_embedder(action_window)
+            action_features = self._action_embedder(actions)
 
         # State features - embed as a single token [B, 1, hidden_size]
         state_features = None
@@ -202,7 +215,6 @@ class Predictor(nn.Module):
         x_t_image = torch.randn_like(image_features[:, self._history_len:self._history_len + self._horizon])
         x_t_video = torch.randn_like(video_features[:, self._history_len:self._history_len + self._horizon])
 
-
         num_steps = self._num_denoise_steps
         step_size = 1.0 / num_steps
         timesteps = torch.linspace(0.0, 1.0 - step_size, num_steps, device=x_t_image.device)
@@ -254,7 +266,7 @@ class Predictor(nn.Module):
 
         if decode_to_images:
             return self._image_encoder.decode(x_t_image)
-        
+
         return x_t_image
 
     def get_trainable_parameters(self):

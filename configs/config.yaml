@@ -12,8 +12,9 @@ datasets:
     image_key: observation.images.agentview_rgb
 
 # Horizon settings
-history_len: 6
-future_len: 6
+#history_len: 6
+#future_len: 6
+action_horizon: 6
 
 # Experiment settings
 description: ""

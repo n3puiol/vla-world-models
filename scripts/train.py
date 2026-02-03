@@ -141,8 +141,6 @@ class EMA:
 
 
 class Trainer:
-    """Trainer for Pi0 Predictor."""
-
     def __init__(self, config: TrainingConfig):
         self.config = config
         self.device = torch.device(config.device)
@@ -571,9 +569,10 @@ def main(cfg: DictConfig) -> None:
     logging.info(f"Configuration:\n{OmegaConf.to_yaml(cfg)}")
 
     # Extract horizon settings
-    history_len = cfg.history_len
-    future_len = cfg.future_len
-    action_horizon = history_len + future_len
+    # history_len = cfg.history_len
+    # future_len = cfg.future_len
+    # action_horizon = history_len + future_len
+    action_horizon = cfg.action_horizon
 
     # Create data configurations from hydra config (supports multiple datasets)
     data_configs = []
@@ -591,12 +590,14 @@ def main(cfg: DictConfig) -> None:
 
     # Create model config from hydra config
     model_config = PredictorConfig(
-        in_channel=cfg.model.in_channel,
+        image_channels=cfg.model.get('image_channels', 4),
+        video_channels=cfg.model.get('video_channels', 1024),
         hidden_size=cfg.model.hidden_size,
         num_heads=cfg.model.num_heads,
         num_layers=cfg.model.num_layers,
-        horizon=future_len,
-        history_len=history_len,
+        # horizon=future_len,
+        # history_len=history_len,
+        action_horizon=action_horizon,
         num_denoise_steps=cfg.model.num_denoise_steps,
         vae_repo=cfg.model.vae_repo,
         vjepa_repo=cfg.model.vjepa_repo,
