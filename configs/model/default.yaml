@@ -1,5 +1,4 @@
 # Model configuration
-in_channel: 4
 hidden_size: 1024  # Must match VJEPA output dim (1024 for ViT-L)
 num_heads: 8
 num_layers: 24
