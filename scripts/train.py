@@ -417,8 +417,7 @@ class Trainer:
         # Log input camera views from first example
         input_views = []
         for view_name, view_tensor in observation.items():
-            # view_tensor is [B*T, H, W, C], take first frame
-            for view in view_tensor[:len(horizon_frames)]:
+            for view in view_tensor[0][:len(horizon_frames)]:
                 view_img = view.cpu().numpy()
                 # Convert from [-1, 1] to [0, 255] uint8
                 view_img = ((view_img + 1) * 127.5).clip(0, 255).astype(np.uint8)

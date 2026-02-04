@@ -76,52 +76,38 @@ class VideoEncoder(nn.Module):
     def forward(self, x: torch.Tensor):
         b, t, h, w, c = x.shape
 
+        inputs = x.permute(0, 1, 4, 2, 3)  # B, T, C, H, W
+
         # Convert from [-1, 1] to [0, 255] uint8 for processor
-        inputs = ((x + 1.0) / 2.0 * 255).clamp(0, 255).to(torch.uint8)
-
-        # # Batch process all videos at once
-        # # Convert to list of videos for the processor
-        # videos = [inputs[i] for i in range(b)]  # List of [T, H, W, C] tensors
-
-        # Process all videos in a single call
-        processed = self._vjepa_processor(inputs, return_tensors="pt").to(device=x.device)
+        inputs = ((inputs + 1.0) / 2.0 * 255).clamp(0, 255).to(torch.uint8)
+        inputs = [video for video in inputs]
+        processed = self._vjepa_processor(inputs, return_tensors="pt").to(
+            device=x.device
+        )
 
         with torch.no_grad():
             hidden_states = self._vjepa.get_vision_features(**processed)  # [B, N, C]
 
-        # hidden_states_4d = hidden_states.view(b, t // self._tubelet_size, self._patch_size, self._patch_size,
-        #                                       hidden_states.shape[-1])
-        # Cast to float32 for interpolation (more stable)
-        # hidden_states_4d_interp = F.interpolate(
-        #     hidden_states_4d.float().permute(0, 4, 1, 2, 3),  # B, D, T, P, P
-        #     size=(t, self._vae_resolution, self._vae_resolution,),
-        #     mode='trilinear',
-        #     align_corners=False
-        # ).permute(0, 2, 3, 4, 1)  # B, T, P, P, D
-        # hidden_states_4d_interp = hidden_states_4d_interp.view(b, t, self._vae_resolution * self._vae_resolution,
-        #                                                        hidden_states.shape[-1])
-        # return hidden_states_4d_interp  # Already float32 from interpolation
-
-        # First: spatial upsampling per temporal token (bilinear)
         hidden_states_4d = hidden_states.view(
-            b, t // self._tubelet_size, self._patch_size, self._patch_size, -1
+            b,
+            t // self._tubelet_size,
+            self._patch_size,
+            self._patch_size,
+            hidden_states.shape[-1],
         )
-        hidden_states_4d = F.interpolate(
-            hidden_states_4d.float().permute(0, 1, 4, 2, 3).reshape(
-                b * (t // self._tubelet_size), -1, self._patch_size, self._patch_size
-            ),  # (B*T', D, P, P)
-            size=(self._vae_resolution, self._vae_resolution),
-            mode='bilinear',
-            align_corners=False
-        ).reshape(b, t // self._tubelet_size, -1, self._vae_resolution, self._vae_resolution)
-        # (B, T', D, H, W)
-
-        # Second: temporal upsampling (linear or nearest)
-        hidden_states_4d = F.interpolate(
-            hidden_states_4d,  # (B, T', D, H, W) - interpolate along dim 1
-            size=(t, self._vae_resolution, self._vae_resolution),
-            mode='nearest'  # or use a 1D linear interp separately
-        ).permute(0, 2, 3, 4, 1)  # (B, T, H, W, D)
-
-        return hidden_states_4d
-
+        hidden_states_4d_interp = F.interpolate(
+            hidden_states_4d.float().permute(0, 4, 1, 2, 3),  # B, D, T, P, P
+            size=(
+                t,
+                self._vae_resolution,
+                self._vae_resolution,
+            ),
+            mode="trilinear",
+            align_corners=False,
+        ).permute(
+            0, 2, 3, 4, 1
+        )  # B, T, P, P, D
+        hidden_states_4d_interp = hidden_states_4d_interp.view(
+            b, t, self._vae_resolution * self._vae_resolution, hidden_states.shape[-1]
+        )
+        return hidden_states_4d_interp
