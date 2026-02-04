@@ -73,11 +73,7 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
         - 'actions': Action tensor [B, T, action_dim]
         - 'state': State tensor [B, state_dim]
     """
-    # Stack images: [B, T, H, W, C] then flatten to [B*T, H, W, C]
     images = torch.stack([obs.image for obs in batch], dim=0)  # [B, T, H, W, C]
-
-    # b, t = images.shape[:2]
-    # images_flat = images.reshape(b * t, *images.shape[2:])  # [B*T, H, W, C]
 
     actions, state = None, None
 

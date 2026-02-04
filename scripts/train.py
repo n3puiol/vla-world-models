@@ -331,8 +331,6 @@ class Trainer:
 
         metrics = {
             'loss': loss_dict["loss"].item(),  # Log unscaled loss
-            'vae_loss': loss_dict["vae_loss"].item(),
-            'vjepa_loss': loss_dict["vjepa_loss"].item(),
             'lr': self.get_lr(),
         }
 
@@ -568,10 +566,6 @@ def main(cfg: DictConfig) -> None:
     # Log the config
     logging.info(f"Configuration:\n{OmegaConf.to_yaml(cfg)}")
 
-    # Extract horizon settings
-    # history_len = cfg.history_len
-    # future_len = cfg.future_len
-    # action_horizon = history_len + future_len
     action_horizon = cfg.action_horizon
 
     # Create data configurations from hydra config (supports multiple datasets)
@@ -595,15 +589,11 @@ def main(cfg: DictConfig) -> None:
         hidden_size=cfg.model.hidden_size,
         num_heads=cfg.model.num_heads,
         num_layers=cfg.model.num_layers,
-        # horizon=future_len,
-        # history_len=history_len,
         action_horizon=action_horizon,
         num_denoise_steps=cfg.model.num_denoise_steps,
         vae_repo=cfg.model.vae_repo,
         vjepa_repo=cfg.model.vjepa_repo,
         state_dim=cfg.model.get('state_dim', 8),  # Robot state dimension
-        vae_loss_weight=cfg.model.get('vae_loss_weight', 1.0),
-        vjepa_loss_weight=cfg.model.get('vjepa_loss_weight', 1.0),
     )
 
     # Create training config from hydra config
