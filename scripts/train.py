@@ -565,7 +565,8 @@ def main(cfg: DictConfig) -> None:
     # Log the config
     logging.info(f"Configuration:\n{OmegaConf.to_yaml(cfg)}")
 
-    action_horizon = cfg.action_horizon
+    horizon = cfg.horizon
+    horizon_skip = cfg.horizon_skip
 
     # Create data configurations from hydra config (supports multiple datasets)
     data_configs = []
@@ -583,16 +584,17 @@ def main(cfg: DictConfig) -> None:
 
     # Create model config from hydra config
     model_config = PredictorConfig(
-        image_channels=cfg.model.get('image_channels', 4),
-        video_channels=cfg.model.get('video_channels', 1024),
+        image_channels=cfg.model.get("image_channels", 4),
+        video_channels=cfg.model.get("video_channels", 1024),
         hidden_size=cfg.model.hidden_size,
         num_heads=cfg.model.num_heads,
         num_layers=cfg.model.num_layers,
-        action_horizon=action_horizon,
+        horizon=horizon,
+        horizon_skip=horizon_skip,
         num_denoise_steps=cfg.model.num_denoise_steps,
         vae_repo=cfg.model.vae_repo,
         vjepa_repo=cfg.model.vjepa_repo,
-        state_dim=cfg.model.get('state_dim', 8),  # Robot state dimension
+        state_dim=cfg.model.get("state_dim", 8),  # Robot state dimension
     )
 
     # Create training config from hydra config
@@ -640,7 +642,7 @@ def main(cfg: DictConfig) -> None:
     )
 
     # Create data loader (supports multiple datasets via ConcatDataset)
-    train_loader = create_data_loader(data_configs, loader_config, action_horizon)
+    train_loader = create_data_loader(data_configs, loader_config, horizon, horizon_skip)
     logging.info(f"Created data loader with {len(train_loader.dataset)} samples from {len(data_configs)} dataset(s)")
 
     # Create trainer

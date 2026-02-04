@@ -35,7 +35,7 @@ class LeRobotTransformed(torch.utils.data.Dataset):
             raise RuntimeError(f"Error processing index {index} in dataset {self.data_config.repo_id}.") from e
 
 
-def create_lerobot_dataset(data_config: LeRobotDataConfig, action_horizon: int) -> torch.utils.data.Dataset:
+def create_lerobot_dataset(data_config: LeRobotDataConfig, horizon: int, horizon_skip: int) -> torch.utils.data.Dataset:
     dataset_meta = LeRobotDatasetMetadata(data_config.repo_id)
     transforms_config = ImageTransformsConfig(
         enable=True,
@@ -45,13 +45,9 @@ def create_lerobot_dataset(data_config: LeRobotDataConfig, action_horizon: int) 
     image_transforms = ImageTransforms(transforms_config)
 
     delta_timestamps = {
-        data_config.action_key: [t / dataset_meta.fps for t in range(action_horizon)],
-        data_config.image_key: [t / dataset_meta.fps for t in range(-action_horizon, action_horizon)]
+        data_config.action_key: [t / dataset_meta.fps for t in range(0, horizon, horizon_skip)],
+        data_config.image_key: [t / dataset_meta.fps for t in range(-horizon, horizon, horizon_skip)],
     }
-    # delta_timestamps = {
-    #     key: [t / dataset_meta.fps for t in horizon]
-    #     for key in data_config.sequence_keys
-    # }
     dataset = LeRobotDataset(
         data_config.repo_id,
         image_transforms=image_transforms,
@@ -97,7 +93,8 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
 def create_data_loader(
         data_configs: list[LeRobotDataConfig],
         loader_config: DataLoaderConfig,
-        action_horizon: int,
+        horizon: int,
+        horizon_skip: int,
 ) -> torch.utils.data.DataLoader:
     """
     Create a DataLoader for the LeRobot dataset.
@@ -105,14 +102,15 @@ def create_data_loader(
     Args:
         data_configs: List of configurations for the datasets
         loader_config: Configuration for the DataLoader
-        action_horizon: Number of timesteps in action horizon
+        horizon: Number of timesteps in horizon
+        horizon_skip: Number of timesteps to skip in horizon
 
     Returns:
         DataLoader ready for training
     """
     datasets = []
     for data_config in data_configs:
-        datasets.append(create_lerobot_dataset(data_config, action_horizon))
+        datasets.append(create_lerobot_dataset(data_config, horizon, horizon_skip))
 
     dataset = torch.utils.data.ConcatDataset(datasets)
 

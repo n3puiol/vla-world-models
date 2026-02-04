@@ -11,8 +11,6 @@ class PredictorConfig:
     vae_resolution: int = 28
     num_heads: int = 16
     num_layers: int = 24
-    # horizon: int = 6
-    # history_len: int = 6
     num_denoise_steps: int = 12
     primary_image_key: str = "image"
     ignore_image_keys: list = dataclasses.field(default_factory=list)
@@ -26,9 +24,10 @@ class PredictorConfig:
 
     action_dim: int = 7
     state_dim: int = 8
-    action_horizon: int = 15
+    horizon: int = 15
     max_token_len: int = 100
-
+    horizon_skip: int = 3
+    
     # Loss weight for VAE prediction (single-stream architecture)
     vae_loss_weight: float = 1.0
 

@@ -27,7 +27,8 @@ class Predictor(nn.Module):
         self._primary_image_key = config.primary_image_key
         self._ignore_image_keys = config.ignore_image_keys
 
-        self._action_horizon = config.action_horizon
+        self._horizon = config.horizon
+        self._horizon_skip = config.horizon_skip
         self._num_denoise_steps = config.num_denoise_steps
 
         # Encoders
@@ -53,12 +54,13 @@ class Predictor(nn.Module):
     def embed_inputs(
             self,
             observation: Dict[str, torch.Tensor],
+            h: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Embed observation images into VAE and V-JEPA features."""
         images = observation[self._primary_image_key]  # [B, T, H, W, C]
 
         image_features = self._image_encoder(images)
-        video_features = self._video_encoder(images)
+        video_features = self._video_encoder(images[:, :h])
 
         return image_features, video_features
 
@@ -82,13 +84,15 @@ class Predictor(nn.Module):
             Dict with 'loss' and 'vae_loss' values
         """
         b = observation[self._primary_image_key].shape[0]
+        
+        h = self._horizon // self._horizon_skip
 
-        image_features, video_features = self.embed_inputs(observation)
+        image_features, video_features = self.embed_inputs(observation, h)
 
         # Split into history and future
-        image_history = image_features[:, : self._action_horizon]
-        video_history = video_features[:, : self._action_horizon]
-        image_future = image_features[:, self._action_horizon: self._action_horizon * 2]
+        image_history = image_features[:, : h]
+        video_history = video_features
+        image_future = image_features[:, h: h * 2]
 
         # Action features
         action_features = None
@@ -122,37 +126,6 @@ class Predictor(nn.Module):
             "loss": F.mse_loss(v_image_pred, target_velocity_image),
         }
 
-    def _decode_with_vae(self, latents: torch.Tensor) -> torch.Tensor:
-        """Decode latents back to images using the VAE decoder.
-
-        Args:
-            latents: [B, T, N, C] where N = H' * W'
-
-        Returns:
-            images: [B, T, H, W, C] in range [0, 1]
-        """
-        b, t, n, c = latents.shape
-
-        h_latent = int(math.sqrt(n))
-        w_latent = h_latent
-        if h_latent * w_latent != n:
-            raise ValueError(
-                f"Cannot reshape flattened spatial dim {n} to square. " f"Expected perfect square."
-            )
-
-        latents = latents.reshape(b, t, h_latent, w_latent, c)
-        latents_flat = latents.reshape(-1, h_latent, w_latent, c)
-        latents_flat = latents_flat / self._vae_scaling_factor
-        latents_flat = latents_flat.permute(0, 3, 1, 2)
-
-        with torch.no_grad():
-            decoded = self._vae.decode(latents_flat).sample
-
-        decoded = decoded.permute(0, 2, 3, 1)
-        decoded = decoded.reshape(b, t, *decoded.shape[1:])
-
-        return decoded
-
     def predict_future(
             self,
             observation: Dict[str, torch.Tensor],
@@ -174,12 +147,13 @@ class Predictor(nn.Module):
             predictions: Either latents [B, horizon, N, C] or images [B, horizon, H, W, C]
         """
         b = observation[self._primary_image_key].shape[0]
-        pred_horizon = horizon if horizon is not None else self._action_horizon
+        pred_horizon = horizon if horizon is not None else self._horizon
+        h = self._horizon // self._horizon_skip
 
-        image_features, video_features = self.embed_inputs(observation)
+        image_features, video_features = self.embed_inputs(observation, h)
 
-        image_history = image_features[:, : self._action_horizon]
-        video_history = video_features[:, : self._action_horizon]
+        image_history = image_features[:, : h]
+        video_history = video_features
 
         # Action features
         action_features = None
