@@ -56,12 +56,9 @@ class Predictor(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Embed observation images into VAE and V-JEPA features."""
         images = observation[self._primary_image_key]  # [B, T, H, W, C]
-        print(f"Input images shape: {images.shape}")
 
         image_features = self._image_encoder(images)
-        print(f"Image features shape: {image_features.shape}")
         video_features = self._video_encoder(images)
-        print(f"Video features shape: {video_features.shape}")
 
         return image_features, video_features
 
