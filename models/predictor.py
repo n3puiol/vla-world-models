@@ -147,7 +147,6 @@ class Predictor(nn.Module):
             predictions: Either latents [B, horizon, N, C] or images [B, horizon, H, W, C]
         """
         b = observation[self._primary_image_key].shape[0]
-        pred_horizon = horizon if horizon is not None else self._horizon
         h = self._horizon // self._horizon_skip
 
         image_features, video_features = self.embed_inputs(observation, h)
@@ -167,7 +166,7 @@ class Predictor(nn.Module):
 
         # Initialize with noise (shape matches image latents for prediction horizon)
         _, _, n, c = image_features.shape
-        x_t = torch.randn(b, pred_horizon, n, c, device=image_features.device, dtype=image_features.dtype)
+        x_t = torch.randn(b, h, n, c, device=image_features.device, dtype=image_features.dtype)
 
         num_steps = self._num_denoise_steps
         step_size = 1.0 / num_steps
