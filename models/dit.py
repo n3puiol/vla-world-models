@@ -390,16 +390,22 @@ class DiTBlock(nn.Module):
         # 5. Reshape for factorized attention
         x, shape_info = self._reshape_for_attention(x, block_type)
 
-        # 6. Self-attention with AdaLN modulation
+        # 6. Causal mask for temporal attention
+        attn_mask = None
+        if block_type == "temporal":
+            seq_len = x.shape[1]
+            attn_mask = torch.tril(torch.ones(seq_len, seq_len, device=x.device, dtype=torch.bool))
+
+        # 7. Self-attention with AdaLN modulation
         s_attn, sc_attn, g_attn, s_mlp, sc_mlp, g_mlp = self.mod_attn(cond)
         x_normed = modulate(self.norm_attn(x), s_attn, sc_attn)
-        y_attn = self.self_attn(x_normed, attn_bias=attn_bias)
+        y_attn = self.self_attn(x_normed, mask=attn_mask, attn_bias=attn_bias)
         x = x + (1.0 + g_attn[:, None, :]) * y_attn
 
-        # 7. MLP with AdaLN modulation
+        # 8. MLP with AdaLN modulation
         x = x + (1.0 + g_mlp[:, None, :]) * self.mlp(modulate(self.norm_mlp(x), s_mlp, sc_mlp))
 
-        # 8. Restore shape
+        # 9. Restore shape
         x = self._restore_shape(x, shape_info)
 
         return x
