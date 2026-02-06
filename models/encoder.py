@@ -13,7 +13,7 @@ class ImageEncoder(nn.Module):
         super().__init__()
         self.vae = AutoencoderKL.from_pretrained(
             config.vae_repo,
-        ).to(config.device)
+        ).to(config.device, memory_format=torch.channels_last)
         self.vae.eval()
         for param in self.vae.parameters():
             param.requires_grad = False
@@ -23,9 +23,10 @@ class ImageEncoder(nn.Module):
         b, t, h, w, c = x.shape
         inputs = x.permute(0, 1, 4, 2, 3)  # B, T, C, H, W
         inputs = inputs.view(b * t, c, h, w)
+        inputs = inputs.to(memory_format=torch.channels_last)
         with torch.no_grad():
             posterior = self.vae.encode(inputs).latent_dist
-            latents = posterior.mode()
+            latents = posterior.mode().contiguous()
             latents = latents * self.vae.config.scaling_factor
 
         _, c, h_latent, w_latent = latents.shape
@@ -46,10 +47,11 @@ class ImageEncoder(nn.Module):
 
         z = z.permute(0, 1, 3, 2)  # B, T, C, N
         z = z.reshape(b * t, c, h_latent, w_latent)
+        z = z.to(memory_format=torch.channels_last)
         z = z / self.vae_scaling_factor
 
         with torch.no_grad():
-            decoded = self.vae.decode(z).sample
+            decoded = self.vae.decode(z).sample.contiguous()
 
         _, c_decoded, h_decoded, w_decoded = decoded.shape
         decoded = decoded.reshape(b, t, c_decoded, h_decoded, w_decoded)

@@ -126,6 +126,7 @@ class Predictor(nn.Module):
             "loss": F.mse_loss(v_image_pred, target_velocity_image),
         }
 
+    @torch.inference_mode()
     def predict_future(
             self,
             observation: Dict[str, torch.Tensor],

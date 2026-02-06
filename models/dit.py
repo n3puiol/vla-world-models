@@ -127,7 +127,7 @@ class MLP(nn.Module):
 
 
 class CrossAttention(nn.Module):
-    """Cross-attention with optional mask."""
+    """Cross-attention with Flash Attention support."""
 
     def __init__(self, hidden_size: int, num_heads: int, dropout: float = 0.0):
         super().__init__()
@@ -139,7 +139,7 @@ class CrossAttention(nn.Module):
         self.k_proj = nn.Linear(hidden_size, hidden_size)
         self.v_proj = nn.Linear(hidden_size, hidden_size)
         self.out_proj = nn.Linear(hidden_size, hidden_size)
-        self.dropout = nn.Dropout(dropout)
+        self.dropout_p = dropout
 
     def forward(
         self,
@@ -147,6 +147,7 @@ class CrossAttention(nn.Module):
         kv: torch.Tensor,
         mask: Optional[torch.Tensor] = None,
         attn_bias: Optional[torch.Tensor] = None,
+        is_causal: bool = False,
     ) -> torch.Tensor:
         b, n, d = q.shape
         _, s, _ = kv.shape
@@ -155,18 +156,35 @@ class CrossAttention(nn.Module):
         k = self.k_proj(kv).reshape(b, s, self.num_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(kv).reshape(b, s, self.num_heads, self.head_dim).transpose(1, 2)
 
-        attn = (q @ k.transpose(-2, -1)) * self.scale
+        # Use efficient is_causal path when no mask or bias is provided
+        use_causal_flag = is_causal and attn_bias is None and mask is None
 
-        if attn_bias is not None:
-            attn = attn + attn_bias
+        # Build attention mask for SDPA (additive format)
+        attn_mask = None
+        if not use_causal_flag and (attn_bias is not None or mask is not None or is_causal):
+            # Start with bias or zeros
+            if attn_bias is not None:
+                attn_mask = attn_bias
+            else:
+                attn_mask = q.new_zeros(b, self.num_heads, n, s)
 
-        if mask is not None:
-            attn = attn.masked_fill(mask == 0, float("-inf"))
+            # Apply boolean mask (True = attend, False = mask out)
+            if mask is not None:
+                attn_mask = attn_mask.masked_fill(~mask, float("-inf"))
 
-        attn = attn.softmax(dim=-1)
-        attn = self.dropout(attn)
+            # Apply causal pattern if needed (when we have bias but also need causality)
+            if is_causal and attn_bias is not None:
+                causal_mask = torch.triu(torch.ones(n, s, device=q.device, dtype=torch.bool), diagonal=1)
+                attn_mask = attn_mask.masked_fill(causal_mask, float("-inf"))
 
-        out = (attn @ v).transpose(1, 2).reshape(b, n, d)
+        out = F.scaled_dot_product_attention(
+            q, k, v,
+            attn_mask=attn_mask,
+            dropout_p=self.dropout_p if self.training else 0.0,
+            is_causal=use_causal_flag,
+            scale=self.scale,
+        )
+        out = out.transpose(1, 2).reshape(b, n, d)
         return self.out_proj(out)
 
 
@@ -182,8 +200,9 @@ class SelfAttention(nn.Module):
         x: torch.Tensor,
         mask: Optional[torch.Tensor] = None,
         attn_bias: Optional[torch.Tensor] = None,
+        is_causal: bool = False,
     ) -> torch.Tensor:
-        return self.attn(x, x, mask=mask, attn_bias=attn_bias)
+        return self.attn(x, x, mask=mask, attn_bias=attn_bias, is_causal=is_causal)
 
 
 class TransformerBlock(nn.Module):
@@ -390,16 +409,11 @@ class DiTBlock(nn.Module):
         # 5. Reshape for factorized attention
         x, shape_info = self._reshape_for_attention(x, block_type)
 
-        # 6. Causal mask for temporal attention
-        attn_mask = None
-        if block_type == "temporal":
-            seq_len = x.shape[1]
-            attn_mask = torch.tril(torch.ones(seq_len, seq_len, device=x.device, dtype=torch.bool))
-
-        # 7. Self-attention with AdaLN modulation
+        # 6. Self-attention with AdaLN modulation (use is_causal for temporal attention)
+        is_causal = block_type == "temporal"
         s_attn, sc_attn, g_attn, s_mlp, sc_mlp, g_mlp = self.mod_attn(cond)
         x_normed = modulate(self.norm_attn(x), s_attn, sc_attn)
-        y_attn = self.self_attn(x_normed, mask=attn_mask, attn_bias=attn_bias)
+        y_attn = self.self_attn(x_normed, attn_bias=attn_bias, is_causal=is_causal)
         x = x + (1.0 + g_attn[:, None, :]) * y_attn
 
         # 8. MLP with AdaLN modulation

@@ -67,6 +67,7 @@ class TrainingConfig:
     weight_decay: float = 0.01
     gradient_clip: float = 1.0
     use_amp: bool = True  # Automatic mixed precision
+    amp_dtype: str = "bfloat16"  # "bfloat16" (recommended) or "float16"
     gradient_accumulation_steps: int = 1  # Accumulate gradients for larger effective batch
     use_compile: bool = True  # Use torch.compile() for faster training
 
@@ -181,6 +182,7 @@ class Trainer:
 
         # Initialize gradient scaler for mixed precision
         self.scaler = GradScaler() if config.use_amp else None
+        self.amp_dtype = torch.bfloat16 if config.amp_dtype == "bfloat16" else torch.float16
 
         # Training state
         self.step = 0
@@ -315,7 +317,7 @@ class Trainer:
 
         # Forward pass with mixed precision
         if self.config.use_amp:
-            with autocast(device_type=self.config.device):
+            with autocast(device_type=self.config.device, dtype=self.amp_dtype):
                 loss_dict = self.model.compute_loss(observation, actions, state=state)
         else:
             loss_dict = self.model.compute_loss(observation, actions, state=state)
@@ -417,14 +419,14 @@ class Trainer:
         # Log input camera views from first example
         input_views = []
         for view_name, view_tensor in observation.items():
-            for view in view_tensor[0][:len(horizon_frames)]:
+            for view in view_tensor[0][len(horizon_frames):]:
                 view_img = view.cpu().numpy()
                 # Convert from [-1, 1] to [0, 255] uint8
                 view_img = ((view_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
                 input_views.append(view_img)
         concat_input = np.concatenate(input_views, axis=1)
         images_to_log.append(
-            wandb.Image(concat_input, caption=f"Step {step}: Input camera views")
+            wandb.Image(concat_input, caption=f"Step {step}: Ground Truth")
         )
 
         wandb.log({"predicted_future_images": images_to_log}, step=step)
@@ -608,6 +610,7 @@ def main(cfg: DictConfig) -> None:
         weight_decay=cfg.training.weight_decay,
         gradient_clip=cfg.training.gradient_clip,
         use_amp=cfg.training.use_amp,
+        amp_dtype=cfg.training.get('amp_dtype', 'bfloat16'),
         ema_decay=cfg.training.get('ema_decay', None),
         log_interval=cfg.training.log_interval,
         save_interval=cfg.training.save_interval,
