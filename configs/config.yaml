@@ -5,16 +5,16 @@ defaults:
 
 # Datasets (list of dataset configs)
 datasets:
-  - repo_id: IPEC-COMMUNITY/viola_lerobot
+  - repo_id: cadene/droid_1.0.1_v30
     sequence_keys:
-      - action
-      - observation.images.agentview_rgb
-    image_key: observation.images.agentview_rgb
+      - action.original
+      - observation.images.exterior_1_left
+    image_key: observation.images.exterior_1_left
+    action_key: action.original
 
 # Horizon settings
-#history_len: 6
-#future_len: 6
-action_horizon: 6
+horizon: 30
+horizon_skip: 5
 
 # Experiment settings
 description: ""
