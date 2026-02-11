@@ -133,7 +133,7 @@ class Predictor(nn.Module):
             actions: torch.Tensor | None = None,
             state: torch.Tensor | None = None,
             decode_to_images: bool = False,
-            horizon: int | None = None,
+            denoise_steps: int | None = None,
     ) -> torch.Tensor:
         """Predict future VAE latents using flow matching inference.
 
@@ -142,7 +142,7 @@ class Predictor(nn.Module):
             actions: Action sequence [B, T, action_dim]
             state: Robot proprioception state [B, state_dim]
             decode_to_images: Whether to decode latents to images
-            horizon: Number of future frames to predict (defaults to action_horizon)
+            denoise_steps: Number of denoising steps to use (defaults to model setting)
 
         Returns:
             predictions: Either latents [B, horizon, N, C] or images [B, horizon, H, W, C]
@@ -169,7 +169,7 @@ class Predictor(nn.Module):
         _, _, n, c = image_features.shape
         x_t = torch.randn(b, h, n, c, device=image_features.device, dtype=image_features.dtype)
 
-        num_steps = self._num_denoise_steps
+        num_steps = denoise_steps if denoise_steps is not None else self._num_denoise_steps
         step_size = 1.0 / num_steps
         timesteps = torch.linspace(0.0, 1.0 - step_size, num_steps, device=x_t.device)
 
