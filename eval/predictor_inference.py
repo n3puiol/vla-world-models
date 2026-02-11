@@ -13,6 +13,7 @@ Usage:
 """
 
 import argparse
+import math
 from pathlib import Path
 
 import cv2
@@ -71,39 +72,22 @@ def load_predictor(checkpoint_path: str, device: str = "cuda") -> Predictor:
     return model
 
 
-def preprocess_observations(
+def extract_all_images(
     observations: list,
-    horizon: int,
-    horizon_skip: int,
-    start_frame: int = 0,
     image_size: tuple[int, int] = (224, 224),
-) -> dict[str, torch.Tensor]:
+) -> list[np.ndarray]:
     """
-    Preprocess observations from episode data for the Predictor model.
-
-    Follows the delta_timestamps pattern from data/loader.py:
-        image_key: [t / fps for t in range(-horizon, horizon, horizon_skip)]
-
-    This means we select frames from (start_frame - horizon) to (start_frame + horizon)
-    with step horizon_skip, giving us both history and future frames.
+    Extract images from all observations and normalize to [-1, 1] HWC float32.
 
     Args:
-        observations: List of raw observation dictionaries from episode data
-        horizon: Number of frames in the horizon window
-        horizon_skip: Frame skip interval
-        start_frame: The "current" frame index (t=0 reference point)
+        observations: List of observation dictionaries
         image_size: Target image size (H, W)
 
     Returns:
-        Dictionary with preprocessed observation tensors
+        List of normalized float32 HWC images in [-1, 1] range
     """
-    # Extract images from observations
     images = []
     is_processed_format = False
-
-    # Debug: print keys of first observation
-    if observations:
-        print(f"Observation keys: {list(observations[0].keys())}")
 
     for i, obs in enumerate(observations):
         img = None
@@ -113,16 +97,14 @@ def preprocess_observations(
             if key.startswith("observation.images."):
                 img = obs[key]
                 is_processed_format = True
-                # Handle tensor format
                 if isinstance(img, torch.Tensor):
                     img = img.cpu().numpy()
-                # Handle batch dimension
                 if img.ndim == 4:
-                    img = img[0]  # Remove batch dim
-                # Handle CHW format -> HWC
+                    img = img[0]
+                # CHW -> HWC
                 if img.ndim == 3 and img.shape[0] in [1, 3]:
                     img = np.transpose(img, (1, 2, 0))
-                # Convert to uint8 [0, 255] from any normalization range
+                # Convert to uint8 from any normalization range
                 if img.dtype != np.uint8:
                     img_min, img_max = img.min(), img.max()
                     if img_max - img_min > 1e-8:
@@ -136,70 +118,53 @@ def preprocess_observations(
         if img is None and "pixels" in obs:
             pixels = obs["pixels"]
             if isinstance(pixels, dict):
-                # Get the first camera view (typically 'image' or agentview)
                 for cam_name in ["image", "agentview_image"]:
                     if cam_name in pixels:
                         img = pixels[cam_name]
                         break
                 else:
-                    # Use first available camera
                     img = list(pixels.values())[0]
             else:
                 img = pixels
-
-            # Handle batch dimension
-            if isinstance(img, np.ndarray):
-                if img.ndim == 4:
-                    img = img[0]  # Remove batch dim
+            if isinstance(img, np.ndarray) and img.ndim == 4:
+                img = img[0]
 
         if img is not None:
-            if i == 0:
-                print(f"First image - shape: {img.shape}, dtype: {img.dtype}, range: [{img.min()}, {img.max()}]")
+            # Flip for LIBERO - skip if already processed by LeRobot
+            if not is_processed_format:
+                img = img[::-1, ::-1].copy()
+            # Resize
+            if img.shape[:2] != image_size:
+                img = cv2.resize(img, (image_size[1], image_size[0]))
+            # Normalize to [-1, 1]
+            img = img.astype(np.float32) / 127.5 - 1.0
             images.append(img)
 
-    # Select frames following delta_timestamps pattern: range(-horizon, horizon, horizon_skip)
-    # This gives frames relative to start_frame from -horizon to +horizon
+    return images
+
+
+def preprocess_observations(
+    observations: list,
+    horizon: int,
+    horizon_skip: int,
+    start_frame: int = 0,
+    image_size: tuple[int, int] = (224, 224),
+) -> dict[str, torch.Tensor]:
+    """
+    Preprocess observations for a single start_frame (history + future window).
+    """
+    images = extract_all_images(observations, image_size=image_size)
+
+    # Select frames: range(-horizon, horizon, horizon_skip)
     relative_indices = list(range(-horizon, horizon, horizon_skip))
     selected_indices = [start_frame + idx for idx in relative_indices]
 
-    # Ensure indices are within bounds
-    min_needed = min(selected_indices)
-    max_needed = max(selected_indices)
-    if min_needed < 0:
-        print(f"Warning: Need frame {min_needed}, adjusting start_frame")
-        # Shift all indices to be non-negative
-        shift = -min_needed
-        selected_indices = [idx + shift for idx in selected_indices]
-    if max_needed >= len(images):
-        print(f"Warning: Not enough frames. Need up to {max_needed}, have {len(images)}")
-        # Clamp to available frames
-        selected_indices = [min(max(0, idx), len(images) - 1) for idx in selected_indices]
-
-    print(f"Image indices (relative to t=0): {relative_indices}")
-    print(f"Image indices (absolute): {selected_indices}")
-
+    # Clamp to bounds
+    selected_indices = [max(0, min(idx, len(images) - 1)) for idx in selected_indices]
     selected_images = [images[i] for i in selected_indices]
 
-    # Resize and normalize images
-    processed_images = []
-    for img in selected_images:
-        # Flip for LIBERO (upside down) - skip if already processed by LeRobot
-        if not is_processed_format:
-            img = img[::-1, ::-1].copy()
-
-        # Resize
-        if img.shape[:2] != image_size:
-            img = cv2.resize(img, (image_size[1], image_size[0]))
-
-        # Normalize to [-1, 1]
-        img = img.astype(np.float32) / 127.5 - 1.0
-
-        processed_images.append(img)
-
-    # Stack and convert to tensor [B, T, H, W, C]
-    images_tensor = torch.from_numpy(np.stack(processed_images, axis=0))
-    images_tensor = images_tensor.unsqueeze(0)  # Add batch dimension
-
+    images_tensor = torch.from_numpy(np.stack(selected_images, axis=0))
+    images_tensor = images_tensor.unsqueeze(0)  # [B, T, H, W, C]
     return {"image": images_tensor}
 
 
@@ -256,6 +221,24 @@ def preprocess_actions(
     return actions_tensor
 
 
+def _quat2axisangle(quat):
+    """
+    Copied from robosuite: https://github.com/ARISE-Initiative/robosuite/blob/eafb81f54ffc104f905ee48a16bb15f059176ad3/robosuite/utils/transform_utils.py#L490C1-L512C55
+    """
+    # clip quaternion
+    if quat[3] > 1.0:
+        quat[3] = 1.0
+    elif quat[3] < -1.0:
+        quat[3] = -1.0
+
+    den = np.sqrt(1.0 - quat[3] * quat[3])
+    if math.isclose(den, 0.0):
+        # This is (close to) a zero degree rotation, immediately return
+        return np.zeros(3)
+
+    return (quat[:3] * 2.0 * math.acos(quat[3])) / den
+
+
 def preprocess_state(robot_states: list, start_frame: int = 0) -> torch.Tensor | None:
     """
     Preprocess robot state from episode data.
@@ -308,7 +291,7 @@ def preprocess_state(robot_states: list, start_frame: int = 0) -> torch.Tensor |
         if "pos" in eef and eef["pos"] is not None:
             state_components.append(to_flat_array(eef["pos"]))
         if "quat" in eef and eef["quat"] is not None:
-            state_components.append(to_flat_array(eef["quat"]))
+            state_components.append(_quat2axisangle(to_flat_array(eef["quat"])))
 
     if "gripper" in state:
         gripper = state["gripper"]
@@ -316,7 +299,7 @@ def preprocess_state(robot_states: list, start_frame: int = 0) -> torch.Tensor |
             # Use first element of gripper qpos as scalar
             qpos = to_flat_array(gripper["qpos"])
             if qpos is not None:
-                state_components.append(qpos[:1])  # Just first element
+                state_components.append(qpos)  # Just first element
 
     if not state_components:
         return None
@@ -402,6 +385,8 @@ def run_inference(
             elif state_tensor.shape[-1] > config.state_dim:
                 state_tensor = state_tensor[:, : config.state_dim]
             state_tensor = state_tensor.to(device)
+            
+    print(f"State {state_tensor}")
 
     print(f"Input shapes - obs: {obs_tensor['image'].shape}, actions: {actions_tensor.shape if actions_tensor is not None else None}, state: {state_tensor.shape if state_tensor is not None else None}")
 
@@ -413,6 +398,7 @@ def run_inference(
             actions=actions_tensor,
             state=state_tensor,
             decode_to_images=decode_to_images,
+            denoise_steps=24,
         )
 
     # Move predictions to CPU
@@ -440,6 +426,187 @@ def run_inference(
         "horizon_skip": horizon_skip,
         "num_frames": h,
     }
+
+
+def run_episode_inference(
+    model: Predictor,
+    episode_data: dict,
+    device: str = "cuda",
+) -> dict:
+    """
+    Run predictor inference over the entire episode.
+
+    At each valid timestep, provides h history frames and predicts h future frames.
+    Collects the first predicted future frame at each step for a rolling comparison.
+
+    Args:
+        model: Predictor model
+        episode_data: Episode data dictionary
+        device: Device to run inference on
+
+    Returns:
+        Dictionary with per-frame predictions, ground truth, and metadata
+    """
+    config = model.config
+    horizon = config.horizon
+    horizon_skip = config.horizon_skip
+    h = horizon // horizon_skip
+
+    # Get observations
+    observations = episode_data.get("observations", [])
+    if not observations:
+        observations = episode_data.get("observations_raw", [])
+    if not observations:
+        observations = episode_data.get("observations_processed", [])
+    if not observations:
+        raise ValueError("No observations found in episode data")
+    
+    # Get actions and states
+    actions = episode_data.get("actions", None)
+    if actions is not None:
+        if isinstance(actions, list):
+            actions = np.stack([a.cpu().numpy() if isinstance(a, torch.Tensor) else a for a in actions])
+        if actions.ndim == 3:
+            actions = actions[:, 0, :]  # (n_steps, action_dim)
+
+    robot_states = episode_data.get("robot_states", None)
+
+    # Extract and preprocess all images once
+    print("Extracting and preprocessing all images...")
+    all_images = extract_all_images(observations)
+    n_frames = len(all_images)
+    print(f"Total frames: {n_frames}, h={h}, horizon={horizon}, horizon_skip={horizon_skip}")
+
+    # Valid start frames: need h history frames behind and optionally future GT
+    # History indices: range(-horizon, 0, horizon_skip) relative to start_frame
+    # So start_frame must be >= horizon
+    first_valid = horizon
+    last_valid = n_frames - 1
+    print(f"Valid start frame range: [{first_valid}, {last_valid}]")
+
+    all_pred = []  # All h predicted future frames per window
+    all_gt = []  # Corresponding GT frames per window
+    all_start_frames = []
+
+    action_indices = list(range(0, horizon, horizon_skip))
+    history_indices = list(range(-horizon, 0, horizon_skip))
+    future_indices = list(range(0, horizon, horizon_skip))
+
+    for t in trange(first_valid, last_valid + 1, horizon, desc="Running episode inference"):
+        # Select h history frames
+        hist_idx = [max(0, t + ri) for ri in history_indices]
+        history_frames = np.stack([all_images[i] for i in hist_idx])
+        obs_tensor = torch.from_numpy(history_frames).unsqueeze(0).to(device)  # [1, h, H, W, C]
+
+        # Select actions
+        actions_tensor = None
+        if actions is not None:
+            act_idx = [min(t + ri, len(actions) - 1) for ri in action_indices]
+            selected_actions = actions[act_idx]
+            actions_tensor = torch.from_numpy(selected_actions).float().unsqueeze(0).to(device)
+
+        # Get state
+        state_tensor = None
+        if robot_states:
+            state_tensor = preprocess_state(robot_states, start_frame=t)
+            if state_tensor is not None:
+                if state_tensor.shape[-1] < config.state_dim:
+                    padding = torch.zeros(state_tensor.shape[0], config.state_dim - state_tensor.shape[-1])
+                    state_tensor = torch.cat([state_tensor, padding], dim=-1)
+                elif state_tensor.shape[-1] > config.state_dim:
+                    state_tensor = state_tensor[:, :config.state_dim]
+                state_tensor = state_tensor.to(device)
+
+        # Run prediction
+        with torch.inference_mode():
+            predictions = model.predict_future(
+                observation={"image": obs_tensor},
+                actions=actions_tensor,
+                state=state_tensor,
+                decode_to_images=True,
+            )
+
+        # Collect all h predicted future frames [h, H, W, C]
+        all_pred.append(predictions[0].cpu())
+
+        # Collect corresponding h GT frames
+        gt_idx = [min(t + fi, n_frames - 1) for fi in future_indices]
+        all_gt.append(torch.from_numpy(np.stack([all_images[i] for i in gt_idx])))
+
+        all_start_frames.append(t)
+
+    all_pred = torch.cat(all_pred, dim=0)  # [N*h, H, W, C]
+    all_gt = torch.cat(all_gt, dim=0)  # [N*h, H, W, C]
+
+    print(f"Episode inference complete: {len(all_start_frames)} windows, {len(all_pred)} total frames")
+
+    return {
+        "pred_frames": all_pred,  # [N*h, H, W, C] in [-1, 1]
+        "gt_frames": all_gt,  # [N*h, H, W, C] in [-1, 1]
+        "start_frames": all_start_frames,
+        "first_valid_frame": first_valid,
+        "h": h,
+        "horizon": horizon,
+        "horizon_skip": horizon_skip,
+    }
+
+
+def save_episode_video(
+    results: dict,
+    output_path: str,
+    fps: int = 10,
+) -> None:
+    """
+    Save a side-by-side video of GT vs predicted frames over the full episode.
+
+    Each prediction window produces h frames. All are shown sequentially.
+
+    Args:
+        results: Output from run_episode_inference
+        output_path: Path to save the video
+        fps: Frames per second
+    """
+    pred_frames = results["pred_frames"].numpy()  # [N*h, H, W, C]
+    gt_frames = results["gt_frames"].numpy()  # [N*h, H, W, C]
+    start_frames = results["start_frames"]
+    h = results["h"]
+    horizon_skip = results["horizon_skip"]
+
+    def to_uint8(img):
+        img_min, img_max = img.min(), img.max()
+        if img_max - img_min > 1e-8:
+            img = (img - img_min) / (img_max - img_min) * 255
+        else:
+            img = np.zeros_like(img)
+        return img.clip(0, 255).astype(np.uint8)
+
+    frames = []
+    for i in range(len(pred_frames)):
+        window_idx = i // h
+        frame_in_window = i % h
+        start_t = start_frames[window_idx]
+        abs_frame = start_t + frame_in_window * horizon_skip
+
+        gt_uint8 = to_uint8(gt_frames[i])
+        pred_uint8 = to_uint8(pred_frames[i])
+
+        combined = np.concatenate([gt_uint8, pred_uint8], axis=1)
+        combined = cv2.cvtColor(combined, cv2.COLOR_RGB2BGR)
+
+        w = gt_uint8.shape[1]
+        cv2.putText(combined, f"GT (frame {abs_frame})", (10, 20),
+                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        cv2.putText(combined, f"Pred {frame_in_window+1}/{h}", (w + 10, 20),
+                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+        frames.append(combined)
+
+    height, width = frames[0].shape[:2]
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    out = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
+    for frame in frames:
+        out.write(frame)
+    out.release()
+    print(f"Saved episode comparison video to {output_path} ({len(frames)} frames)")
 
 
 def save_predictions_video(
@@ -548,8 +715,8 @@ def main():
     parser.add_argument(
         "--start_frame",
         type=int,
-        default=0,
-        help="Starting frame index in the episode",
+        default=None,
+        help="Starting frame index. If not set, runs over the full episode.",
     )
     parser.add_argument(
         "--device",
@@ -583,33 +750,53 @@ def main():
     # Load model
     model = load_predictor(args.checkpoint_path, device=args.device)
 
-    # Run inference
-    predictions = run_inference(
-        model=model,
-        episode_data=episode_data,
-        start_frame=args.start_frame,
-        device=args.device,
-        decode_to_images=args.decode_images,
-    )
+    if args.start_frame is not None:
+        # Single-frame inference
+        predictions = run_inference(
+            model=model,
+            episode_data=episode_data,
+            start_frame=args.start_frame,
+            device=args.device,
+            decode_to_images=args.decode_images,
+        )
 
-    # Save predictions
-    output_path = Path(args.output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(predictions, output_path)
-    print(f"Saved predictions to {output_path}")
+        output_path = Path(args.output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(predictions, output_path)
+        print(f"Saved predictions to {output_path}")
 
-    # Save comparison video if requested
-    if args.video_path:
-        video_path = Path(args.video_path)
-        video_path.parent.mkdir(parents=True, exist_ok=True)
-        save_predictions_video(predictions, str(video_path), fps=args.fps)
+        if args.video_path:
+            video_path = Path(args.video_path)
+            video_path.parent.mkdir(parents=True, exist_ok=True)
+            save_predictions_video(predictions, str(video_path), fps=args.fps)
 
-    # Print summary
-    print("\nInference Summary:")
-    print(f"  Start frame: {args.start_frame}")
-    print(f"  Horizon: {predictions['horizon']}")
-    print(f"  Horizon skip: {predictions['horizon_skip']}")
-    print(f"  Prediction shape: {predictions['predictions'].shape}")
+        print("\nInference Summary:")
+        print(f"  Start frame: {args.start_frame}")
+        print(f"  Horizon: {predictions['horizon']}")
+        print(f"  Horizon skip: {predictions['horizon_skip']}")
+        print(f"  Prediction shape: {predictions['predictions'].shape}")
+    else:
+        # Full episode inference
+        results = run_episode_inference(
+            model=model,
+            episode_data=episode_data,
+            device=args.device,
+        )
+
+        output_path = Path(args.output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(results, output_path)
+        print(f"Saved episode predictions to {output_path}")
+
+        if args.video_path:
+            video_path = Path(args.video_path)
+            video_path.parent.mkdir(parents=True, exist_ok=True)
+            save_episode_video(results, str(video_path), fps=args.fps)
+
+        print("\nEpisode Inference Summary:")
+        print(f"  Windows: {len(results['start_frames'])}")
+        print(f"  Total frames: {len(results['pred_frames'])}")
+        print(f"  Horizon: {results['horizon']}, h: {results['h']}")
 
 
 if __name__ == "__main__":

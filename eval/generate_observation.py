@@ -122,6 +122,7 @@ def generate_episode(
 
     while not np.all(done) and step < max_steps:
         # Preprocess observation for policy
+        all_robot_states.append(deepcopy(observation["robot_state"]))
         processed_obs = preprocess_observation(observation)
         processed_obs = add_envs_task(vec_env, processed_obs)
         processed_obs = env_preprocessor(processed_obs)
@@ -131,8 +132,8 @@ def generate_episode(
         all_processed_observations.append(deepcopy(processed_obs))
 
         # Extract robot state from processed observation if available
-        if "observation.state" in processed_obs:
-            all_robot_states.append(deepcopy(processed_obs["observation.state"]))
+        # if "observation.state" in processed_obs:
+        # all_robot_states.append(deepcopy(processed_obs["observation.state"]))
 
         # Get action from policy
         with torch.inference_mode():
@@ -146,6 +147,11 @@ def generate_episode(
         action_transition = {"action": action}
         action_transition = env_postprocessor(action_transition)
         action_env = action_transition["action"]
+        
+        # randomly perturb action for exploration
+        # if step < max_steps // 2:
+        #     action_env += torch.randn_like(action_env) * 0.1
+        
         all_actions.append(action_env)
 
         # Step the environment
