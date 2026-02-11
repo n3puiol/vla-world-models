@@ -60,6 +60,21 @@ python -m lerobot.datasets.v30.convert_dataset_v21_to_v30 --repo-id=your_dataset
 python scripts/compute_norm_stats.py --repo-id=your_dataset_repo_id --output-dir=path/to/save/stats # ensure environment has lerobot=>0.4.0
 ```
 
+### Evaluate
+
+First generate an observation:
+
+```bash
+python eval/generate_observation.py
+```
+
+Then run inference using predictor:
+
+```bash
+python eval/predictor_inference.py
+```
+
+
 ## Habròk setup
 
 There are issues with uv in Habròk clusters, so to run the code there, please follow these steps:
