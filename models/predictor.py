@@ -42,7 +42,6 @@ class Predictor(nn.Module):
         self._state_embedder = nn.Linear(config.state_dim, config.hidden_size).to(config.device)
 
         # Single-stream diffusion transformer (predicts VAE latents only)
-        # Note: config.video_channels maps to vjepa_channels in DiffusionTransformer
         self._diffusion_transformer = DiffusionTransformer(
             image_channels=config.image_channels,
             vjepa_channels=config.video_channels,
@@ -81,10 +80,10 @@ class Predictor(nn.Module):
             state: Robot proprioception state [B, state_dim]
 
         Returns:
-            Dict with 'loss' and 'vae_loss' values
+            Dict with a single key 'loss' containing the training loss tensor.
         """
         b = observation[self._primary_image_key].shape[0]
-        
+
         h = self._horizon // self._horizon_skip
 
         image_features, video_features = self.embed_inputs(observation, h)

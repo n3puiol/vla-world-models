@@ -27,9 +27,6 @@ class PredictorConfig:
     horizon: int = 15
     max_token_len: int = 100
     horizon_skip: int = 3
-    
-    # Loss weight for VAE prediction (single-stream architecture)
-    vae_loss_weight: float = 1.0
 
     # Device configuration
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
