@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from typing import Dict, List
 
 import torch
+import torch.nn.functional as F
 from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata, LeRobotDataset
 from lerobot.datasets.transforms import ImageTransformsConfig, ImageTransforms
 
@@ -64,22 +65,54 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
     """
     Collate function for batching Observation dataclass instances.
 
+    Pads actions and states to the max dimension in the batch so that
+    datasets with different action_dim / state_dim can be mixed.
+
     Returns a dict with:
-        - 'observation': Dict mapping view names to images [B*T, H, W, C]
-        - 'actions': Action tensor [B, T, action_dim]
-        - 'state': State tensor [B, state_dim]
+        - 'observation': Dict mapping view names to images [B, T, H, W, C]
+        - 'actions': Action tensor [B, T, max_action_dim]
+        - 'state': State tensor [B, max_state_dim]
+        - 'action_mask': Bool tensor [B, T, max_action_dim] (True=real)
+        - 'state_mask': Bool tensor [B, max_state_dim] (True=real)
     """
     images = torch.stack([obs.image for obs in batch], dim=0)  # [B, T, H, W, C]
 
     actions, state = None, None
+    action_mask, state_mask = None, None
 
     if batch[0].action is not None:
-        # Stack actions: [B, T, action_dim]
-        actions = torch.stack([obs.action for obs in batch], dim=0)  # [B, T, A]
+        max_action_dim = max(obs.action.shape[-1] for obs in batch)
+        padded_actions = []
+        padded_action_masks = []
+        for obs in batch:
+            a = obs.action  # [T, a_i]
+            pad_size = max_action_dim - a.shape[-1]
+            if pad_size > 0:
+                a = F.pad(a, (0, pad_size), value=0.0)
+                m = F.pad(obs.action_mask, (0, pad_size), value=False)
+            else:
+                m = obs.action_mask
+            padded_actions.append(a)
+            padded_action_masks.append(m)
+        actions = torch.stack(padded_actions, dim=0)
+        action_mask = torch.stack(padded_action_masks, dim=0)
 
     if batch[0].state is not None:
-        # Stack state: [B, state_dim]
-        state = torch.stack([obs.state for obs in batch], dim=0)  # [B, S]
+        max_state_dim = max(obs.state.shape[-1] for obs in batch)
+        padded_states = []
+        padded_state_masks = []
+        for obs in batch:
+            s = obs.state  # [s_i]
+            pad_size = max_state_dim - s.shape[-1]
+            if pad_size > 0:
+                s = F.pad(s, (0, pad_size), value=0.0)
+                m = F.pad(obs.state_mask, (0, pad_size), value=False)
+            else:
+                m = obs.state_mask
+            padded_states.append(s)
+            padded_state_masks.append(m)
+        state = torch.stack(padded_states, dim=0)
+        state_mask = torch.stack(padded_state_masks, dim=0)
 
     return {
         "observation": {
@@ -87,6 +120,8 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
         },
         "actions": actions,
         "state": state,
+        "action_mask": action_mask,
+        "state_mask": state_mask,
     }
 
 

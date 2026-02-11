@@ -24,6 +24,9 @@ class PredictorConfig:
 
     action_dim: int = 7
     state_dim: int = 8
+    max_action_dim: int = 32
+    max_state_dim: int = 32
+    use_scalar_tokenizer: bool = True
     horizon: int = 15
     max_token_len: int = 100
     horizon_skip: int = 3

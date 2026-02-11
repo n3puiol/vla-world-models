@@ -12,6 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from models import DiffusionTransformer, ImageEncoder, PredictorConfig, VideoEncoder
+from models.tokenizer import ScalarTokenizer
 
 
 class Predictor(nn.Module):
@@ -35,11 +36,19 @@ class Predictor(nn.Module):
         self._image_encoder = ImageEncoder(config).to(config.device)
         self._video_encoder = VideoEncoder(config).to(config.device)
 
-        # Action embedder
-        self._action_embedder = nn.Linear(config.action_dim, config.hidden_size).to(config.device)
-
-        # State embedder - embeds robot proprioception as a conditioning token
-        self._state_embedder = nn.Linear(config.state_dim, config.hidden_size).to(config.device)
+        # Action and state embedders
+        if config.use_scalar_tokenizer:
+            self._action_tokenizer = ScalarTokenizer(
+                hidden_size=config.hidden_size,
+                max_dim=config.max_action_dim,
+            ).to(config.device)
+            self._state_tokenizer = ScalarTokenizer(
+                hidden_size=config.hidden_size,
+                max_dim=config.max_state_dim,
+            ).to(config.device)
+        else:
+            self._action_embedder = nn.Linear(config.action_dim, config.hidden_size).to(config.device)
+            self._state_embedder = nn.Linear(config.state_dim, config.hidden_size).to(config.device)
 
         # Single-stream diffusion transformer (predicts VAE latents only)
         # Note: config.video_channels maps to vjepa_channels in DiffusionTransformer
@@ -50,6 +59,46 @@ class Predictor(nn.Module):
             num_heads=config.num_heads,
             n_layers=config.num_layers,
         ).to(config.device)
+
+    def _embed_actions(
+        self,
+        actions: torch.Tensor,
+        action_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Embed actions into [B, T, hidden_size].
+
+        With scalar tokenizer: tokenize per-dim, then masked mean pool.
+        Without: single linear projection.
+        """
+        if self.config.use_scalar_tokenizer:
+            # [B, T, D] -> [B, T, D, hidden_size]
+            tokens, _ = self._action_tokenizer(actions, action_mask)
+            # Masked mean pool across D -> [B, T, hidden_size]
+            if action_mask is not None:
+                mask_f = action_mask.unsqueeze(-1).float()  # [B, T, D, 1]
+                return (tokens * mask_f).sum(dim=2) / mask_f.sum(dim=2).clamp(min=1)
+            return tokens.mean(dim=2)
+        return self._action_embedder(actions)
+
+    def _embed_state(
+        self,
+        state: torch.Tensor,
+        state_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Embed state into context tokens.
+
+        With scalar tokenizer: [B, S] -> [B, S, hidden_size] (one token per dim).
+        Without: [B, S] -> [B, 1, hidden_size] (single token).
+
+        Returns (state_features, state_context_mask) where state_context_mask
+        is a bool tensor [B, S] for masking padded state dims in cross-attention,
+        or None when no masking is needed.
+        """
+        if self.config.use_scalar_tokenizer:
+            # [B, S] -> [B, S, hidden_size]
+            tokens, _ = self._state_tokenizer(state, state_mask)
+            return tokens, state_mask
+        return self._state_embedder(state).unsqueeze(1), None
 
     def embed_inputs(
             self,
@@ -64,11 +113,31 @@ class Predictor(nn.Module):
 
         return image_features, video_features
 
+    def _build_context_mask(
+        self,
+        state_context_mask: torch.Tensor | None,
+        image_context_len: int,
+        device: torch.device,
+        batch_size: int,
+    ) -> torch.Tensor | None:
+        """Build cross-attention context mask combining state and image context.
+
+        Returns [B, 1, 1, S + image_context_len] broadcastable mask, or None.
+        """
+        if state_context_mask is None:
+            return None
+        # state_context_mask: [B, S]
+        image_mask = torch.ones(batch_size, image_context_len, dtype=torch.bool, device=device)
+        # [B, S + image_context_len] -> [B, 1, 1, S + image_context_len]
+        return torch.cat([state_context_mask, image_mask], dim=1).unsqueeze(1).unsqueeze(1)
+
     def compute_loss(
             self,
             observation: Dict[str, torch.Tensor],
             actions: torch.Tensor = None,
             state: torch.Tensor = None,
+            action_mask: torch.Tensor = None,
+            state_mask: torch.Tensor = None,
     ) -> Dict[str, torch.Tensor]:
         """
         Compute training loss for VAE latent prediction.
@@ -79,12 +148,14 @@ class Predictor(nn.Module):
             observation: Dict mapping view names to images [B, T, H, W, C]
             actions: Action sequence [B, T, action_dim]
             state: Robot proprioception state [B, state_dim]
+            action_mask: Bool mask [B, T, action_dim], True=real
+            state_mask: Bool mask [B, state_dim], True=real
 
         Returns:
-            Dict with 'loss' and 'vae_loss' values
+            Dict with 'loss' value
         """
         b = observation[self._primary_image_key].shape[0]
-        
+
         h = self._horizon // self._horizon_skip
 
         image_features, video_features = self.embed_inputs(observation, h)
@@ -97,12 +168,12 @@ class Predictor(nn.Module):
         # Action features
         action_features = None
         if actions is not None:
-            action_features = self._action_embedder(actions)
+            action_features = self._embed_actions(actions, action_mask)
 
-        # State features - embed as a single token [B, 1, hidden_size]
-        state_features = None
+        # State features
+        state_features, state_context_mask = None, None
         if state is not None:
-            state_features = self._state_embedder(state).unsqueeze(1)
+            state_features, state_context_mask = self._embed_state(state, state_mask)
 
         # Flow matching training
         image_noise = torch.randn_like(image_future)
@@ -132,6 +203,8 @@ class Predictor(nn.Module):
             observation: Dict[str, torch.Tensor],
             actions: torch.Tensor | None = None,
             state: torch.Tensor | None = None,
+            action_mask: torch.Tensor | None = None,
+            state_mask: torch.Tensor | None = None,
             decode_to_images: bool = False,
             denoise_steps: int | None = None,
     ) -> torch.Tensor:
@@ -141,6 +214,8 @@ class Predictor(nn.Module):
             observation: Dict mapping view names to images [B, T, H, W, C]
             actions: Action sequence [B, T, action_dim]
             state: Robot proprioception state [B, state_dim]
+            action_mask: Bool mask [B, T, action_dim], True=real
+            state_mask: Bool mask [B, state_dim], True=real
             decode_to_images: Whether to decode latents to images
             denoise_steps: Number of denoising steps to use (defaults to model setting)
 
@@ -158,12 +233,12 @@ class Predictor(nn.Module):
         # Action features
         action_features = None
         if actions is not None:
-            action_features = self._action_embedder(actions)
+            action_features = self._embed_actions(actions, action_mask)
 
-        # State features - embed as a single token [B, 1, hidden_size]
+        # State features
         state_features = None
         if state is not None:
-            state_features = self._state_embedder(state).unsqueeze(1)
+            state_features, _ = self._embed_state(state, state_mask)
 
         # Initialize with noise (shape matches image latents for prediction horizon)
         _, _, n, c = image_features.shape

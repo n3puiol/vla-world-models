@@ -296,6 +296,8 @@ class Trainer:
             observation: Dict[str, torch.Tensor],
             actions: torch.Tensor = None,
             state: torch.Tensor = None,
+            action_mask: torch.Tensor = None,
+            state_mask: torch.Tensor = None,
             is_accumulating: bool = False,
     ) -> Dict[str, float]:
         """Single training step with gradient accumulation support.
@@ -304,6 +306,8 @@ class Trainer:
             observation: Input observations
             actions: Action tensor
             state: State tensor
+            action_mask: Bool mask for variable-dim actions
+            state_mask: Bool mask for variable-dim state
             is_accumulating: If True, accumulate gradients without stepping optimizer
         """
         self.model.train()
@@ -318,9 +322,15 @@ class Trainer:
         # Forward pass with mixed precision
         if self.config.use_amp:
             with autocast(device_type=self.config.device, dtype=self.amp_dtype):
-                loss_dict = self.model.compute_loss(observation, actions, state=state)
+                loss_dict = self.model.compute_loss(
+                    observation, actions, state=state,
+                    action_mask=action_mask, state_mask=state_mask,
+                )
         else:
-            loss_dict = self.model.compute_loss(observation, actions, state=state)
+            loss_dict = self.model.compute_loss(
+                observation, actions, state=state,
+                action_mask=action_mask, state_mask=state_mask,
+            )
 
         # Extract total loss and scale for gradient accumulation
         loss = loss_dict["loss"] / accum_steps
@@ -387,6 +397,8 @@ class Trainer:
             actions: torch.Tensor,
             state: torch.Tensor,
             step: int,
+            action_mask: torch.Tensor = None,
+            state_mask: torch.Tensor = None,
     ) -> None:
         """Log predicted future images to wandb."""
         self.model.eval()
@@ -396,6 +408,8 @@ class Trainer:
             observation,
             actions,
             state=state,
+            action_mask=action_mask,
+            state_mask=state_mask,
             decode_to_images=True,
         )
 
@@ -504,13 +518,17 @@ class Trainer:
                 observation = {k: v.to(self.device) for k, v in batch["observation"].items()}
                 actions = batch["actions"].to(self.device) if batch["actions"] is not None else None
                 state = batch["state"].to(self.device) if batch["state"] is not None else None
+                action_mask = batch["action_mask"].to(self.device) if batch.get("action_mask") is not None else None
+                state_mask = batch["state_mask"].to(self.device) if batch.get("state_mask") is not None else None
 
                 accum_count += 1
                 is_accumulating = accum_count < accum_steps
 
                 # Training step
                 metrics = self.train_step(
-                    observation, actions=actions, state=state, is_accumulating=is_accumulating
+                    observation, actions=actions, state=state,
+                    action_mask=action_mask, state_mask=state_mask,
+                    is_accumulating=is_accumulating,
                 )
 
                 # Accumulate metrics
@@ -543,7 +561,8 @@ class Trainer:
 
                     # Log predicted future images
                     if self.config.wandb_enabled and self.step % self.config.eval_interval == 0 and self.step > 0:
-                        self._log_predictions(observation, actions, state, self.step)
+                        self._log_predictions(observation, actions, state, self.step,
+                                              action_mask=action_mask, state_mask=state_mask)
 
                     # Update progress bar (only on optimizer steps)
                     pbar.update(1)
@@ -597,6 +616,10 @@ def main(cfg: DictConfig) -> None:
         vae_repo=cfg.model.vae_repo,
         vjepa_repo=cfg.model.vjepa_repo,
         state_dim=cfg.model.get("state_dim", 8),  # Robot state dimension
+        action_dim=cfg.model.get("action_dim", 7),
+        max_action_dim=cfg.model.get("max_action_dim", 32),
+        max_state_dim=cfg.model.get("max_state_dim", 32),
+        use_scalar_tokenizer=cfg.model.get("use_scalar_tokenizer", True),
     )
 
     # Create training config from hydra config

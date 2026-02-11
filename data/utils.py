@@ -59,6 +59,8 @@ class Observation:
     action: torch.Tensor | None  # [t, a], normalized (batched: [b, t, a])
     state: torch.Tensor | None  # [s], normalized (batched: [b, s])
     task: str
+    action_mask: torch.Tensor | None = None  # [t, a], bool, True=real (batched: [b, t, a])
+    state_mask: torch.Tensor | None = None  # [s], bool, True=real (batched: [b, s])
 
     @staticmethod
     def _process_image(image: torch.Tensor) -> torch.Tensor:
@@ -101,18 +103,23 @@ class Observation:
         image = cls._process_image(data[mapping.image])
 
         action, state = None, None
+        action_mask, state_mask = None, None
         if norm_stats is not None:
             # Process actions: [t, a], normalized (batch added by DataLoader)
             action = data[mapping.action].to(torch.float32)
             action = cls._normalize(action, norm_stats.actions)
+            action_mask = torch.ones(action.shape, dtype=torch.bool)
 
             # Process state: [s], normalized (batch added by DataLoader)
             state = data[mapping.state].to(torch.float32)
             state = cls._normalize(state, norm_stats.state)
+            state_mask = torch.ones(state.shape, dtype=torch.bool)
 
         return cls(
             image=image,
             action=action,
             state=state,
-            task=data[mapping.task]
+            task=data[mapping.task],
+            action_mask=action_mask,
+            state_mask=state_mask,
         )
