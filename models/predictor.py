@@ -37,18 +37,18 @@ class Predictor(nn.Module):
         self._video_encoder = VideoEncoder(config).to(config.device)
 
         # Action and state embedders
-        if config.use_scalar_tokenizer:
-            self._action_tokenizer = ScalarTokenizer(
-                hidden_size=config.hidden_size,
-                max_dim=config.max_action_dim,
-            ).to(config.device)
-            self._state_tokenizer = ScalarTokenizer(
-                hidden_size=config.hidden_size,
-                max_dim=config.max_state_dim,
-            ).to(config.device)
-        else:
-            self._action_embedder = nn.Linear(config.action_dim, config.hidden_size).to(config.device)
-            self._state_embedder = nn.Linear(config.state_dim, config.hidden_size).to(config.device)
+        self._action_tokenizer = ScalarTokenizer(
+            hidden_size=config.hidden_size,
+            max_dim=config.max_action_dim,
+        ).to(config.device)
+        self._state_tokenizer = ScalarTokenizer(
+            hidden_size=config.hidden_size,
+            max_dim=config.max_state_dim,
+        ).to(config.device)
+
+        # Learned null tokens for missing modalities (zero-init = no-op at start)
+        self._null_action = nn.Parameter(torch.zeros(1, 1, config.hidden_size))
+        self._null_state = nn.Parameter(torch.zeros(1, 1, config.hidden_size))
 
         # Single-stream diffusion transformer (predicts VAE latents only)
         self._diffusion_transformer = DiffusionTransformer(
@@ -66,40 +66,34 @@ class Predictor(nn.Module):
     ) -> torch.Tensor:
         """Embed actions into [B, T, hidden_size].
 
-        With scalar tokenizer: tokenize per-dim, then masked mean pool.
-        Without: single linear projection.
+        tokenize per-dim, then masked mean pool.
         """
-        if self.config.use_scalar_tokenizer:
-            # [B, T, D] -> [B, T, D, hidden_size]
-            tokens, _ = self._action_tokenizer(actions, action_mask)
-            # Masked mean pool across D -> [B, T, hidden_size]
-            if action_mask is not None:
-                mask_f = action_mask.unsqueeze(-1).float()  # [B, T, D, 1]
-                return (tokens * mask_f).sum(dim=2) / mask_f.sum(dim=2).clamp(min=1)
-            return tokens.mean(dim=2)
-        return self._action_embedder(actions)
+        # [B, T, D] -> [B, T, D, hidden_size]
+        tokens, _ = self._action_tokenizer(actions, action_mask)
+        # Masked mean pool across D -> [B, T, hidden_size]
+        if action_mask is not None:
+            mask_f = action_mask.unsqueeze(-1).float()  # [B, T, D, 1]
+            return (tokens * mask_f).sum(dim=2) / mask_f.sum(dim=2).clamp(min=1)
+        return tokens.mean(dim=2)
 
     def _embed_state(
         self,
         state: torch.Tensor,
         state_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> torch.Tensor:
         """Embed state into context tokens.
 
-        With scalar tokenizer: [B, S] -> [B, S, hidden_size] (one token per dim).
-        Without: [B, S] -> [B, 1, hidden_size] (single token).
+        tokenize per-dim, then masked mean pool.
 
-        Returns (state_features, state_context_mask) where state_context_mask
+        Returns state_features where state_features is a tensor [B, S, hidden_size].
         is a bool tensor [B, S] for masking padded state dims in cross-attention,
         or None when no masking is needed.
         """
-        if self.config.use_scalar_tokenizer:
-            # [B, S] -> [B, S, hidden_size]
-            tokens, _ = self._state_tokenizer(state, state_mask)
-            return tokens, state_mask
-        return self._state_embedder(state).unsqueeze(1), None
-
-    def embed_inputs(
+        # [B, S] -> [B, S, hidden_size]
+        tokens, _ = self._state_tokenizer(state, state_mask)
+        return tokens
+    
+    def embed_observations(
             self,
             observation: Dict[str, torch.Tensor],
             h: int,
@@ -157,22 +151,24 @@ class Predictor(nn.Module):
 
         h = self._horizon // self._horizon_skip
 
-        image_features, video_features = self.embed_inputs(observation, h)
+        image_features, video_features = self.embed_observations(observation, h)
 
         # Split into history and future
         image_history = image_features[:, : h]
         video_history = video_features
         image_future = image_features[:, h: h * 2]
 
-        # Action features
-        action_features = None
+        # Action features (null token when absent)
         if actions is not None:
             action_features = self._embed_actions(actions, action_mask)
+        else:
+            action_features = self._null_action.expand(b, h, -1)
 
-        # State features
-        state_features, state_context_mask = None, None
+        # State features (null token when absent)
         if state is not None:
-            state_features, state_context_mask = self._embed_state(state, state_mask)
+            state_features = self._embed_state(state, state_mask)
+        else:
+            state_features = self._null_state.expand(b, 1, -1)
 
         # Flow matching training
         image_noise = torch.randn_like(image_future)
@@ -224,20 +220,22 @@ class Predictor(nn.Module):
         b = observation[self._primary_image_key].shape[0]
         h = self._horizon // self._horizon_skip
 
-        image_features, video_features = self.embed_inputs(observation, h)
+        image_features, video_features = self.embed_observations(observation, h)
 
         image_history = image_features[:, : h]
         video_history = video_features
 
-        # Action features
-        action_features = None
+        # Action features (null token when absent)
         if actions is not None:
             action_features = self._embed_actions(actions, action_mask)
+        else:
+            action_features = self._null_action.expand(b, h, -1)
 
-        # State features
-        state_features = None
+        # State features (null token when absent)
         if state is not None:
-            state_features, _ = self._embed_state(state, state_mask)
+            state_features = self._embed_state(state, state_mask)
+        else:
+            state_features = self._null_state.expand(b, 1, -1)
 
         # Initialize with noise (shape matches image latents for prediction horizon)
         _, _, n, c = image_features.shape

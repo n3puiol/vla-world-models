@@ -619,7 +619,6 @@ def main(cfg: DictConfig) -> None:
         action_dim=cfg.model.get("action_dim", 7),
         max_action_dim=cfg.model.get("max_action_dim", 32),
         max_state_dim=cfg.model.get("max_state_dim", 32),
-        use_scalar_tokenizer=cfg.model.get("use_scalar_tokenizer", True),
     )
 
     # Create training config from hydra config

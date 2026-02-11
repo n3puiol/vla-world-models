@@ -34,23 +34,32 @@ class NormStat:
 
 @dataclasses.dataclass
 class NormStats:
-    state: NormStat
-    actions: NormStat
+    state: NormStat | None = None
+    actions: NormStat | None = None
 
     @classmethod
-    def from_dataset(cls, dataset, mapping: ObservationMapping) -> "NormStats":
-        """Create NormStats from LeRobotDataset metadata statistics."""
+    def from_dataset(cls, dataset, mapping: ObservationMapping) -> "NormStats | None":
+        """Create NormStats from LeRobotDataset metadata statistics.
+
+        Only includes stats for features that exist in the dataset.
+        Returns None if neither state nor action stats are available.
+        """
         stats = dataset.meta.stats
-        return cls(
-            state=NormStat(
+        state_stat = None
+        if mapping.state in stats:
+            state_stat = NormStat(
                 mean=np.array(stats[mapping.state]["mean"]),
                 std=np.array(stats[mapping.state]["std"]),
-            ),
-            actions=NormStat(
+            )
+        action_stat = None
+        if mapping.action in stats:
+            action_stat = NormStat(
                 mean=np.array(stats[mapping.action]["mean"]),
                 std=np.array(stats[mapping.action]["std"]),
             )
-        )
+        if state_stat is None and action_stat is None:
+            return None
+        return cls(state=state_stat, actions=action_stat)
 
 
 @dataclasses.dataclass
@@ -104,13 +113,13 @@ class Observation:
 
         action, state = None, None
         action_mask, state_mask = None, None
-        if norm_stats is not None:
-            # Process actions: [t, a], normalized (batch added by DataLoader)
+
+        if mapping.action in data and norm_stats is not None and norm_stats.actions is not None:
             action = data[mapping.action].to(torch.float32)
             action = cls._normalize(action, norm_stats.actions)
             action_mask = torch.ones(action.shape, dtype=torch.bool)
 
-            # Process state: [s], normalized (batch added by DataLoader)
+        if mapping.state in data and norm_stats is not None and norm_stats.state is not None:
             state = data[mapping.state].to(torch.float32)
             state = cls._normalize(state, norm_stats.state)
             state_mask = torch.ones(state.shape, dtype=torch.bool)

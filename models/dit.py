@@ -289,7 +289,7 @@ class DiTBlock(nn.Module):
     def _get_conditioning(
         self,
         t_embedding: torch.Tensor,
-        actions: Optional[torch.Tensor],
+        actions: torch.Tensor,
         block_type: str,
         b: int,
         t: int,
@@ -299,15 +299,12 @@ class DiTBlock(nn.Module):
         """Prepare conditioning tensors."""
         if block_type == "spatial":
             cond = t_embedding.repeat_interleave(t, dim=0)
+            cond = cond + actions.reshape(b * t, n)
             actions_seq = None
-            if actions is not None:
-                cond = cond + actions.reshape(b * t, n)
         else:
             cond = t_embedding.repeat_interleave(c, dim=0)
-            actions_seq = None
-            if actions is not None:
-                actions_seq = actions[:, None, :, :].expand(b, c, t, n).reshape(b * c, t, n)
-                cond = cond + actions_seq.mean(dim=1)
+            actions_seq = actions[:, None, :, :].expand(b, c, t, n).reshape(b * c, t, n)
+            cond = cond + actions_seq.mean(dim=1)
         return cond, actions_seq
 
     def _compute_action_attention_bias(
@@ -353,8 +350,8 @@ class DiTBlock(nn.Module):
         image_context: torch.Tensor,
         vjepa_context: torch.Tensor,
         block_type: str,
-        state: Optional[torch.Tensor] = None,
-        actions: Optional[torch.Tensor] = None,
+        state: torch.Tensor = None,
+        actions: torch.Tensor = None,
         context_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
@@ -366,8 +363,8 @@ class DiTBlock(nn.Module):
             image_context: Image history context [B, T_hist*N, hidden_size]
             vjepa_context: V-JEPA context for conditioning [B, T_hist*N, hidden_size]
             block_type: "spatial" or "temporal"
-            state: Optional state tokens [B, S, hidden_size]
-            actions: Optional action tokens [B, T, hidden_size]
+            state: State tokens [B, S, hidden_size]
+            actions: Action tokens [B, T, hidden_size]
             context_mask: Optional attention mask
 
         Returns:
@@ -378,7 +375,7 @@ class DiTBlock(nn.Module):
         b, t, c, n = x.shape
 
         # Build full context (state + image history)
-        context = torch.cat([state, image_context], dim=1) if state is not None else image_context
+        context = torch.cat([state, image_context], dim=1)
 
         # 1. Context cross-attention (modulated)
         s_ctx, sc_ctx, g_ctx, _, _, _ = self.mod_context(t_embedding)
@@ -403,7 +400,7 @@ class DiTBlock(nn.Module):
 
         # 4. Compute action attention bias for temporal blocks
         attn_bias = None
-        if block_type == "temporal" and actions_seq is not None and self.use_action_bias:
+        if block_type == "temporal" and self.use_action_bias:
             attn_bias = self._compute_action_attention_bias(actions_seq, t)
 
         # 5. Reshape for factorized attention
@@ -535,8 +532,8 @@ class DiffusionTransformer(nn.Module):
         image_history: torch.Tensor,
         video_history: torch.Tensor,
         timestep: torch.Tensor,
-        action_tokens: Optional[torch.Tensor] = None,
-        state_tokens: Optional[torch.Tensor] = None,
+        action_tokens: torch.Tensor = None,
+        state_tokens: torch.Tensor = None,
     ) -> torch.Tensor:
         """
         Forward pass.
@@ -546,8 +543,8 @@ class DiffusionTransformer(nn.Module):
             image_history: History VAE latents [B, T_hist, N, C_img]
             video_history: History V-JEPA features [B, T_hist, N, C_vid] (conditioning only)
             timestep: Diffusion timestep [B]
-            action_tokens: Optional action conditioning [B, T, hidden_size]
-            state_tokens: Optional state conditioning [B, S, hidden_size]
+            action_tokens: Action conditioning [B, T, hidden_size]
+            state_tokens: State conditioning [B, S, hidden_size]
 
         Returns:
             pred_velocity: Predicted velocity for VAE latents [B, T, N, C_img]
@@ -608,8 +605,8 @@ class DiffusionTransformer(nn.Module):
         t_embedding: torch.Tensor,
         image_context: torch.Tensor,
         vjepa_context: torch.Tensor,
-        state: Optional[torch.Tensor],
-        actions: Optional[torch.Tensor],
+        state: torch.Tensor,
+        actions: torch.Tensor,
         block_type: str,
     ) -> torch.Tensor:
         """Static method for checkpointing."""
