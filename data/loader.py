@@ -1,3 +1,5 @@
+import logging
+import random
 from dataclasses import dataclass
 from typing import Dict, List
 
@@ -7,6 +9,8 @@ from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata, LeRobotData
 from lerobot.datasets.transforms import ImageTransformsConfig, ImageTransforms
 
 from .utils import LeRobotDataConfig, Observation, NormStats
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -30,10 +34,13 @@ class LeRobotTransformed(torch.utils.data.Dataset):
         return len(self.dataset)
 
     def __getitem__(self, index: int) -> Observation:
-        try:
-            return Observation.from_dict(self.dataset[index], self.data_config.obs, self.norm_stats)
-        except Exception as e:
-            raise RuntimeError(f"Error processing index {index} in dataset {self.data_config.repo_id}.") from e
+        for _ in range(10):
+            try:
+                return Observation.from_dict(self.dataset[index], self.data_config.obs, self.norm_stats)
+            except Exception as e:
+                logger.warning(f"Error processing index {index} in dataset {self.data_config.repo_id}: {e}. Retrying with a random index.")
+                index = random.randint(0, len(self) - 1)
+        raise RuntimeError(f"Failed to load a valid sample after 10 retries in dataset {self.data_config.repo_id}.")
 
 
 def create_lerobot_dataset(data_config: LeRobotDataConfig, horizon: int, horizon_skip: int) -> torch.utils.data.Dataset:
@@ -46,17 +53,17 @@ def create_lerobot_dataset(data_config: LeRobotDataConfig, horizon: int, horizon
     image_transforms = ImageTransforms(transforms_config)
 
     delta_timestamps = {
-        data_config.action_key: [t / dataset_meta.fps for t in range(0, horizon, horizon_skip)],
         data_config.image_key: [t / dataset_meta.fps for t in range(-horizon, horizon, horizon_skip)],
     }
+    if data_config.action_key in dataset_meta.features:
+        delta_timestamps[data_config.action_key] = [t / dataset_meta.fps for t in range(0, horizon, horizon_skip)]
+
     dataset = LeRobotDataset(
         data_config.repo_id,
         image_transforms=image_transforms,
         delta_timestamps=delta_timestamps,
     )
-    norm_stats = None
-    if {data_config.obs.state, data_config.obs.action}.issubset(dataset_meta.features):
-        norm_stats = NormStats.from_dataset(dataset, data_config.obs)
+    norm_stats = NormStats.from_dataset(dataset, data_config.obs)
 
     return LeRobotTransformed(dataset, data_config, norm_stats)
 
@@ -80,35 +87,52 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
     actions, state = None, None
     action_mask, state_mask = None, None
 
-    if batch[0].action is not None:
-        max_action_dim = max(obs.action.shape[-1] for obs in batch)
+    # Check if ANY sample has actions/state (handles mixed ConcatDataset batches)
+    has_actions = any(obs.action is not None for obs in batch)
+    has_state = any(obs.state is not None for obs in batch)
+
+    if has_actions:
+        max_action_dim = max(obs.action.shape[-1] for obs in batch if obs.action is not None)
+        T = next(obs.action.shape[0] for obs in batch if obs.action is not None)
         padded_actions = []
         padded_action_masks = []
         for obs in batch:
-            a = obs.action  # [T, a_i]
-            pad_size = max_action_dim - a.shape[-1]
-            if pad_size > 0:
-                a = F.pad(a, (0, pad_size), value=0.0)
-                m = F.pad(obs.action_mask, (0, pad_size), value=False)
+            if obs.action is not None:
+                a = obs.action  # [T, a_i]
+                am = obs.action_mask  # always set alongside action
+                assert am is not None
+                pad_size = max_action_dim - a.shape[-1]
+                if pad_size > 0:
+                    a = F.pad(a, (0, pad_size), value=0.0)
+                    m = F.pad(am, (0, pad_size), value=False)
+                else:
+                    m = am
             else:
-                m = obs.action_mask
+                a = torch.zeros(T, max_action_dim)
+                m = torch.zeros(T, max_action_dim, dtype=torch.bool)
             padded_actions.append(a)
             padded_action_masks.append(m)
         actions = torch.stack(padded_actions, dim=0)
         action_mask = torch.stack(padded_action_masks, dim=0)
 
-    if batch[0].state is not None:
-        max_state_dim = max(obs.state.shape[-1] for obs in batch)
+    if has_state:
+        max_state_dim = max(obs.state.shape[-1] for obs in batch if obs.state is not None)
         padded_states = []
         padded_state_masks = []
         for obs in batch:
-            s = obs.state  # [s_i]
-            pad_size = max_state_dim - s.shape[-1]
-            if pad_size > 0:
-                s = F.pad(s, (0, pad_size), value=0.0)
-                m = F.pad(obs.state_mask, (0, pad_size), value=False)
+            if obs.state is not None:
+                s = obs.state  # [s_i]
+                sm = obs.state_mask  # always set alongside state
+                assert sm is not None
+                pad_size = max_state_dim - s.shape[-1]
+                if pad_size > 0:
+                    s = F.pad(s, (0, pad_size), value=0.0)
+                    m = F.pad(sm, (0, pad_size), value=False)
+                else:
+                    m = sm
             else:
-                m = obs.state_mask
+                s = torch.zeros(max_state_dim)
+                m = torch.zeros(max_state_dim, dtype=torch.bool)
             padded_states.append(s)
             padded_state_masks.append(m)
         state = torch.stack(padded_states, dim=0)
