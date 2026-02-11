@@ -1,498 +1,624 @@
-from typing import Tuple, Optional
+"""
+Single-Stream Diffusion Transformer for VAE latent prediction.
+
+V-JEPA features are used as conditioning context only (not predicted).
+"""
+
 import math
+from typing import Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
-# -----------------------------------------------------------------------------
-# Utilities
-# -----------------------------------------------------------------------------
-
-
-def sinusoidal_embedding(
-        t: torch.Tensor, dim: int, max_period: float = 10_000.0
-) -> torch.Tensor:
-    """Generate sinusoidal embeddings for timesteps."""
-    half = dim // 2
-    freqs = torch.exp(
-        -math.log(max_period) * torch.arange(half, dtype=torch.float32, device=t.device) / half
-    )
-    args = t[:, None].float() * freqs[None, :]
-    emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
-    if dim % 2 == 1:
-        emb = F.pad(emb, (0, 1))
-    return emb
-
-
-def get_2d_sincos_pos_embed(embed_dim: int, grid: Tuple[int, int], device: torch.device) -> torch.Tensor:
-    """Generate 2D sinusoidal positional embeddings."""
-    t, n = grid
-
-    def _pe(d: int, pos: torch.Tensor) -> torch.Tensor:
-        assert d % 2 == 0
-        omega = torch.arange(d // 2, dtype=torch.float32, device=device)
-        omega = 1.0 / (10_000 ** (omega / (d / 2)))
-        out = torch.einsum("m,d->md", pos.reshape(-1), omega)
-        return torch.cat([torch.sin(out), torch.cos(out)], dim=-1)
-
-    d_half = embed_dim // 2
-    d_other = embed_dim - d_half
-    pos_t = torch.arange(t, dtype=torch.float32, device=device)
-    pos_n = torch.arange(n, dtype=torch.float32, device=device)
-    emb_t = _pe(d_half, pos_t)  # [t, d/2]
-    emb_n = _pe(d_other, pos_n)  # [n, d/2 or d/2+1]
-    emb_t = emb_t[:, None, :].repeat(1, n, 1)
-    emb_n = emb_n[None, :, :].repeat(t, 1, 1)
-    emb = torch.cat([emb_t, emb_n], dim=-1)  # [t, n, C]
-    return emb.reshape(1, t * n, embed_dim)
-
-
-def make_block_causal_mask_with_spatial(
-        T: int, N: int, num_history: int, device: torch.device
-) -> torch.Tensor:
-    """
-    Creates a mask for Cross-Attention with explicit spatial dimension handling.
-
-    Args:
-        T: Number of future timesteps
-        N: Number of spatial tokens per timestep
-        num_history: Number of history tokens
-        device: Device to create tensor on
-
-    Returns:
-        mask: Boolean tensor shape (1, 1, T*N, num_history + T)
-    """
-    # Query time indices: each spatial token in a time block gets the same time index
-    query_time_idx = torch.arange(T, device=device).repeat_interleave(N)
-
-    # History tokens are always visible: (T*N, num_history)
-    history_mask = torch.ones((T * N, num_history), dtype=torch.bool, device=device)
-
-    # Action tokens are causally masked: (T*N, T)
-    key_action_time_idx = torch.arange(T, device=device)
-    action_mask = query_time_idx[:, None] >= key_action_time_idx[None, :]
-
-    # Concatenate: [history | actions]
-    full_mask = torch.cat([history_mask, action_mask], dim=1)
-
-    return full_mask[None, None, :, :]
+# =============================================================================
+# Core Building Blocks
+# =============================================================================
 
 
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """
-    AdaLN modulation: x * (1 + scale) + shift.
-
-    Args:
-        x: Input tensor of shape (Batch, Seq, Dim)
-        shift: Shift tensor of shape (Batch, Dim)
-        scale: Scale tensor of shape (Batch, Dim)
-
-    Returns:
-        Modulated tensor of shape (Batch, Seq, Dim)
-    """
+    """Apply AdaLN modulation: scale * x + shift"""
     return x * (1.0 + scale[:, None, :]) + shift[:, None, :]
 
 
-# -----------------------------------------------------------------------------
-# Core Blocks
-# -----------------------------------------------------------------------------
+def get_2d_sincos_pos_embed(
+    embed_dim: int,
+    grid_size: tuple[int, int],
+    device: torch.device,
+) -> torch.Tensor:
+    """Generate 2D sinusoidal positional embeddings."""
+    t, n = grid_size
+
+    # Temporal positions
+    t_pos = torch.arange(t, device=device).float()
+    # Spatial positions
+    n_pos = torch.arange(n, device=device).float()
+
+    # Split embedding dim between temporal and spatial
+    half_dim = embed_dim // 2
+
+    # Temporal embedding
+    t_embed = get_1d_sincos_embed(t_pos, half_dim, device)  # [T, half_dim]
+    # Spatial embedding
+    n_embed = get_1d_sincos_embed(n_pos, half_dim, device)  # [N, half_dim]
+
+    # Combine: [T, N, embed_dim]
+    t_embed = t_embed[:, None, :].expand(t, n, half_dim)
+    n_embed = n_embed[None, :, :].expand(t, n, half_dim)
+
+    pos_embed = torch.cat([t_embed, n_embed], dim=-1)
+    return pos_embed
 
 
-class MLP(nn.Module):
-    def __init__(self, in_dim: int, hidden: int, out_dim: int):
-        super().__init__()
-        self.fc1 = nn.Linear(in_dim, hidden)
-        self.fc2 = nn.Linear(hidden, out_dim)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc2(F.silu(self.fc1(x)))
-
-
-# -----------------------------------------------------------------------------
-# Embedders
-# -----------------------------------------------------------------------------
+def get_1d_sincos_embed(
+    positions: torch.Tensor,
+    embed_dim: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Generate 1D sinusoidal positional embeddings."""
+    half_dim = embed_dim // 2
+    freqs = torch.exp(-math.log(10000.0) * torch.arange(half_dim, device=device) / half_dim)
+    args = positions[:, None] * freqs[None, :]
+    return torch.cat([torch.sin(args), torch.cos(args)], dim=-1)
 
 
 class TimestepEmbedder(nn.Module):
-    def __init__(self, hidden_size: int, freq_dim: int = 256):
+    """Embeds scalar diffusion timesteps into vectors."""
+
+    def __init__(self, hidden_size: int, frequency_dim: int = 256):
         super().__init__()
-        self.fc1 = nn.Linear(freq_dim, hidden_size)
-        self.fc2 = nn.Linear(hidden_size, hidden_size)
-        self.freq_dim = freq_dim
-
-    def forward(self, t_scalar: torch.Tensor) -> torch.Tensor:
-        t_emb = sinusoidal_embedding(t_scalar, self.freq_dim)
-        return self.fc2(F.silu(self.fc1(t_emb)))
-
-
-# -----------------------------------------------------------------------------
-# Simple Video Transformer (temporal encoder with a global token)
-# -----------------------------------------------------------------------------
-
-
-class TransformerBlock(nn.Module):
-    def __init__(
-            self,
-            dim: int,
-            num_heads: int,
-            mlp_ratio: float = 2.0,
-            dropout: float = 0.0,
-    ):
-        super().__init__()
-        self.norm1 = nn.LayerNorm(dim, eps=1e-6)
-        self.attn = nn.MultiheadAttention(
-            embed_dim=dim,
-            num_heads=num_heads,
-            dropout=dropout,
-            batch_first=True,
+        self.mlp = nn.Sequential(
+            nn.Linear(frequency_dim, hidden_size),
+            nn.SiLU(),
+            nn.Linear(hidden_size, hidden_size),
         )
-        self.norm2 = nn.LayerNorm(dim, eps=1e-6)
-        self.ffn = MLP(dim, int(dim * mlp_ratio), dim)
-        self.drop = nn.Dropout(dropout) if dropout > 0 else None
+        self.frequency_dim = frequency_dim
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Self-attention
-        h = self.norm1(x)
-        h, _ = self.attn(h, h, h, need_weights=False)
-        if self.drop is not None:
-            h = self.drop(h)
-        x = x + h
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
+        if t.dim() == 1:
+            t = t[:, None]
 
-        # FFN
-        h2 = self.ffn(self.norm2(x))
-        if self.drop is not None:
-            h2 = self.drop(h2)
-        return x + h2
-
-
-class MultiViewVideoTransformer(nn.Module):
-    """Video Transformer that handles multiple camera views with cross-attention."""
-
-    def __init__(
-            self,
-            in_channel: int,
-            dim: int,
-            depth: int = 8,
-            num_heads: int = 8,
-            num_cross_attn_layers: int = 2,
-    ):
-        super().__init__()
-        self.token = nn.Parameter(torch.zeros(1, 1, dim))
-        self.inp = nn.Linear(in_channel, dim)
-
-        # Learnable view embeddings
-        self.max_views = 4
-        self.view_embeddings = nn.Parameter(torch.zeros(self.max_views, 1, dim))
-
-        # Self-attention blocks (within each view)
-        self.blocks = nn.ModuleList([
-            TransformerBlock(dim, num_heads, mlp_ratio=2.0, dropout=0.0)
-            for _ in range(depth)
-        ])
-
-        # Cross-attention blocks (across views)
-        self.cross_view_layers = nn.ModuleList([
-            CrossViewAttentionBlock(dim, num_heads)
-            for _ in range(num_cross_attn_layers)
-        ])
-
-        self.dim = dim
-
-    def forward(self, views: list[torch.Tensor]) -> torch.Tensor:
-        """
-        Process multiple views and return fused history features.
-
-        Args:
-            views: List of tensors, each of shape [B, T, N, Cin]
-
-        Returns:
-            Fused features of shape [B, N, C] for the primary view
-        """
-        num_views = len(views)
-        if num_views == 0:
-            raise ValueError("At least one view must be provided")
-
-        B, T, N, Cin = views[0].shape
-
-        # Process each view through input projection
-        view_features = []
-        for v_idx, view in enumerate(views):
-            x = self.inp(view)  # [B, T, N, C]
-
-            # Add view-specific embedding
-            view_emb = self.view_embeddings[v_idx]  # [1, C]
-            x = x + view_emb[None, None, :, :]  # Broadcast to [B, T, N, C]
-
-            # Reshape for temporal processing: [B*N, T, C]
-            x = x.reshape(B * N, T, -1)
-
-            # Add CLS token
-            cls = self.token.expand(B * N, 1, self.dim)
-            x = torch.cat([cls, x], dim=1)  # [B*N, T+1, C]
-
-            # Self-attention within this view
-            for block in self.blocks:
-                x = block(x)
-
-            # Extract CLS token as view summary: [B*N, C] -> [B, N, C]
-            view_summary = x[:, 0, :].reshape(B, N, -1)
-            view_features.append(view_summary)
-
-        # If only one view, return directly
-        if num_views == 1:
-            return view_features[0]
-
-        # Stack views for cross-attention: [B, num_views, N, C]
-        stacked = torch.stack(view_features, dim=1)
-
-        # Apply cross-view attention
-        for cross_layer in self.cross_view_layers:
-            stacked = cross_layer(stacked)
-
-        # Return primary view features (first view, enriched with cross-view info)
-        return stacked[:, 0, :, :]  # [B, N, C]
-
-
-class CrossViewAttentionBlock(nn.Module):
-    """Cross-attention block that allows views to attend to each other."""
-
-    def __init__(self, dim: int, num_heads: int, mlp_ratio: float = 2.0):
-        super().__init__()
-        self.norm1 = nn.LayerNorm(dim, eps=1e-6)
-        self.cross_attn = nn.MultiheadAttention(
-            embed_dim=dim,
-            num_heads=num_heads,
-            batch_first=True,
-        )
-        self.norm2 = nn.LayerNorm(dim, eps=1e-6)
-        self.ffn = MLP(dim, int(dim * mlp_ratio), dim)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
-            x: [B, num_views, N, C]
-        Returns:
-            [B, num_views, N, C]
-        """
-        B, V, N, C = x.shape
-
-        # Reshape to process each spatial position across all views
-        # [B, V, N, C] -> [B*N, V, C]
-        x_flat = x.permute(0, 2, 1, 3).reshape(B * N, V, C)
-
-        # Cross-attention: each view attends to all views
-        x_norm = self.norm1(x_flat)
-        attn_out, _ = self.cross_attn(x_norm, x_norm, x_norm, need_weights=False)
-        x_flat = x_flat + attn_out
-
-        # FFN
-        x_flat = x_flat + self.ffn(self.norm2(x_flat))
-
-        # Reshape back: [B*N, V, C] -> [B, V, N, C]
-        return x_flat.reshape(B, N, V, C).permute(0, 2, 1, 3)
-
-
-class CrossAttention(nn.Module):
-    def __init__(self, dim: int, num_heads: int):
-        super().__init__()
-        self.attn = nn.MultiheadAttention(
-            embed_dim=dim,
-            num_heads=num_heads,
-            batch_first=True,
-        )
-
-    def forward(
-            self,
-            x_q: torch.Tensor,
-            x_kv: torch.Tensor,
-            mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        # PyTorch MultiheadAttention expects mask where True means masked
-        # Convert our mask (True=allowed) to their format (True=masked)
-        attn_mask = None
-        if mask is not None:
-            attn_mask = ~mask.squeeze(0).squeeze(0)  # Remove batch and head dims
-
-        output, _ = self.attn(x_q, x_kv, x_kv, attn_mask=attn_mask, need_weights=False)
-        return output
+        half_dim = self.frequency_dim // 2
+        freqs = torch.exp(-math.log(10000.0) * torch.arange(half_dim, device=t.device) / half_dim)
+        args = t * freqs[None, :]
+        embed = torch.cat([torch.sin(args), torch.cos(args)], dim=-1)
+        return self.mlp(embed)
 
 
 class AdaLNModulator(nn.Module):
-    def __init__(self, dim: int):
-        super().__init__()
-        self.fc1 = nn.Linear(dim, dim)
-        self.fc2 = nn.Linear(dim, 6 * dim)
-        # Initialize fc2 weights to zero
-        nn.init.zeros_(self.fc2.weight)
-        nn.init.zeros_(self.fc2.bias)
+    """Adaptive LayerNorm modulation for attention and MLP."""
 
-    def forward(self, t: torch.Tensor):
-        h = F.silu(self.fc1(t))
-        h = self.fc2(h)
-        return torch.chunk(h, 6, dim=-1)
+    def __init__(self, hidden_size: int):
+        super().__init__()
+        self.linear = nn.Linear(hidden_size, 6 * hidden_size)
+        nn.init.zeros_(self.linear.weight)
+        nn.init.zeros_(self.linear.bias)
+
+    def forward(self, conditioning: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        out = self.linear(conditioning)
+        return out.chunk(6, dim=-1)
+
+
+class MLP(nn.Module):
+    """Standard MLP with GELU activation."""
+
+    def __init__(
+        self,
+        in_features: int,
+        hidden_features: int,
+        out_features: int,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        self.fc1 = nn.Linear(in_features, hidden_features)
+        self.act = nn.GELU()
+        self.fc2 = nn.Linear(hidden_features, out_features)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.fc1(x)
+        x = self.act(x)
+        x = self.dropout(x)
+        x = self.fc2(x)
+        x = self.dropout(x)
+        return x
+
+
+class CrossAttention(nn.Module):
+    """Cross-attention with Flash Attention support."""
+
+    def __init__(self, hidden_size: int, num_heads: int, dropout: float = 0.0):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = hidden_size // num_heads
+        self.scale = self.head_dim**-0.5
+
+        self.q_proj = nn.Linear(hidden_size, hidden_size)
+        self.k_proj = nn.Linear(hidden_size, hidden_size)
+        self.v_proj = nn.Linear(hidden_size, hidden_size)
+        self.out_proj = nn.Linear(hidden_size, hidden_size)
+        self.dropout_p = dropout
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        mask: Optional[torch.Tensor] = None,
+        attn_bias: Optional[torch.Tensor] = None,
+        is_causal: bool = False,
+    ) -> torch.Tensor:
+        b, n, d = q.shape
+        _, s, _ = kv.shape
+
+        q = self.q_proj(q).reshape(b, n, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(kv).reshape(b, s, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(kv).reshape(b, s, self.num_heads, self.head_dim).transpose(1, 2)
+
+        # Use efficient is_causal path when no mask or bias is provided
+        use_causal_flag = is_causal and attn_bias is None and mask is None
+
+        # Build attention mask for SDPA (additive format)
+        attn_mask = None
+        if not use_causal_flag and (attn_bias is not None or mask is not None or is_causal):
+            # Start with bias or zeros
+            if attn_bias is not None:
+                attn_mask = attn_bias
+            else:
+                attn_mask = q.new_zeros(b, self.num_heads, n, s)
+
+            # Apply boolean mask (True = attend, False = mask out)
+            if mask is not None:
+                attn_mask = attn_mask.masked_fill(~mask, float("-inf"))
+
+            # Apply causal pattern if needed (when we have bias but also need causality)
+            if is_causal and attn_bias is not None:
+                causal_mask = torch.triu(torch.ones(n, s, device=q.device, dtype=torch.bool), diagonal=1)
+                attn_mask = attn_mask.masked_fill(causal_mask, float("-inf"))
+
+        out = F.scaled_dot_product_attention(
+            q, k, v,
+            attn_mask=attn_mask,
+            dropout_p=self.dropout_p if self.training else 0.0,
+            is_causal=use_causal_flag,
+            scale=self.scale,
+        )
+        out = out.transpose(1, 2).reshape(b, n, d)
+        return self.out_proj(out)
+
+
+class SelfAttention(nn.Module):
+    """Self-attention wrapper."""
+
+    def __init__(self, hidden_size: int, num_heads: int, dropout: float = 0.0):
+        super().__init__()
+        self.attn = CrossAttention(hidden_size, num_heads, dropout)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        mask: Optional[torch.Tensor] = None,
+        attn_bias: Optional[torch.Tensor] = None,
+        is_causal: bool = False,
+    ) -> torch.Tensor:
+        return self.attn(x, x, mask=mask, attn_bias=attn_bias, is_causal=is_causal)
+
+
+class TransformerBlock(nn.Module):
+    """Standard transformer block for history/context fusion."""
+
+    def __init__(self, hidden_size: int, num_heads: int, mlp_ratio: float = 4.0):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(hidden_size)
+        self.attn = SelfAttention(hidden_size, num_heads)
+        self.norm2 = nn.LayerNorm(hidden_size)
+        self.mlp = MLP(hidden_size, int(hidden_size * mlp_ratio), hidden_size)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x))
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+
+# =============================================================================
+# Single-Stream DiT Block
+# =============================================================================
 
 
 class DiTBlock(nn.Module):
-    def __init__(self, hidden_size: int, num_heads: int):
+    """
+    Single-Stream Diffusion Transformer block.
+
+    Only predicts VAE latents. V-JEPA features are used as additional
+    conditioning context via cross-attention.
+
+    Features:
+    - Context cross-attention (to image history + state)
+    - V-JEPA cross-attention (conditioning from V-JEPA features)
+    - Factorized self-attention (spatial or temporal, with action bias)
+    - MLP with AdaLN modulation
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        dropout: float = 0.0,
+        use_action_bias: bool = True,
+    ):
         super().__init__()
-        self.norm1 = nn.LayerNorm(hidden_size, eps=1e-6)
-        self.norm3 = nn.LayerNorm(hidden_size, eps=1e-6)
-        self.self_attn = nn.MultiheadAttention(
-            embed_dim=hidden_size,
-            num_heads=num_heads,
-            batch_first=True,
-        )
-        self.cross = CrossAttention(hidden_size, num_heads)
-        self.mlp = MLP(hidden_size, int(hidden_size * 4.0), hidden_size)
-        self.mod = AdaLNModulator(hidden_size)
+        self.hidden_size = hidden_size
+        self.num_heads = num_heads
+        self.use_action_bias = use_action_bias
+
+        # Layer norms
+        self.norm_context = nn.LayerNorm(hidden_size, eps=1e-6)
+        self.norm_vjepa = nn.LayerNorm(hidden_size, eps=1e-6)
+        self.norm_attn = nn.LayerNorm(hidden_size, eps=1e-6)
+        self.norm_mlp = nn.LayerNorm(hidden_size, eps=1e-6)
+
+        # Context cross-attention (to image history + state)
+        self.context_attn = CrossAttention(hidden_size, num_heads, dropout)
+
+        # V-JEPA cross-attention (conditioning from V-JEPA features)
+        self.vjepa_cross_attn = CrossAttention(hidden_size, num_heads, dropout)
+
+        # Self-attention (single stream)
+        self.self_attn = SelfAttention(hidden_size, num_heads, dropout)
+
+        # MLP
+        mlp_hidden = int(hidden_size * 4.0)
+        self.mlp = MLP(hidden_size, mlp_hidden, hidden_size, dropout)
+
+        # AdaLN modulators (single set for VAE stream only)
+        self.mod_context = AdaLNModulator(hidden_size)
+        self.mod_vjepa = AdaLNModulator(hidden_size)
+        self.mod_attn = AdaLNModulator(hidden_size)
+
+        # Action bias projection for temporal attention
+        if use_action_bias:
+            self.action_to_bias = nn.Sequential(
+                nn.Linear(hidden_size, hidden_size),
+                nn.GELU(),
+                nn.Linear(hidden_size, num_heads),
+            )
+            nn.init.zeros_(self.action_to_bias[-1].weight)
+            nn.init.zeros_(self.action_to_bias[-1].bias)
+
+    def _get_conditioning(
+        self,
+        t_embedding: torch.Tensor,
+        actions: Optional[torch.Tensor],
+        block_type: str,
+        b: int,
+        t: int,
+        c: int,
+        n: int,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Prepare conditioning tensors."""
+        if block_type == "spatial":
+            cond = t_embedding.repeat_interleave(t, dim=0)
+            actions_seq = None
+            if actions is not None:
+                cond = cond + actions.reshape(b * t, n)
+        else:
+            cond = t_embedding.repeat_interleave(c, dim=0)
+            actions_seq = None
+            if actions is not None:
+                actions_seq = actions[:, None, :, :].expand(b, c, t, n).reshape(b * c, t, n)
+                cond = cond + actions_seq.mean(dim=1)
+        return cond, actions_seq
+
+    def _compute_action_attention_bias(
+        self,
+        actions_seq: torch.Tensor,
+        seq_len: int,
+    ) -> torch.Tensor:
+        """Compute attention bias from per-timestep actions for temporal attention."""
+        action_bias = self.action_to_bias(actions_seq)
+        bias = action_bias.permute(0, 2, 1).unsqueeze(2)
+        return bias.expand(-1, -1, seq_len, -1)
+
+    def _reshape_for_attention(
+        self,
+        x: torch.Tensor,
+        block_type: str,
+    ) -> tuple[torch.Tensor, tuple]:
+        b, t, c, n = x.shape
+        if block_type == "spatial":
+            x = x.reshape(b * t, c, n)
+            shape_info = (b, t, c, n, "spatial")
+        else:
+            x = x.permute(0, 2, 1, 3).reshape(b * c, t, n)
+            shape_info = (b, t, c, n, "temporal")
+        return x, shape_info
+
+    def _restore_shape(
+        self,
+        x: torch.Tensor,
+        shape_info: tuple,
+    ) -> torch.Tensor:
+        b, t, c, n, block_type = shape_info
+        if block_type == "spatial":
+            x = x.reshape(b, t, c, n)
+        else:
+            x = x.reshape(b, c, t, n).permute(0, 2, 1, 3)
+        return x
 
     def forward(
-            self,
-            x: torch.Tensor,
-            t_fea: torch.Tensor,
-            context_fea: torch.Tensor,
-            shape: Tuple[int, int, int, int],
-            block_type: str,
-            context_mask: Optional[torch.Tensor] = None,
+        self,
+        x: torch.Tensor,
+        t_embedding: torch.Tensor,
+        image_context: torch.Tensor,
+        vjepa_context: torch.Tensor,
+        block_type: str,
+        state: Optional[torch.Tensor] = None,
+        actions: Optional[torch.Tensor] = None,
+        context_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        B, T, N, _ = shape
+        """
+        Forward pass for single-stream DiTBlock.
 
-        # 1. Cross-Attention: Attend to History AND Actions
-        x_flat = x.reshape(B, T * N, -1)
-        x_res = self.cross(x_flat, context_fea, mask=context_mask)
-        x = x + x_res.reshape(B, T, N, -1)
+        Args:
+            x: VAE latents [B, T, C, N] (C=spatial patches, N=hidden_size)
+            t_embedding: Timestep embedding [B, hidden_size]
+            image_context: Image history context [B, T_hist*N, hidden_size]
+            vjepa_context: V-JEPA context for conditioning [B, T_hist*N, hidden_size]
+            block_type: "spatial" or "temporal"
+            state: Optional state tokens [B, S, hidden_size]
+            actions: Optional action tokens [B, T, hidden_size]
+            context_mask: Optional attention mask
 
-        # 2. Factorized Self-Attention (Spatial or Temporal)
-        if block_type == "spatial":
-            # Reshape to (Batch * Time, N_patches, Dim)
-            x_bt = x.reshape(B * T, N, -1)
+        Returns:
+            x: Updated VAE latents [B, T, C, N]
+        """
+        assert block_type in ["spatial", "temporal"]
 
-            # Repeat time embedding for every frame
-            t_bt = t_fea.repeat_interleave(T, dim=0)  # [B*T, C]
+        b, t, c, n = x.shape
 
-            s_msa, sc_msa, g_msa, s_mlp, sc_mlp, g_mlp = self.mod(t_bt)
+        # Build full context (state + image history)
+        context = torch.cat([state, image_context], dim=1) if state is not None else image_context
 
-            # Modulate and apply self-attention
-            x_tmp = modulate(self.norm1(x_bt), s_msa, sc_msa)
-            y, _ = self.self_attn(x_tmp, x_tmp, x_tmp, need_weights=False)
+        # 1. Context cross-attention (modulated)
+        s_ctx, sc_ctx, g_ctx, _, _, _ = self.mod_context(t_embedding)
+        x_flat = x.reshape(b, t * c, n)
+        x_normed = self.norm_context(x_flat)
+        x_normed = x_normed * (1.0 + sc_ctx[:, None, :]) + s_ctx[:, None, :]
+        y_ctx = self.context_attn(x_normed, context, mask=context_mask)
+        x_flat = x_flat + (1.0 + g_ctx[:, None, :]) * y_ctx
+        x = x_flat.reshape(b, t, c, n)
 
-            x_bt = x_bt + (1.0 + g_msa[:, None, :]) * y
-            x_bt = x_bt + (1.0 + g_mlp[:, None, :]) * self.mlp(
-                modulate(self.norm3(x_bt), s_mlp, sc_mlp)
-            )
+        # 2. V-JEPA cross-attention (modulated conditioning)
+        s_vj, sc_vj, g_vj, _, _, _ = self.mod_vjepa(t_embedding)
+        x_flat = x.reshape(b, t * c, n)
+        x_normed = self.norm_vjepa(x_flat)
+        x_normed = x_normed * (1.0 + sc_vj[:, None, :]) + s_vj[:, None, :]
+        y_vjepa = self.vjepa_cross_attn(x_normed, vjepa_context)
+        x_flat = x_flat + (1.0 + g_vj[:, None, :]) * y_vjepa
+        x = x_flat.reshape(b, t, c, n)
 
-            # Reshape back: (B*T, N, C) -> (B, T, N, C)
-            x = x_bt.reshape(B, T, N, -1)
+        # 3. Prepare conditioning for self-attention
+        cond, actions_seq = self._get_conditioning(t_embedding, actions, block_type, b, t, c, n)
 
-        elif block_type == "temporal":
-            # Reshape to (Batch * N_patches, Time, Dim)
-            x_bn = x.permute(0, 2, 1, 3).reshape(B * N, T, -1)
+        # 4. Compute action attention bias for temporal blocks
+        attn_bias = None
+        if block_type == "temporal" and actions_seq is not None and self.use_action_bias:
+            attn_bias = self._compute_action_attention_bias(actions_seq, t)
 
-            # Repeat time embedding for every spatial token
-            t_bn = t_fea.repeat_interleave(N, dim=0)  # [B*N, C]
+        # 5. Reshape for factorized attention
+        x, shape_info = self._reshape_for_attention(x, block_type)
 
-            s_msa, sc_msa, g_msa, s_mlp, sc_mlp, g_mlp = self.mod(t_bn)
+        # 6. Self-attention with AdaLN modulation (use is_causal for temporal attention)
+        is_causal = block_type == "temporal"
+        s_attn, sc_attn, g_attn, s_mlp, sc_mlp, g_mlp = self.mod_attn(cond)
+        x_normed = modulate(self.norm_attn(x), s_attn, sc_attn)
+        y_attn = self.self_attn(x_normed, attn_bias=attn_bias, is_causal=is_causal)
+        x = x + (1.0 + g_attn[:, None, :]) * y_attn
 
-            # Modulate and apply self-attention
-            x_tmp = modulate(self.norm1(x_bn), s_msa, sc_msa)
-            y, _ = self.self_attn(x_tmp, x_tmp, x_tmp, need_weights=False)
+        # 8. MLP with AdaLN modulation
+        x = x + (1.0 + g_mlp[:, None, :]) * self.mlp(modulate(self.norm_mlp(x), s_mlp, sc_mlp))
 
-            x_bn = x_bn + (1.0 + g_msa[:, None, :]) * y
-            x_bn = x_bn + (1.0 + g_mlp[:, None, :]) * self.mlp(
-                modulate(self.norm3(x_bn), s_mlp, sc_mlp)
-            )
-
-            # Reshape back: (B*N, T, C) -> (B, T, N, C)
-            x = x_bn.reshape(B, N, T, -1).permute(0, 2, 1, 3)
+        # 9. Restore shape
+        x = self._restore_shape(x, shape_info)
 
         return x
 
 
-# -----------------------------------------------------------------------------
-# Main Diffusion Transformer
-# -----------------------------------------------------------------------------
+# =============================================================================
+# Single-Stream Diffusion Transformer
+# =============================================================================
 
 
 class DiffusionTransformer(nn.Module):
-    """DiT that can handle optional action conditioning."""
+    """
+    Single-Stream Diffusion Transformer for VAE latent prediction.
 
-    def __init__(self, in_channel: int, hidden_size: int, num_heads: int, n_layers: int):
+    Only predicts VAE latents. V-JEPA features are used as conditioning
+    context only (via cross-attention in each DiTBlock).
+
+    Args:
+        image_channels: Number of channels in image latents (SD-VAE typically 4)
+        vjepa_channels: Number of channels in V-JEPA features (e.g., 1024)
+        hidden_size: Hidden dimension for transformer
+        num_heads: Number of attention heads
+        n_layers: Number of transformer blocks
+        dropout: Dropout rate
+        use_action_bias: Use action bias in temporal attention
+        history_fusion_layers: Number of layers for history fusion
+    """
+
+    def __init__(
+        self,
+        image_channels: int,
+        vjepa_channels: int,
+        hidden_size: int,
+        num_heads: int,
+        n_layers: int,
+        dropout: float = 0.0,
+        use_action_bias: bool = True,
+        history_fusion_layers: int = 2,
+    ):
         super().__init__()
         self.hidden_size = hidden_size
-        self.x_embedder = nn.Linear(in_channel, hidden_size)
+        self.n_layers = n_layers
+
+        # Timestep embedding
         self.time_encoder = TimestepEmbedder(hidden_size)
 
-        self.blocks = nn.ModuleList([
-            DiTBlock(hidden_size, num_heads)
-            for _ in range(n_layers)
-        ])
+        # Input projection for VAE latents
+        self.image_encoder = nn.Linear(image_channels, hidden_size)
 
+        # V-JEPA encoder and context fusion
+        self.vjepa_encoder = nn.Linear(vjepa_channels, hidden_size)
+        self.vjepa_context_fusion = nn.ModuleList(
+            [TransformerBlock(hidden_size, num_heads, mlp_ratio=2.0) for _ in range(history_fusion_layers)]
+        )
+
+        # Image history fusion transformer
+        self.image_history_fusion = nn.ModuleList(
+            [TransformerBlock(hidden_size, num_heads, mlp_ratio=2.0) for _ in range(history_fusion_layers)]
+        )
+
+        # DiT blocks with alternating spatial/temporal attention
+        self.blocks = nn.ModuleList(
+            [
+                DiTBlock(
+                    hidden_size=hidden_size,
+                    num_heads=num_heads,
+                    dropout=dropout,
+                    use_action_bias=use_action_bias,
+                )
+                for _ in range(n_layers)
+            ]
+        )
+
+        # Output projection (zero-initialized for stable training)
         self.final_norm = nn.LayerNorm(hidden_size)
-        self.final_linear = nn.Linear(hidden_size, in_channel)
-        # Initialize final linear to zero
+        self.final_linear = nn.Linear(hidden_size, image_channels)
         nn.init.zeros_(self.final_linear.weight)
         nn.init.zeros_(self.final_linear.bias)
 
+    def encode_image_history(self, image_history: torch.Tensor) -> torch.Tensor:
+        """Encode image history features."""
+        b, t, n, _ = image_history.shape
+        image_hist = self.image_encoder(image_history)
+
+        # Flatten and fuse
+        img_hist_flat = image_hist.reshape(b, t * n, -1)
+        for fusion_block in self.image_history_fusion:
+            if self.training:
+                img_hist_flat = checkpoint(fusion_block, img_hist_flat, use_reentrant=False)
+            else:
+                img_hist_flat = fusion_block(img_hist_flat)
+
+        return img_hist_flat
+
+    def encode_vjepa_context(self, video_history: torch.Tensor) -> torch.Tensor:
+        """Encode V-JEPA history as conditioning context."""
+        b, t, n, _ = video_history.shape
+        vjepa_hist = self.vjepa_encoder(video_history)
+
+        # Flatten and fuse
+        vjepa_flat = vjepa_hist.reshape(b, t * n, -1)
+        for fusion_block in self.vjepa_context_fusion:
+            if self.training:
+                vjepa_flat = checkpoint(fusion_block, vjepa_flat, use_reentrant=False)
+            else:
+                vjepa_flat = fusion_block(vjepa_flat)
+
+        return vjepa_flat
+
     def forward(
-            self,
-            x_noisy: torch.Tensor,
-            history_features: torch.Tensor,
-            timestep: torch.Tensor,
-            action_tokens: Optional[torch.Tensor] = None,
-            state_tokens: Optional[torch.Tensor] = None,
+        self,
+        x_image_noisy: torch.Tensor,
+        image_history: torch.Tensor,
+        video_history: torch.Tensor,
+        timestep: torch.Tensor,
+        action_tokens: Optional[torch.Tensor] = None,
+        state_tokens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        B, T, N, C = x_noisy.shape
+        """
+        Forward pass.
 
-        # Embed noisy input
-        x = self.x_embedder(x_noisy)
-        x = x.reshape(B, T * N, self.hidden_size)
-        pos = get_2d_sincos_pos_embed(self.hidden_size, (T, N), x.device)
+        Args:
+            x_image_noisy: Noisy VAE latents [B, T, N, C_img]
+            image_history: History VAE latents [B, T_hist, N, C_img]
+            video_history: History V-JEPA features [B, T_hist, N, C_vid] (conditioning only)
+            timestep: Diffusion timestep [B]
+            action_tokens: Optional action conditioning [B, T, hidden_size]
+            state_tokens: Optional state conditioning [B, S, hidden_size]
+
+        Returns:
+            pred_velocity: Predicted velocity for VAE latents [B, T, N, C_img]
+        """
+        # Encode noisy input
+        x = self.image_encoder(x_image_noisy)
+
+        # Add positional embeddings
+        b, t, n, _ = x.shape
+        pos = get_2d_sincos_pos_embed(self.hidden_size, (t, n), x.device)
         x = x + pos
-        x = x.reshape(B, T, N, self.hidden_size)
 
-        # Time embedding
-        t_fea = self.time_encoder(torch.log(timestep + 1e-8))
+        # Encode timestep
+        t_embedding = self.time_encoder(torch.log(timestep + 1e-8))
 
-        # Build context: [state (optional) | history | actions (optional)]
-        # State token comes first as it represents initial conditions
-        context_parts = []
+        # Encode history contexts
+        image_context = self.encode_image_history(image_history)
+        vjepa_context = self.encode_vjepa_context(video_history)
 
-        # Add state tokens first (always visible, provides grounding)
-        num_state = 0
-        if state_tokens is not None:
-            context_parts.append(state_tokens)
-            num_state = state_tokens.shape[1]
-
-        # Add history features
-        context_parts.append(history_features)
-        num_history = history_features.shape[1]
-
-        # Add action tokens with causal masking
-        if action_tokens is not None:
-            context_parts.append(action_tokens)
-            # Use mask with spatial dimension handling
-            # State + history tokens are always visible, actions are causally masked
-            ctx_mask = make_block_causal_mask_with_spatial(
-                T, N, num_state + num_history, x.device
-            )
-        else:
-            ctx_mask = None
-
-        context_fea = torch.cat(context_parts, dim=1)
-
-        # Transformer blocks
+        # Process through DiT blocks
         for i, block in enumerate(self.blocks):
-            mode = "spatial" if i % 2 == 0 else "temporal"
-            x = block(
-                x,
-                t_fea=t_fea,
-                context_fea=context_fea,
-                shape=(B, T, N, C),
-                block_type=mode,
-                context_mask=ctx_mask,
-            )
+            block_type = "spatial" if i % 2 == 0 else "temporal"
 
+            if self.training:
+                x = checkpoint(
+                    self._block_forward,
+                    block,
+                    x,
+                    t_embedding,
+                    image_context,
+                    vjepa_context,
+                    state_tokens,
+                    action_tokens,
+                    block_type,
+                    use_reentrant=False,
+                )
+            else:
+                x = block(
+                    x=x,
+                    t_embedding=t_embedding,
+                    image_context=image_context,
+                    vjepa_context=vjepa_context,
+                    state=state_tokens,
+                    actions=action_tokens,
+                    block_type=block_type,
+                )
+
+        # Output projection
         x = self.final_norm(x)
-        return self.final_linear(x)
+        x = self.final_linear(x)
+
+        return x
+
+    @staticmethod
+    def _block_forward(
+        block: DiTBlock,
+        x: torch.Tensor,
+        t_embedding: torch.Tensor,
+        image_context: torch.Tensor,
+        vjepa_context: torch.Tensor,
+        state: Optional[torch.Tensor],
+        actions: Optional[torch.Tensor],
+        block_type: str,
+    ) -> torch.Tensor:
+        """Static method for checkpointing."""
+        return block(
+            x=x,
+            t_embedding=t_embedding,
+            image_context=image_context,
+            vjepa_context=vjepa_context,
+            state=state,
+            actions=actions,
+            block_type=block_type,
+        )

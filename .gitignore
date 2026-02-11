@@ -17,3 +17,6 @@ build/
 checkpoints/
 
 .idea/
+
+exp
+samples

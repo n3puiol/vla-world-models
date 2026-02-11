@@ -1,9 +1,12 @@
-from .predictor import Predictor, PredictorConfig
-from .dit import DiffusionTransformer, MultiViewVideoTransformer
+from .config import PredictorConfig
+from .dit import DiffusionTransformer
+from .encoder import ImageEncoder, VideoEncoder
+from .predictor import Predictor
 
 __all__ = [
-    "Predictor",
     "PredictorConfig",
     "DiffusionTransformer",
-    "MultiViewVideoTransformer",
+    "ImageEncoder",
+    "VideoEncoder",
+    "Predictor",
 ]

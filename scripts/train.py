@@ -1,3 +1,4 @@
+import io
 import logging
 from pathlib import Path
 from typing import Dict, Optional
@@ -14,8 +15,12 @@ from torch.amp import autocast, GradScaler
 import wandb
 from tqdm import tqdm
 
-from models.predictor import Predictor, PredictorConfig
+from models.predictor import Predictor
+from models import PredictorConfig
 from data import create_data_loader, DataLoaderConfig, LeRobotDataConfig
+
+# Enable cuDNN benchmark for faster training with consistent input sizes
+torch.backends.cudnn.benchmark = True
 
 
 def init_logging():
@@ -62,9 +67,12 @@ class TrainingConfig:
     weight_decay: float = 0.01
     gradient_clip: float = 1.0
     use_amp: bool = True  # Automatic mixed precision
+    amp_dtype: str = "bfloat16"  # "bfloat16" (recommended) or "float16"
+    gradient_accumulation_steps: int = 1  # Accumulate gradients for larger effective batch
+    use_compile: bool = True  # Use torch.compile() for faster training
 
-    # EMA config
-    ema_decay: Optional[float] = 0.999
+    # EMA config (disabled by default to save VRAM)
+    ema_decay: Optional[float] = None
 
     # Logging and checkpointing
     log_interval: int = 100
@@ -134,14 +142,17 @@ class EMA:
 
 
 class Trainer:
-    """Trainer for Pi0 Predictor."""
-
     def __init__(self, config: TrainingConfig):
         self.config = config
         self.device = torch.device(config.device)
 
         # Initialize model
         self.model = Predictor(config.model_config).to(self.device)
+
+        # Compile model for faster training (PyTorch 2.0+)
+        if config.use_compile and torch.cuda.is_available():
+            logging.info("Compiling model with torch.compile()...")
+            self.model = torch.compile(self.model, mode="reduce-overhead")
 
         # Initialize optimizer
         trainable_params = self.model.get_trainable_parameters()
@@ -171,6 +182,7 @@ class Trainer:
 
         # Initialize gradient scaler for mixed precision
         self.scaler = GradScaler() if config.use_amp else None
+        self.amp_dtype = torch.bfloat16 if config.amp_dtype == "bfloat16" else torch.float16
 
         # Training state
         self.step = 0
@@ -219,7 +231,17 @@ class Trainer:
 
         # Save checkpoint
         checkpoint_path = self.checkpoint_dir / f"checkpoint_{step}.pt"
-        torch.save(checkpoint, checkpoint_path)
+
+        # Use PyTorch's buffer protocol to avoid direct file handle issues
+        buffer = io.BytesIO()
+        torch.save(checkpoint, buffer)
+        # torch.save(checkpoint, checkpoint_path)
+        buffer.seek(0)
+
+        # Write in chunks to avoid "file write failed"
+        with open(checkpoint_path, 'wb') as f:
+            f.write(buffer.getvalue())
+
         logging.info(f"Saved checkpoint to {checkpoint_path}" + (f" (new best: {loss:.4f})" if is_best else ""))
 
         # Create latest checkpoint as symlink instead of duplicate save
@@ -274,9 +296,18 @@ class Trainer:
             observation: Dict[str, torch.Tensor],
             actions: torch.Tensor = None,
             state: torch.Tensor = None,
+            is_accumulating: bool = False,
     ) -> Dict[str, float]:
-        """Single training step."""
+        """Single training step with gradient accumulation support.
+
+        Args:
+            observation: Input observations
+            actions: Action tensor
+            state: State tensor
+            is_accumulating: If True, accumulate gradients without stepping optimizer
+        """
         self.model.train()
+        accum_steps = self.config.gradient_accumulation_steps
 
         # Apply warmup
         if self.step < self.config.warmup_steps:
@@ -286,57 +317,66 @@ class Trainer:
 
         # Forward pass with mixed precision
         if self.config.use_amp:
-            with autocast(device_type=self.config.device):
-                loss = self.model.compute_loss(observation, actions, state=state)
+            with autocast(device_type=self.config.device, dtype=self.amp_dtype):
+                loss_dict = self.model.compute_loss(observation, actions, state=state)
         else:
-            loss = self.model.compute_loss(observation, actions, state=state)
+            loss_dict = self.model.compute_loss(observation, actions, state=state)
 
-        # Backward pass
-        self.optimizer.zero_grad()
+        # Extract total loss and scale for gradient accumulation
+        loss = loss_dict["loss"] / accum_steps
+
+        # Backward pass (accumulate gradients)
         if self.scaler is not None:
             self.scaler.scale(loss).backward()
-            if self.config.gradient_clip > 0:
-                self.scaler.unscale_(self.optimizer)
-                torch.nn.utils.clip_grad_norm_(
-                    self.model.get_trainable_parameters(),
-                    self.config.gradient_clip
-                )
-            self.scaler.step(self.optimizer)
-            self.scaler.update()
         else:
             loss.backward()
-            if self.config.gradient_clip > 0:
-                torch.nn.utils.clip_grad_norm_(
-                    self.model.get_trainable_parameters(),
-                    self.config.gradient_clip
-                )
-            self.optimizer.step()
 
-        # Update EMA
-        if self.ema is not None:
-            self.ema.update()
-
-        # Update scheduler
-        if self.scheduler is not None and self.step >= self.config.warmup_steps:
-            self.scheduler.step()
-
-        # Compute metrics
         metrics = {
-            'loss': loss.item(),
+            'loss': loss_dict["loss"].item(),  # Log unscaled loss
             'lr': self.get_lr(),
         }
 
-        # Compute gradient norm and parameter norm
-        grad_norm = 0.0
-        param_norm = 0.0
-        for p in self.model.get_trainable_parameters():
-            param_norm += p.data.norm(2).item() ** 2
-            if p.grad is not None:
-                grad_norm += p.grad.data.norm(2).item() ** 2
-        metrics['grad_norm'] = grad_norm ** 0.5
-        metrics['param_norm'] = param_norm ** 0.5
+        # Only step optimizer when not accumulating (end of accumulation cycle)
+        if not is_accumulating:
+            if self.scaler is not None:
+                if self.config.gradient_clip > 0:
+                    self.scaler.unscale_(self.optimizer)
+                    torch.nn.utils.clip_grad_norm_(
+                        self.model.get_trainable_parameters(),
+                        self.config.gradient_clip
+                    )
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                if self.config.gradient_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(
+                        self.model.get_trainable_parameters(),
+                        self.config.gradient_clip
+                    )
+                self.optimizer.step()
 
-        self.step += 1
+            # Zero gradients after optimizer step
+            self.optimizer.zero_grad()
+
+            # Update EMA
+            if self.ema is not None:
+                self.ema.update()
+
+            # Update scheduler
+            if self.scheduler is not None and self.step >= self.config.warmup_steps:
+                self.scheduler.step()
+
+            # Compute gradient norm and parameter norm (only when stepping)
+            grad_norm = 0.0
+            param_norm = 0.0
+            for p in self.model.get_trainable_parameters():
+                param_norm += p.data.norm(2).item() ** 2
+                if p.grad is not None:
+                    grad_norm += p.grad.data.norm(2).item() ** 2
+            metrics['grad_norm'] = grad_norm ** 0.5
+            metrics['param_norm'] = param_norm ** 0.5
+
+            self.step += 1
 
         return metrics
 
@@ -345,6 +385,7 @@ class Trainer:
             self,
             observation: Dict[str, torch.Tensor],
             actions: torch.Tensor,
+            state: torch.Tensor,
             step: int,
     ) -> None:
         """Log predicted future images to wandb."""
@@ -354,6 +395,7 @@ class Trainer:
         predicted_images = self.model.predict_future(
             observation,
             actions,
+            state=state,
             decode_to_images=True,
         )
 
@@ -364,6 +406,7 @@ class Trainer:
 
         # Log predicted future frames from first example (concatenated horizontally)
         horizon_frames = predicted_images[0]  # (horizon, H, W, C)
+        
         # Convert from [-1, 1] to [0, 255] uint8
         horizon_frames = ((horizon_frames + 1) * 127.5).clip(0, 255).astype(np.uint8)
         concat_frames = np.concatenate(
@@ -376,14 +419,14 @@ class Trainer:
         # Log input camera views from first example
         input_views = []
         for view_name, view_tensor in observation.items():
-            # view_tensor is [B*T, H, W, C], take first frame
-            view_img = view_tensor[0].cpu().numpy()
-            # Convert from [-1, 1] to [0, 255] uint8
-            view_img = ((view_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
-            input_views.append(view_img)
+            for view in view_tensor[0][len(horizon_frames):]:
+                view_img = view.cpu().numpy()
+                # Convert from [-1, 1] to [0, 255] uint8
+                view_img = ((view_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
+                input_views.append(view_img)
         concat_input = np.concatenate(input_views, axis=1)
         images_to_log.append(
-            wandb.Image(concat_input, caption=f"Step {step}: Input camera views")
+            wandb.Image(concat_input, caption=f"Step {step}: Ground Truth")
         )
 
         wandb.log({"predicted_future_images": images_to_log}, step=step)
@@ -448,7 +491,13 @@ class Trainer:
             desc="Training",
         )
 
+        accum_steps = self.config.gradient_accumulation_steps
         accumulated_metrics = {}
+        accum_count = 0  # Track position in accumulation cycle
+
+        # Zero gradients at start
+        self.optimizer.zero_grad()
+
         while self.step < self.config.num_train_steps:
             for batch in train_loader:
                 # Move batch to device
@@ -456,8 +505,13 @@ class Trainer:
                 actions = batch["actions"].to(self.device) if batch["actions"] is not None else None
                 state = batch["state"].to(self.device) if batch["state"] is not None else None
 
+                accum_count += 1
+                is_accumulating = accum_count < accum_steps
+
                 # Training step
-                metrics = self.train_step(observation, actions=actions, state=state)
+                metrics = self.train_step(
+                    observation, actions=actions, state=state, is_accumulating=is_accumulating
+                )
 
                 # Accumulate metrics
                 for k, v in metrics.items():
@@ -465,30 +519,34 @@ class Trainer:
                         accumulated_metrics[k] = []
                     accumulated_metrics[k].append(v)
 
-                # Logging
-                if self.step % self.config.log_interval == 0:
-                    avg_metrics = {
-                        k: sum(v) / len(v) for k, v in accumulated_metrics.items()
-                    }
-                    log_str = ", ".join(f"{k}={v:.4f}" for k, v in avg_metrics.items())
-                    pbar.write(f"Step {self.step}: {log_str}")
+                # Reset accumulation counter after optimizer step
+                if not is_accumulating:
+                    accum_count = 0
 
-                    if self.config.wandb_enabled:
-                        wandb.log(avg_metrics, step=self.step)
+                    # Logging (only on optimizer steps)
+                    if self.step % self.config.log_interval == 0:
+                        avg_metrics = {
+                            k: sum(v) / len(v) for k, v in accumulated_metrics.items()
+                        }
+                        log_str = ", ".join(f"{k}={v:.4f}" for k, v in avg_metrics.items())
+                        pbar.write(f"Step {self.step}: {log_str}")
 
-                    accumulated_metrics = {}
+                        if self.config.wandb_enabled:
+                            wandb.log(avg_metrics, step=self.step)
 
-                # Checkpointing
-                if self.step % self.config.save_interval == 0 and self.step > 0:
-                    avg_loss = sum(accumulated_metrics.get('loss', [metrics['loss']])) / max(len(accumulated_metrics.get('loss', [1])), 1)
-                    self.save_checkpoint(self.step, loss=avg_loss)
+                        accumulated_metrics = {}
 
-                # Log predicted future images
-                if self.config.wandb_enabled and self.step % self.config.eval_interval == 0 and self.step > 0:
-                    self._log_predictions(observation, actions, self.step)
+                    # Checkpointing
+                    if self.step % self.config.save_interval == 0 and self.step > 0:
+                        avg_loss = sum(accumulated_metrics.get('loss', [metrics['loss']])) / max(len(accumulated_metrics.get('loss', [1])), 1)
+                        self.save_checkpoint(self.step, loss=avg_loss)
 
-                # Update progress bar
-                pbar.update(1)
+                    # Log predicted future images
+                    if self.config.wandb_enabled and self.step % self.config.eval_interval == 0 and self.step > 0:
+                        self._log_predictions(observation, actions, state, self.step)
+
+                    # Update progress bar (only on optimizer steps)
+                    pbar.update(1)
 
                 if self.step >= self.config.num_train_steps:
                     break
@@ -509,10 +567,8 @@ def main(cfg: DictConfig) -> None:
     # Log the config
     logging.info(f"Configuration:\n{OmegaConf.to_yaml(cfg)}")
 
-    # Extract horizon settings
-    history_len = cfg.history_len
-    future_len = cfg.future_len
-    action_horizon = history_len + future_len
+    horizon = cfg.horizon
+    horizon_skip = cfg.horizon_skip
 
     # Create data configurations from hydra config (supports multiple datasets)
     data_configs = []
@@ -530,16 +586,17 @@ def main(cfg: DictConfig) -> None:
 
     # Create model config from hydra config
     model_config = PredictorConfig(
-        in_channel=cfg.model.in_channel,
+        image_channels=cfg.model.get("image_channels", 4),
+        video_channels=cfg.model.get("video_channels", 1024),
         hidden_size=cfg.model.hidden_size,
         num_heads=cfg.model.num_heads,
         num_layers=cfg.model.num_layers,
-        horizon=future_len,
-        history_len=history_len,
+        horizon=horizon,
+        horizon_skip=horizon_skip,
         num_denoise_steps=cfg.model.num_denoise_steps,
         vae_repo=cfg.model.vae_repo,
         vjepa_repo=cfg.model.vjepa_repo,
-        state_dim=cfg.model.get('state_dim', 8),  # Robot state dimension
+        state_dim=cfg.model.get("state_dim", 8),  # Robot state dimension
     )
 
     # Create training config from hydra config
@@ -553,7 +610,8 @@ def main(cfg: DictConfig) -> None:
         weight_decay=cfg.training.weight_decay,
         gradient_clip=cfg.training.gradient_clip,
         use_amp=cfg.training.use_amp,
-        ema_decay=cfg.training.ema_decay,
+        amp_dtype=cfg.training.get('amp_dtype', 'bfloat16'),
+        ema_decay=cfg.training.get('ema_decay', None),
         log_interval=cfg.training.log_interval,
         save_interval=cfg.training.save_interval,
         eval_interval=cfg.training.eval_interval,
@@ -573,6 +631,8 @@ def main(cfg: DictConfig) -> None:
         min_lr=cfg.training.min_lr,
         device=device,
         num_workers=cfg.training.num_workers,
+        gradient_accumulation_steps=cfg.training.get('gradient_accumulation_steps', 1),
+        use_compile=cfg.training.get('use_compile', True),
     )
 
     # DataLoader configuration
@@ -585,7 +645,7 @@ def main(cfg: DictConfig) -> None:
     )
 
     # Create data loader (supports multiple datasets via ConcatDataset)
-    train_loader = create_data_loader(data_configs, loader_config, action_horizon)
+    train_loader = create_data_loader(data_configs, loader_config, horizon, horizon_skip)
     logging.info(f"Created data loader with {len(train_loader.dataset)} samples from {len(data_configs)} dataset(s)")
 
     # Create trainer

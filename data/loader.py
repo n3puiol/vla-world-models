@@ -15,6 +15,8 @@ class DataLoaderConfig:
     shuffle: bool = True
     pin_memory: bool = True
     drop_last: bool = True
+    persistent_workers: bool = True  # Keep workers alive between epochs
+    prefetch_factor: int = 4  # Prefetch more batches per worker
 
 
 class LeRobotTransformed(torch.utils.data.Dataset):
@@ -33,18 +35,18 @@ class LeRobotTransformed(torch.utils.data.Dataset):
             raise RuntimeError(f"Error processing index {index} in dataset {self.data_config.repo_id}.") from e
 
 
-def create_lerobot_dataset(data_config: LeRobotDataConfig, action_horizon: int) -> torch.utils.data.Dataset:
+def create_lerobot_dataset(data_config: LeRobotDataConfig, horizon: int, horizon_skip: int) -> torch.utils.data.Dataset:
     dataset_meta = LeRobotDatasetMetadata(data_config.repo_id)
     transforms_config = ImageTransformsConfig(
         enable=True,
         max_num_transforms=3,
         random_order=True,
     )
-    horizon = range(action_horizon)
     image_transforms = ImageTransforms(transforms_config)
+
     delta_timestamps = {
-        key: [t / dataset_meta.fps for t in horizon]
-        for key in data_config.sequence_keys
+        data_config.action_key: [t / dataset_meta.fps for t in range(0, horizon, horizon_skip)],
+        data_config.image_key: [t / dataset_meta.fps for t in range(-horizon, horizon, horizon_skip)],
     }
     dataset = LeRobotDataset(
         data_config.repo_id,
@@ -67,11 +69,7 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
         - 'actions': Action tensor [B, T, action_dim]
         - 'state': State tensor [B, state_dim]
     """
-    # Stack images: [B, T, H, W, C] then flatten to [B*T, H, W, C]
     images = torch.stack([obs.image for obs in batch], dim=0)  # [B, T, H, W, C]
-
-    b, t = images.shape[:2]
-    images_flat = images.reshape(b * t, *images.shape[2:])  # [B*T, H, W, C]
 
     actions, state = None, None
 
@@ -85,7 +83,7 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
 
     return {
         "observation": {
-            "image": images_flat,
+            "image": images,
         },
         "actions": actions,
         "state": state,
@@ -95,7 +93,8 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
 def create_data_loader(
         data_configs: list[LeRobotDataConfig],
         loader_config: DataLoaderConfig,
-        action_horizon: int,
+        horizon: int,
+        horizon_skip: int,
 ) -> torch.utils.data.DataLoader:
     """
     Create a DataLoader for the LeRobot dataset.
@@ -103,16 +102,21 @@ def create_data_loader(
     Args:
         data_configs: List of configurations for the datasets
         loader_config: Configuration for the DataLoader
-        action_horizon: Number of timesteps in action horizon
+        horizon: Number of timesteps in horizon
+        horizon_skip: Number of timesteps to skip in horizon
 
     Returns:
         DataLoader ready for training
     """
     datasets = []
     for data_config in data_configs:
-        datasets.append(create_lerobot_dataset(data_config, action_horizon))
+        datasets.append(create_lerobot_dataset(data_config, horizon, horizon_skip))
 
     dataset = torch.utils.data.ConcatDataset(datasets)
+
+    # persistent_workers and prefetch_factor require num_workers > 0
+    use_persistent = loader_config.persistent_workers and loader_config.num_workers > 0
+    prefetch = loader_config.prefetch_factor if loader_config.num_workers > 0 else None
 
     return torch.utils.data.DataLoader(
         dataset,
@@ -122,4 +126,6 @@ def create_data_loader(
         pin_memory=loader_config.pin_memory,
         drop_last=loader_config.drop_last,
         collate_fn=observation_collate_fn,
+        persistent_workers=use_persistent,
+        prefetch_factor=prefetch,
     )
