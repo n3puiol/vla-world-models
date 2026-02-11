@@ -51,7 +51,6 @@ class Predictor(nn.Module):
             self._state_embedder = nn.Linear(config.state_dim, config.hidden_size).to(config.device)
 
         # Single-stream diffusion transformer (predicts VAE latents only)
-        # Note: config.video_channels maps to vjepa_channels in DiffusionTransformer
         self._diffusion_transformer = DiffusionTransformer(
             image_channels=config.image_channels,
             vjepa_channels=config.video_channels,
