@@ -31,5 +31,5 @@ class PredictorConfig:
     horizon_skip: int = 3
 
     # Device configuration
-    device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    device: str = "cpu"  # Device placement handled by Accelerate (or caller)
     dtype: torch.dtype = torch.float32

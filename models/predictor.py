@@ -33,18 +33,18 @@ class Predictor(nn.Module):
         self._num_denoise_steps = config.num_denoise_steps
 
         # Encoders
-        self._image_encoder = ImageEncoder(config).to(config.device)
-        self._video_encoder = VideoEncoder(config).to(config.device)
+        self._image_encoder = ImageEncoder(config)
+        self._video_encoder = VideoEncoder(config)
 
         # Action and state embedders
         self._action_tokenizer = ScalarTokenizer(
             hidden_size=config.hidden_size,
             max_dim=config.max_action_dim,
-        ).to(config.device)
+        )
         self._state_tokenizer = ScalarTokenizer(
             hidden_size=config.hidden_size,
             max_dim=config.max_state_dim,
-        ).to(config.device)
+        )
 
         # Learned null tokens for missing modalities (zero-init = no-op at start)
         self._null_action = nn.Parameter(torch.zeros(1, 1, config.hidden_size))
@@ -57,7 +57,7 @@ class Predictor(nn.Module):
             hidden_size=config.hidden_size,
             num_heads=config.num_heads,
             n_layers=config.num_layers,
-        ).to(config.device)
+        )
 
     def _embed_actions(
         self,

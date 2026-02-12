@@ -13,7 +13,7 @@ class ImageEncoder(nn.Module):
         super().__init__()
         self.vae = AutoencoderKL.from_pretrained(
             config.vae_repo,
-        ).to(config.device, memory_format=torch.channels_last)
+        )
         self.vae.eval()
         for param in self.vae.parameters():
             param.requires_grad = False
@@ -65,7 +65,7 @@ class VideoEncoder(nn.Module):
         super().__init__()
         self._vjepa = AutoModel.from_pretrained(
             config.vjepa_repo,
-        ).to(config.device)
+        )
         self._vjepa_processor = AutoVideoProcessor.from_pretrained(config.vjepa_repo)
         self._vjepa.eval()
         for param in self._vjepa.parameters():
