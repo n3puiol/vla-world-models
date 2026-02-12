@@ -30,7 +30,9 @@ class LeRobotDataConfig:
 class NormStat:
     mean: np.ndarray
     std: np.ndarray
-
+    min: np.ndarray
+    max: np.ndarray
+ 
 
 @dataclasses.dataclass
 class NormStats:
@@ -50,12 +52,16 @@ class NormStats:
             state_stat = NormStat(
                 mean=np.array(stats[mapping.state]["mean"]),
                 std=np.array(stats[mapping.state]["std"]),
+                min=np.array(stats[mapping.state]["min"]),
+                max=np.array(stats[mapping.state]["max"]),
             )
         action_stat = None
         if mapping.action in stats:
             action_stat = NormStat(
                 mean=np.array(stats[mapping.action]["mean"]),
                 std=np.array(stats[mapping.action]["std"]),
+                min=np.array(stats[mapping.action]["min"]),
+                max=np.array(stats[mapping.action]["max"]),
             )
         if state_stat is None and action_stat is None:
             return None
@@ -99,12 +105,30 @@ class Observation:
 
     @staticmethod
     def _normalize(x: torch.Tensor, stats: NormStat) -> torch.Tensor:
-        """Normalize using (x - mean) / (std + 1e-6)."""
-        # Slice stats to match input dimension if needed
+        """Normalize to [-1, 1] via z-score then min-max rescaling.
+
+        1. Z-score: (x - mean) / std  — centers and scales by distribution
+        2. Min-max on z-scored bounds: maps the observed z-range to [-1, 1]
+        3. Clamp: ensures [-1, 1] for any out-of-distribution values
+        """
         dim = x.shape[-1]
         mean = torch.tensor(stats.mean[:dim], dtype=x.dtype, device=x.device)
         std = torch.tensor(stats.std[:dim], dtype=x.dtype, device=x.device)
-        return (x - mean) / (std + 1e-6)
+        min_val = torch.tensor(stats.min[:dim], dtype=x.dtype, device=x.device)
+        max_val = torch.tensor(stats.max[:dim], dtype=x.dtype, device=x.device)
+
+        # Z-score normalize
+        std_safe = std.clamp(min=1e-6)
+        x = (x - mean) / std_safe
+
+        # Compute z-scored min/max bounds per dimension
+        z_min = (min_val - mean) / std_safe
+        z_max = (max_val - mean) / std_safe
+        z_span = (z_max - z_min).clamp(min=1e-6)
+
+        # Rescale z-scored values to [-1, 1] using the observed z-range
+        x = 2.0 * (x - z_min) / z_span - 1.0
+        return x.clamp(-1.0, 1.0)
 
     @classmethod
     def from_dict(cls, data: dict, mapping: ObservationMapping, norm_stats: NormStats | None) -> "Observation":
