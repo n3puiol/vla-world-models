@@ -14,6 +14,7 @@ class PredictorConfig:
     num_denoise_steps: int = 12
     primary_image_key: str = "image"
     ignore_image_keys: list = dataclasses.field(default_factory=list)
+    secondary_image_keys: list = dataclasses.field(default_factory=list)
 
     # VAE config
     vae_repo: str = "stabilityai/sd-vae-ft-mse"

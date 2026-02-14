@@ -455,10 +455,12 @@ class DiffusionTransformer(nn.Module):
         dropout: float = 0.0,
         use_action_bias: bool = True,
         history_fusion_layers: int = 2,
+        num_secondary_views: int = 0,
     ):
         super().__init__()
         self.hidden_size = hidden_size
         self.n_layers = n_layers
+        self.num_secondary_views = num_secondary_views
 
         # Timestep embedding
         self.time_encoder = TimestepEmbedder(hidden_size)
@@ -476,6 +478,12 @@ class DiffusionTransformer(nn.Module):
         self.image_history_fusion = nn.ModuleList(
             [TransformerBlock(hidden_size, num_heads, mlp_ratio=2.0) for _ in range(history_fusion_layers)]
         )
+
+        # Secondary view fusion (shares image_encoder Linear with primary)
+        if num_secondary_views > 0:
+            self.secondary_image_fusion = nn.ModuleList(
+                [TransformerBlock(hidden_size, num_heads, mlp_ratio=2.0) for _ in range(history_fusion_layers)]
+            )
 
         # DiT blocks with alternating spatial/temporal attention
         self.blocks = nn.ModuleList(
@@ -526,6 +534,34 @@ class DiffusionTransformer(nn.Module):
 
         return vjepa_flat
 
+    def encode_secondary_history(self, secondary_histories: list[torch.Tensor]) -> torch.Tensor | None:
+        """Encode secondary view history features as additional conditioning context.
+
+        Args:
+            secondary_histories: List of [B, T_hist, N, C_img] VAE latent tensors.
+
+        Returns:
+            Fused secondary context [B, sum(T_hist*N), hidden_size] or None.
+        """
+        if not secondary_histories:
+            return None
+
+        all_secondary = []
+        for hist in secondary_histories:
+            b, t, n, _ = hist.shape
+            encoded = self.image_encoder(hist)  # shared Linear
+            all_secondary.append(encoded.reshape(b, t * n, -1))
+
+        combined = torch.cat(all_secondary, dim=1)
+
+        for fusion_block in self.secondary_image_fusion:
+            if self.training:
+                combined = checkpoint(fusion_block, combined, use_reentrant=False)
+            else:
+                combined = fusion_block(combined)
+
+        return combined
+
     def forward(
         self,
         x_image_noisy: torch.Tensor,
@@ -534,6 +570,7 @@ class DiffusionTransformer(nn.Module):
         timestep: torch.Tensor,
         action_tokens: torch.Tensor = None,
         state_tokens: torch.Tensor = None,
+        secondary_image_histories: list[torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """
         Forward pass.
@@ -545,6 +582,7 @@ class DiffusionTransformer(nn.Module):
             timestep: Diffusion timestep [B]
             action_tokens: Action conditioning [B, T, hidden_size]
             state_tokens: State conditioning [B, S, hidden_size]
+            secondary_image_histories: Optional list of [B, T_hist, N, C_img] secondary view VAE latents
 
         Returns:
             pred_velocity: Predicted velocity for VAE latents [B, T, N, C_img]
@@ -563,6 +601,12 @@ class DiffusionTransformer(nn.Module):
         # Encode history contexts
         image_context = self.encode_image_history(image_history)
         vjepa_context = self.encode_vjepa_context(video_history)
+
+        # Encode and concatenate secondary view context
+        if secondary_image_histories and self.num_secondary_views > 0:
+            secondary_context = self.encode_secondary_history(secondary_image_histories)
+            if secondary_context is not None:
+                image_context = torch.cat([image_context, secondary_context], dim=1)
 
         # Process through DiT blocks
         for i, block in enumerate(self.blocks):

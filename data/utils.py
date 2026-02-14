@@ -11,6 +11,7 @@ class ObservationMapping:
     action: str
     state: str
     task: str
+    secondary_images: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -21,10 +22,15 @@ class LeRobotDataConfig:
     action_key: str
     state_key: str
     task_key: str
+    secondary_image_keys: list[str] = dataclasses.field(default_factory=list)
 
     @property
     def obs(self) -> ObservationMapping:
-        return ObservationMapping(image=self.image_key, action=self.action_key, state=self.state_key, task=self.task_key)
+        return ObservationMapping(
+            image=self.image_key, action=self.action_key,
+            state=self.state_key, task=self.task_key,
+            secondary_images=self.secondary_image_keys,
+        )
     
 @dataclasses.dataclass
 class NormStat:
@@ -76,6 +82,7 @@ class Observation:
     task: str
     action_mask: torch.Tensor | None = None  # [t, a], bool, True=real (batched: [b, t, a])
     state_mask: torch.Tensor | None = None  # [s], bool, True=real (batched: [b, s])
+    secondary_images: dict[str, torch.Tensor] | None = None  # {view: [t_hist, h, w, c]}
 
     @staticmethod
     def _process_image(image: torch.Tensor) -> torch.Tensor:
@@ -148,6 +155,16 @@ class Observation:
             state = cls._normalize(state, norm_stats.state)
             state_mask = torch.ones(state.shape, dtype=torch.bool)
 
+        # Process secondary camera views (history only)
+        secondary_images = None
+        if mapping.secondary_images:
+            sec = {}
+            for sec_key in mapping.secondary_images:
+                if sec_key in data:
+                    sec[sec_key] = cls._process_image(data[sec_key])
+            if sec:
+                secondary_images = sec
+
         return cls(
             image=image,
             action=action,
@@ -155,4 +172,5 @@ class Observation:
             task=data[mapping.task],
             action_mask=action_mask,
             state_mask=state_mask,
+            secondary_images=secondary_images,
         )

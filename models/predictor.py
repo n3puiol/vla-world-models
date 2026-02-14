@@ -27,6 +27,7 @@ class Predictor(nn.Module):
         self.config = config
         self._primary_image_key = config.primary_image_key
         self._ignore_image_keys = config.ignore_image_keys
+        self._secondary_image_keys = config.secondary_image_keys
 
         self._horizon = config.horizon
         self._horizon_skip = config.horizon_skip
@@ -57,6 +58,7 @@ class Predictor(nn.Module):
             hidden_size=config.hidden_size,
             num_heads=config.num_heads,
             n_layers=config.num_layers,
+            num_secondary_views=len(config.secondary_image_keys),
         )
 
     def _embed_actions(
@@ -97,14 +99,31 @@ class Predictor(nn.Module):
             self,
             observation: Dict[str, torch.Tensor],
             h: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Embed observation images into VAE and V-JEPA features."""
+            secondary_images: Dict[str, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor] | None]:
+        """Embed observation images into VAE and V-JEPA features.
+
+        Returns:
+            image_features: Primary VAE latents [B, T, N, C_img]
+            video_features: Primary V-JEPA features [B, T_hist, N, C_vid]
+            secondary_features: List of secondary VAE latents [B, T_hist, N, C_img], or None
+        """
         images = observation[self._primary_image_key]  # [B, T, H, W, C]
 
         image_features = self._image_encoder(images)
         video_features = self._video_encoder(images[:, :h])
 
-        return image_features, video_features
+        # Encode secondary views (VAE only, history only)
+        secondary_features = None
+        if secondary_images and self._secondary_image_keys:
+            sec_list = []
+            for sec_key in self._secondary_image_keys:
+                if sec_key in secondary_images:
+                    sec_list.append(self._image_encoder(secondary_images[sec_key]))
+            if sec_list:
+                secondary_features = sec_list
+
+        return image_features, video_features, secondary_features
 
     def _build_context_mask(
         self,
@@ -124,13 +143,14 @@ class Predictor(nn.Module):
         # [B, S + image_context_len] -> [B, 1, 1, S + image_context_len]
         return torch.cat([state_context_mask, image_mask], dim=1).unsqueeze(1).unsqueeze(1)
 
-    def compute_loss(
+    def forward(
             self,
             observation: Dict[str, torch.Tensor],
             actions: torch.Tensor = None,
             state: torch.Tensor = None,
             action_mask: torch.Tensor = None,
             state_mask: torch.Tensor = None,
+            secondary_images: Dict[str, torch.Tensor] | None = None,
     ) -> Dict[str, torch.Tensor]:
         """
         Compute training loss for VAE latent prediction.
@@ -143,6 +163,7 @@ class Predictor(nn.Module):
             state: Robot proprioception state [B, state_dim]
             action_mask: Bool mask [B, T, action_dim], True=real
             state_mask: Bool mask [B, state_dim], True=real
+            secondary_images: Optional dict of secondary camera views {key: [B, T_hist, H, W, C]}
 
         Returns:
             Dict with 'loss' value
@@ -151,7 +172,9 @@ class Predictor(nn.Module):
 
         h = self._horizon // self._horizon_skip
 
-        image_features, video_features = self.embed_observations(observation, h)
+        image_features, video_features, secondary_features = self.embed_observations(
+            observation, h, secondary_images=secondary_images,
+        )
 
         # Split into history and future
         image_history = image_features[:, : h]
@@ -186,6 +209,7 @@ class Predictor(nn.Module):
             action_tokens=action_features,
             state_tokens=state_features,
             timestep=timestep,
+            secondary_image_histories=secondary_features,
         )
 
         return {
@@ -202,6 +226,7 @@ class Predictor(nn.Module):
             state_mask: torch.Tensor | None = None,
             decode_to_images: bool = False,
             denoise_steps: int | None = None,
+            secondary_images: Dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Predict future VAE latents using flow matching inference.
 
@@ -213,6 +238,7 @@ class Predictor(nn.Module):
             state_mask: Bool mask [B, state_dim], True=real
             decode_to_images: Whether to decode latents to images
             denoise_steps: Number of denoising steps to use (defaults to model setting)
+            secondary_images: Optional dict of secondary camera views {key: [B, T_hist, H, W, C]}
 
         Returns:
             predictions: Either latents [B, horizon, N, C] or images [B, horizon, H, W, C]
@@ -220,7 +246,9 @@ class Predictor(nn.Module):
         b = observation[self._primary_image_key].shape[0]
         h = self._horizon // self._horizon_skip
 
-        image_features, video_features = self.embed_observations(observation, h)
+        image_features, video_features, secondary_features = self.embed_observations(
+            observation, h, secondary_images=secondary_images,
+        )
 
         image_history = image_features[:, : h]
         video_history = video_features
@@ -259,6 +287,7 @@ class Predictor(nn.Module):
                     action_tokens=action_features,
                     state_tokens=state_features,
                     timestep=t_batch,
+                    secondary_image_histories=secondary_features,
                 )
                 x_pred = x_t + k1 * step_size
 
@@ -269,6 +298,7 @@ class Predictor(nn.Module):
                     action_tokens=action_features,
                     state_tokens=state_features,
                     timestep=t_next_batch,
+                    secondary_image_histories=secondary_features,
                 )
                 x_t = x_t + (k1 + k2) * (step_size / 2.0)
         else:
@@ -281,6 +311,7 @@ class Predictor(nn.Module):
                     action_tokens=action_features,
                     state_tokens=state_features,
                     timestep=t_batch,
+                    secondary_image_histories=secondary_features,
                 )
                 x_t = x_t + v_pred * step_size
 

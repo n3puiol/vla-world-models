@@ -55,6 +55,9 @@ def create_lerobot_dataset(data_config: LeRobotDataConfig, horizon: int, horizon
     delta_timestamps = {
         data_config.image_key: [t / dataset_meta.fps for t in range(-horizon, horizon, horizon_skip)],
     }
+    # Secondary image keys: history only (conditioning, not predicted)
+    for sec_key in data_config.secondary_image_keys:
+        delta_timestamps[sec_key] = [t / dataset_meta.fps for t in range(-horizon, 0, horizon_skip)]
     if data_config.action_key in dataset_meta.features:
         delta_timestamps[data_config.action_key] = [t / dataset_meta.fps for t in range(0, horizon, horizon_skip)]
 
@@ -138,10 +141,35 @@ def observation_collate_fn(batch: List[Observation]) -> Dict[str, torch.Tensor]:
         state = torch.stack(padded_states, dim=0)
         state_mask = torch.stack(padded_state_masks, dim=0)
 
+    # Collate secondary images
+    secondary_images = None
+    has_secondary = any(obs.secondary_images is not None for obs in batch)
+    if has_secondary:
+        all_sec_keys = set()
+        for obs in batch:
+            if obs.secondary_images is not None:
+                all_sec_keys.update(obs.secondary_images.keys())
+
+        secondary_images = {}
+        for sec_key in sorted(all_sec_keys):
+            sec_list = []
+            ref = next(
+                o.secondary_images[sec_key]
+                for o in batch
+                if o.secondary_images is not None and sec_key in o.secondary_images
+            )
+            for obs in batch:
+                if obs.secondary_images is not None and sec_key in obs.secondary_images:
+                    sec_list.append(obs.secondary_images[sec_key])
+                else:
+                    sec_list.append(torch.zeros_like(ref))
+            secondary_images[sec_key] = torch.stack(sec_list, dim=0)
+
     return {
         "observation": {
             "image": images,
         },
+        "secondary_images": secondary_images,
         "actions": actions,
         "state": state,
         "action_mask": action_mask,

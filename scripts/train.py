@@ -213,7 +213,7 @@ class Trainer:
         if config.use_compile and torch.cuda.is_available():
             if self.is_main:
                 logging.info("Compiling model with torch.compile()...")
-            self.model = torch.compile(self.model, mode="reduce-overhead")
+            self.model = torch.compile(self.model, mode="default")
 
         # Training state
         self.step = 0
@@ -339,6 +339,7 @@ class Trainer:
             state: torch.Tensor = None,
             action_mask: torch.Tensor = None,
             state_mask: torch.Tensor = None,
+            secondary_images: Dict[str, torch.Tensor] | None = None,
     ) -> Dict[str, float]:
         """Single training step. Accelerate handles AMP and gradient sync."""
         self.model.train()
@@ -350,9 +351,11 @@ class Trainer:
                 param_group['lr'] = lr
 
         # Forward pass (Accelerate handles autocast)
-        loss_dict = self.model.compute_loss(
+        # Call via __call__ / forward() so DDP can intercept for gradient sync
+        loss_dict = self.model(
             observation, actions, state=state,
             action_mask=action_mask, state_mask=state_mask,
+            secondary_images=secondary_images,
         )
 
         loss = loss_dict["loss"]
@@ -405,6 +408,7 @@ class Trainer:
             step: int,
             action_mask: torch.Tensor = None,
             state_mask: torch.Tensor = None,
+            secondary_images: Dict[str, torch.Tensor] | None = None,
     ) -> None:
         """Log predicted future images to wandb (main process only)."""
         if not self.is_main:
@@ -421,6 +425,7 @@ class Trainer:
             action_mask=action_mask,
             state_mask=state_mask,
             decode_to_images=True,
+            secondary_images=secondary_images,
         )
 
         # predicted_images shape: (B, horizon, H, W, C)
@@ -530,12 +535,16 @@ class Trainer:
                 state = batch["state"].to(self.device) if batch["state"] is not None else None
                 action_mask = batch["action_mask"].to(self.device) if batch.get("action_mask") is not None else None
                 state_mask = batch["state_mask"].to(self.device) if batch.get("state_mask") is not None else None
+                secondary_images = None
+                if batch.get("secondary_images") is not None:
+                    secondary_images = {k: v.to(self.device) for k, v in batch["secondary_images"].items()}
 
                 # Accelerate accumulation context handles grad sync and loss scaling
                 with self.accelerator.accumulate(self.model):
                     metrics = self.train_step(
                         observation, actions=actions, state=state,
                         action_mask=action_mask, state_mask=state_mask,
+                        secondary_images=secondary_images,
                     )
 
                 # Accumulate metrics
@@ -565,7 +574,8 @@ class Trainer:
                 # Log predicted future images (main process only)
                 if self.is_main and self.config.wandb_enabled and self.step % self.config.eval_interval == 0 and self.step > 0:
                     self._log_predictions(observation, actions, state, self.step,
-                                          action_mask=action_mask, state_mask=state_mask)
+                                          action_mask=action_mask, state_mask=state_mask,
+                                          secondary_images=secondary_images)
 
                 # Update progress bar
                 if self.is_main:
@@ -604,9 +614,17 @@ def main(cfg: DictConfig) -> None:
             action_key=ds_cfg.get('action_key', 'action'),
             state_key=ds_cfg.get('state_key', 'observation.state'),
             task_key=ds_cfg.get('task_key', 'task'),
+            secondary_image_keys=list(ds_cfg.get('secondary_image_keys', [])),
         )
         data_configs.append(data_config)
         logging.info(f"Added dataset: {ds_cfg.repo_id}")
+
+    # Collect unique secondary image keys across all datasets
+    all_secondary_keys = []
+    for dc in data_configs:
+        for sk in dc.secondary_image_keys:
+            if sk not in all_secondary_keys:
+                all_secondary_keys.append(sk)
 
     # Create model config from hydra config
     model_config = PredictorConfig(
@@ -624,6 +642,7 @@ def main(cfg: DictConfig) -> None:
         action_dim=cfg.model.get("action_dim", 7),
         max_action_dim=cfg.model.get("max_action_dim", 32),
         max_state_dim=cfg.model.get("max_state_dim", 32),
+        secondary_image_keys=all_secondary_keys,
     )
 
     # Create training config from hydra config
