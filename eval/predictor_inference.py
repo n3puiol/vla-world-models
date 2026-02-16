@@ -43,11 +43,11 @@ def load_predictor(checkpoint_path: str, device: str = "cuda") -> Predictor:
     config_dict = checkpoint.get("config", {})
     model_config_dict = config_dict.get("model_config", {})
 
-    # Remove non-serializable fields
+    # Remove non-serializable or deprecated fields
     model_config_dict.pop("dtype", None)
+    model_config_dict.pop("use_scalar_tokenizer", None)
 
     # Ensure new fields have defaults for old checkpoints
-    model_config_dict.setdefault("use_scalar_tokenizer", False)
     model_config_dict.setdefault("max_action_dim", 32)
     model_config_dict.setdefault("max_state_dim", 32)
 

@@ -15,4 +15,4 @@ conda activate hallucinator
 # Navigate to project root
 cd "${SLURM_SUBMIT_DIR:-.}" || exit
 
-accelerate launch --num_processes=2 --mixed_precision=bf16 scripts/train.py
+accelerate launch --num_processes=2 --mixed_precision=bf16 scripts/train.py --config-name=config

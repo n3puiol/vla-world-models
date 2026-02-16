@@ -191,12 +191,6 @@ datasets:
       - observation.images.image
     image_key: observation.images.image
 
-  - repo_id: lerobot/dlr_sara_grid_clamp
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
-
   - repo_id: lerobot/ucsd_kitchen_dataset
     sequence_keys:
       - action
@@ -251,6 +245,7 @@ datasets:
     secondary_image_keys:
       - observation.images.eye_in_hand_rgb
 
+  # Video-only dataset (no actions) - used for video prediction pretraining
   - repo_id: n3puiol/something_something_v2_lerobot
     sequence_keys:
       - observation.images.image

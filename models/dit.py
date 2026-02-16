@@ -545,6 +545,8 @@ class DiffusionTransformer(nn.Module):
         """
         if not secondary_histories:
             return None
+        if not hasattr(self, 'secondary_image_fusion') or not self.secondary_image_fusion:
+            return None
 
         all_secondary = []
         for hist in secondary_histories:

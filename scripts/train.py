@@ -240,6 +240,7 @@ class Trainer:
             'optimizer_state_dict': self.optimizer.state_dict(),
             'config': dataclasses.asdict(self.config),
             'best_loss': self.best_loss,
+            'best_step': self.best_step,
         }
 
         if self.scheduler is not None:
@@ -320,6 +321,12 @@ class Trainer:
             self.step = checkpoint['step']
             self.epoch = checkpoint['epoch']
 
+            # Restore best checkpoint tracking (Issue #3)
+            if 'best_loss' in checkpoint:
+                self.best_loss = checkpoint['best_loss']
+            if 'best_step' in checkpoint:
+                self.best_step = checkpoint['best_step']
+
             if self.scheduler is not None and 'scheduler_state_dict' in checkpoint:
                 self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
 
@@ -374,6 +381,14 @@ class Trainer:
                 self.config.gradient_clip,
             )
 
+        # Compute gradient and parameter norms BEFORE zero_grad (Issue #1)
+        grad_norm = 0.0
+        param_norm = 0.0
+        for p in self.accelerator.unwrap_model(self.model).get_trainable_parameters():
+            param_norm += p.data.norm(2).item() ** 2
+            if p.grad is not None:
+                grad_norm += p.grad.data.norm(2).item() ** 2
+
         self.optimizer.step()
         self.optimizer.zero_grad()
 
@@ -388,19 +403,13 @@ class Trainer:
         metrics = {
             'loss': loss.detach().item(),
             'lr': self.get_lr(),
+            'grad_norm': grad_norm ** 0.5,
+            'param_norm': param_norm ** 0.5,
         }
 
-        # Compute gradient and parameter norms
-        grad_norm = 0.0
-        param_norm = 0.0
-        for p in self.accelerator.unwrap_model(self.model).get_trainable_parameters():
-            param_norm += p.data.norm(2).item() ** 2
-            if p.grad is not None:
-                grad_norm += p.grad.data.norm(2).item() ** 2
-        metrics['grad_norm'] = grad_norm ** 0.5
-        metrics['param_norm'] = param_norm ** 0.5
-
-        self.step += 1
+        # Only increment step on actual optimizer steps (Issue #2)
+        if self.accelerator.sync_gradients:
+            self.step += 1
         return metrics
 
     @torch.no_grad()

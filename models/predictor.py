@@ -83,17 +83,17 @@ class Predictor(nn.Module):
         state: torch.Tensor,
         state_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Embed state into context tokens.
+        """Embed state into a single context token.
 
-        tokenize per-dim, then masked mean pool.
-
-        Returns state_features where state_features is a tensor [B, S, hidden_size].
-        is a bool tensor [B, S] for masking padded state dims in cross-attention,
-        or None when no masking is needed.
+        Tokenizes per-dimension, then masked mean pools to [B, 1, hidden_size].
         """
         # [B, S] -> [B, S, hidden_size]
         tokens, _ = self._state_tokenizer(state, state_mask)
-        return tokens
+        # Masked mean pool across S -> [B, 1, hidden_size]
+        if state_mask is not None:
+            mask_f = state_mask.unsqueeze(-1).float()  # [B, S, 1]
+            return (tokens * mask_f).sum(dim=1, keepdim=True) / mask_f.sum(dim=1, keepdim=True).clamp(min=1)
+        return tokens.mean(dim=1, keepdim=True)
     
     def embed_observations(
             self,
