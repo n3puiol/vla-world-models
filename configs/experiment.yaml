@@ -1,0 +1,32 @@
+defaults:
+  - model: small
+  - training: fast
+  - _self_
+
+# Multiple datasets (concatenated)
+datasets:
+  - repo_id: cadene/droid_1.0.1_v30
+    sequence_keys:
+      - action
+      - observation.images.exterior_1_left
+      - observation.images.wrist_left
+    image_key: observation.images.exterior_1_left
+    secondary_image_keys:
+      - observation.images.wrist_left
+
+# Horizon settings
+horizon: 30
+horizon_skip: 5
+
+# Experiment settings
+description: ""
+exp_name: predictor_experiment_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
+project_name: hallucinator
+
+# Hydra settings
+hydra:
+  run:
+    dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}
+  sweep:
+    dir: multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}
+    subdir: ${hydra.job.num}
