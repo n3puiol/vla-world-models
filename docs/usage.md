@@ -10,19 +10,13 @@ nav_order: 3
 
 ### Basic Training
 
-Run with default configuration (VIOLA dataset, default model):
+Run with default configuration (multi-dataset pretraining):
 
 ```bash
 uv run scripts/train.py
 ```
 
-### Multi-Dataset Training
-
-Train on multiple robotics datasets:
-
-```bash
-uv run scripts/train.py --config-name=multi_dataset
-```
+This trains on 30+ robotics datasets including DROID, TACO Play, VIOLA, and others.
 
 ### Using Config Presets
 
@@ -32,8 +26,8 @@ Override model and training configurations:
 # Small model with fast training (for testing)
 uv run scripts/train.py model=small training=fast
 
-# Multi-dataset with small model
-uv run scripts/train.py --config-name=multi_dataset model=small
+# Full model with fast training
+uv run scripts/train.py training=fast
 ```
 
 ### Parameter Overrides
@@ -41,39 +35,106 @@ uv run scripts/train.py --config-name=multi_dataset model=small
 Override individual parameters:
 
 ```bash
-uv run scripts/train.py training.batch_size=16 model.hidden_size=512
+# Increase batch size
+uv run scripts/train.py training.batch_size=8
+
+# Multiple overrides
+uv run scripts/train.py training.batch_size=8 training.learning_rate=5e-6
+
+# Custom experiment name
+uv run scripts/train.py description=_my_experiment
 ```
 
-### Finetuning
+### Gradient Accumulation
+
+For larger effective batch sizes on limited VRAM:
+
+```bash
+# Effective batch size = 2 * 4 = 8
+uv run scripts/train.py training.batch_size=2 training.gradient_accumulation_steps=4
+```
+
+## Finetuning
+
+### Resume Training
 
 Resume from a checkpoint:
 
 ```bash
-uv run scripts/train.py training.resume_checkpoint="path/to/checkpoint.pt"
+uv run scripts/train.py training.resume=true training.resume_checkpoint="checkpoints/exp_name/checkpoint_10000.pt"
 ```
 
-Or use a finetuning config:
+### Finetune on New Dataset
+
+Use `reset_step=true` to start step counter from 0 while loading pretrained weights:
 
 ```bash
-uv run scripts/train.py --config-name=libero training.resume_checkpoint="path/to/checkpoint.pt"
+uv run scripts/train.py \
+  --config-name=libero \
+  training.resume=true \
+  training.resume_checkpoint="checkpoints/pretrained/checkpoint_latest.pt" \
+  training.reset_step=true
 ```
 
-## Config Override Examples
+### Finetune Config
 
-Common parameter combinations:
+Use the finetune training preset for adjusted hyperparameters:
 
 ```bash
-# Increase batch size and reduce learning rate
-uv run scripts/train.py training.batch_size=8 training.learning_rate=5e-6
+uv run scripts/train.py \
+  training=finetune \
+  training.resume=true \
+  training.resume_checkpoint="path/to/checkpoint.pt"
+```
 
-# Shorter training run
-uv run scripts/train.py training.num_train_steps=50000
+## Distributed Training
 
-# Disable mixed precision
+HALlucinator uses [Accelerate](https://huggingface.co/docs/accelerate) for distributed training.
+
+### Multi-GPU Training
+
+```bash
+# Configure accelerate (one-time setup)
+accelerate config
+
+# Launch training
+accelerate launch scripts/train.py
+```
+
+### SLURM Cluster
+
+```bash
+# Example SLURM script
+#SBATCH --nodes=1
+#SBATCH --gpus-per-node=4
+
+srun accelerate launch scripts/train.py
+```
+
+## Debugging
+
+### Disable Compilation
+
+`torch.compile` can make debugging difficult. Disable it:
+
+```bash
+uv run scripts/train.py training.use_compile=false
+```
+
+### Disable Mixed Precision
+
+For debugging numerical issues:
+
+```bash
 uv run scripts/train.py training.use_amp=false
+```
 
-# Custom experiment name
-uv run scripts/train.py description=_my_experiment
+### Quick Validation
+
+Run a minimal training loop to verify setup:
+
+```bash
+uv run scripts/train.py model=small training=fast training.num_train_steps=100
 ```
 
 ## Monitoring
@@ -86,20 +147,70 @@ Logged metrics include:
 - Training loss
 - Learning rate schedule
 - Gradient norms
-- Validation metrics
+- Parameter norms
+- Predicted future images (every `eval_interval` steps)
+
+To disable WandB:
+
+```bash
+uv run scripts/train.py training.wandb_enabled=false
+```
 
 ### Checkpoints
 
-Checkpoints are saved to `checkpoints/` by default at intervals defined by `training.save_interval`.
+Checkpoints are saved to `checkpoints/{exp_name}/` at intervals defined by `training.save_interval`.
 
-## HPC Usage
+Files:
+- `checkpoint_{step}.pt` - Periodic checkpoints
+- `checkpoint_latest.pt` - Symlink to most recent checkpoint
 
-For Habrok or similar clusters:
+Checkpoint contents:
+- Model state dict
+- Optimizer state dict
+- Scheduler state dict
+- Training step and epoch
+- Best loss tracking
+- EMA weights (if enabled)
+
+## HPC Usage (Habrok)
+
+For HPC clusters where uv may have issues:
 
 ```bash
-# Activate conda environment
-conda activate halucinator
+# Load modules
+module load Miniconda3/22.11.1-1
 
-# Run without uv
-python scripts/train.py --config-name=multi_dataset model=small description=_my_experiment
+# Create conda environment
+conda create -n hallucinator python=3.11
+conda activate hallucinator
+pip install -e .
+
+# Run training
+python scripts/train.py model=small description=_my_experiment
+```
+
+## Common Workflows
+
+### Pretraining then Finetuning
+
+```bash
+# 1. Pretrain on multiple datasets
+uv run scripts/train.py training.num_train_steps=100000
+
+# 2. Finetune on specific dataset
+uv run scripts/train.py \
+  --config-name=libero \
+  training.resume=true \
+  training.resume_checkpoint="checkpoints/pretrained/checkpoint_latest.pt" \
+  training.reset_step=true \
+  training.num_train_steps=50000
+```
+
+### Hyperparameter Search
+
+```bash
+# Hydra multirun for sweeps
+uv run scripts/train.py -m \
+  training.learning_rate=1e-5,5e-6,1e-6 \
+  training.batch_size=2,4,8
 ```

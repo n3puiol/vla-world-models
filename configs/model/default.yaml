@@ -1,7 +1,7 @@
 # Model configuration
-hidden_size: 512  # Must match VJEPA output dim (1024 for ViT-L)
-num_heads: 8
-num_layers: 18
+hidden_size: 1024  # Must match VJEPA output dim (1024 for ViT-L)
+num_heads: 16
+num_layers: 24
 num_denoise_steps: 12
 
 # VAE configuration
@@ -9,7 +9,3 @@ vae_repo: "stabilityai/sd-vae-ft-mse"
 
 # VJEPA2 configuration
 vjepa_repo: "facebook/vjepa2-vitl-fpc64-256"
-
-# Dual loss weights
-vae_loss_weight: 1.0
-vjepa_loss_weight: 1.0

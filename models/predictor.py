@@ -12,6 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from models import DiffusionTransformer, ImageEncoder, PredictorConfig, VideoEncoder
+from models.tokenizer import ScalarTokenizer
 
 
 class Predictor(nn.Module):
@@ -26,20 +27,29 @@ class Predictor(nn.Module):
         self.config = config
         self._primary_image_key = config.primary_image_key
         self._ignore_image_keys = config.ignore_image_keys
+        self._secondary_image_keys = config.secondary_image_keys
 
         self._horizon = config.horizon
         self._horizon_skip = config.horizon_skip
         self._num_denoise_steps = config.num_denoise_steps
 
         # Encoders
-        self._image_encoder = ImageEncoder(config).to(config.device)
-        self._video_encoder = VideoEncoder(config).to(config.device)
+        self._image_encoder = ImageEncoder(config)
+        self._video_encoder = VideoEncoder(config)
 
-        # Action embedder
-        self._action_embedder = nn.Linear(config.action_dim, config.hidden_size).to(config.device)
+        # Action and state embedders
+        self._action_tokenizer = ScalarTokenizer(
+            hidden_size=config.hidden_size,
+            max_dim=config.max_action_dim,
+        )
+        self._state_tokenizer = ScalarTokenizer(
+            hidden_size=config.hidden_size,
+            max_dim=config.max_state_dim,
+        )
 
-        # State embedder - embeds robot proprioception as a conditioning token
-        self._state_embedder = nn.Linear(config.state_dim, config.hidden_size).to(config.device)
+        # Learned null tokens for missing modalities (zero-init = no-op at start)
+        self._null_action = nn.Parameter(torch.zeros(1, 1, config.hidden_size))
+        self._null_state = nn.Parameter(torch.zeros(1, 1, config.hidden_size))
 
         # Single-stream diffusion transformer (predicts VAE latents only)
         self._diffusion_transformer = DiffusionTransformer(
@@ -48,26 +58,99 @@ class Predictor(nn.Module):
             hidden_size=config.hidden_size,
             num_heads=config.num_heads,
             n_layers=config.num_layers,
-        ).to(config.device)
+            num_secondary_views=len(config.secondary_image_keys),
+        )
 
-    def embed_inputs(
+    def _embed_actions(
+        self,
+        actions: torch.Tensor,
+        action_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Embed actions into [B, T, hidden_size].
+
+        tokenize per-dim, then masked mean pool.
+        """
+        # [B, T, D] -> [B, T, D, hidden_size]
+        tokens, _ = self._action_tokenizer(actions, action_mask)
+        # Masked mean pool across D -> [B, T, hidden_size]
+        if action_mask is not None:
+            mask_f = action_mask.unsqueeze(-1).float()  # [B, T, D, 1]
+            return (tokens * mask_f).sum(dim=2) / mask_f.sum(dim=2).clamp(min=1)
+        return tokens.mean(dim=2)
+
+    def _embed_state(
+        self,
+        state: torch.Tensor,
+        state_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Embed state into a single context token.
+
+        Tokenizes per-dimension, then masked mean pools to [B, 1, hidden_size].
+        """
+        # [B, S] -> [B, S, hidden_size]
+        tokens, _ = self._state_tokenizer(state, state_mask)
+        # Masked mean pool across S -> [B, 1, hidden_size]
+        if state_mask is not None:
+            mask_f = state_mask.unsqueeze(-1).float()  # [B, S, 1]
+            return (tokens * mask_f).sum(dim=1, keepdim=True) / mask_f.sum(dim=1, keepdim=True).clamp(min=1)
+        return tokens.mean(dim=1, keepdim=True)
+    
+    def embed_observations(
             self,
             observation: Dict[str, torch.Tensor],
             h: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Embed observation images into VAE and V-JEPA features."""
+            secondary_images: Dict[str, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor] | None]:
+        """Embed observation images into VAE and V-JEPA features.
+
+        Returns:
+            image_features: Primary VAE latents [B, T, N, C_img]
+            video_features: Primary V-JEPA features [B, T_hist, N, C_vid]
+            secondary_features: List of secondary VAE latents [B, T_hist, N, C_img], or None
+        """
         images = observation[self._primary_image_key]  # [B, T, H, W, C]
 
         image_features = self._image_encoder(images)
         video_features = self._video_encoder(images[:, :h])
 
-        return image_features, video_features
+        # Encode secondary views (VAE only, history only)
+        secondary_features = None
+        if secondary_images and self._secondary_image_keys:
+            sec_list = []
+            for sec_key in self._secondary_image_keys:
+                if sec_key in secondary_images:
+                    sec_list.append(self._image_encoder(secondary_images[sec_key]))
+            if sec_list:
+                secondary_features = sec_list
 
-    def compute_loss(
+        return image_features, video_features, secondary_features
+
+    def _build_context_mask(
+        self,
+        state_context_mask: torch.Tensor | None,
+        image_context_len: int,
+        device: torch.device,
+        batch_size: int,
+    ) -> torch.Tensor | None:
+        """Build cross-attention context mask combining state and image context.
+
+        Returns [B, 1, 1, S + image_context_len] broadcastable mask, or None.
+        """
+        if state_context_mask is None:
+            return None
+        # state_context_mask: [B, S]
+        image_mask = torch.ones(batch_size, image_context_len, dtype=torch.bool, device=device)
+        # [B, S + image_context_len] -> [B, 1, 1, S + image_context_len]
+        return torch.cat([state_context_mask, image_mask], dim=1).unsqueeze(1).unsqueeze(1)
+
+    def forward(
             self,
             observation: Dict[str, torch.Tensor],
             actions: torch.Tensor = None,
             state: torch.Tensor = None,
+            action_mask: torch.Tensor = None,
+            state_mask: torch.Tensor = None,
+            secondary_images: Dict[str, torch.Tensor] | None = None,
     ) -> Dict[str, torch.Tensor]:
         """
         Compute training loss for VAE latent prediction.
@@ -78,30 +161,37 @@ class Predictor(nn.Module):
             observation: Dict mapping view names to images [B, T, H, W, C]
             actions: Action sequence [B, T, action_dim]
             state: Robot proprioception state [B, state_dim]
+            action_mask: Bool mask [B, T, action_dim], True=real
+            state_mask: Bool mask [B, state_dim], True=real
+            secondary_images: Optional dict of secondary camera views {key: [B, T_hist, H, W, C]}
 
         Returns:
-            Dict with a single key 'loss' containing the training loss tensor.
+            Dict with 'loss' value
         """
         b = observation[self._primary_image_key].shape[0]
 
         h = self._horizon // self._horizon_skip
 
-        image_features, video_features = self.embed_inputs(observation, h)
+        image_features, video_features, secondary_features = self.embed_observations(
+            observation, h, secondary_images=secondary_images,
+        )
 
         # Split into history and future
         image_history = image_features[:, : h]
         video_history = video_features
         image_future = image_features[:, h: h * 2]
 
-        # Action features
-        action_features = None
+        # Action features (null token when absent)
         if actions is not None:
-            action_features = self._action_embedder(actions)
+            action_features = self._embed_actions(actions, action_mask)
+        else:
+            action_features = self._null_action.expand(b, h, -1)
 
-        # State features - embed as a single token [B, 1, hidden_size]
-        state_features = None
+        # State features (null token when absent)
         if state is not None:
-            state_features = self._state_embedder(state).unsqueeze(1)
+            state_features = self._embed_state(state, state_mask)
+        else:
+            state_features = self._null_state.expand(b, 1, -1)
 
         # Flow matching training
         image_noise = torch.randn_like(image_future)
@@ -119,6 +209,7 @@ class Predictor(nn.Module):
             action_tokens=action_features,
             state_tokens=state_features,
             timestep=timestep,
+            secondary_image_histories=secondary_features,
         )
 
         return {
@@ -131,8 +222,11 @@ class Predictor(nn.Module):
             observation: Dict[str, torch.Tensor],
             actions: torch.Tensor | None = None,
             state: torch.Tensor | None = None,
+            action_mask: torch.Tensor | None = None,
+            state_mask: torch.Tensor | None = None,
             decode_to_images: bool = False,
             denoise_steps: int | None = None,
+            secondary_images: Dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Predict future VAE latents using flow matching inference.
 
@@ -140,8 +234,11 @@ class Predictor(nn.Module):
             observation: Dict mapping view names to images [B, T, H, W, C]
             actions: Action sequence [B, T, action_dim]
             state: Robot proprioception state [B, state_dim]
+            action_mask: Bool mask [B, T, action_dim], True=real
+            state_mask: Bool mask [B, state_dim], True=real
             decode_to_images: Whether to decode latents to images
             denoise_steps: Number of denoising steps to use (defaults to model setting)
+            secondary_images: Optional dict of secondary camera views {key: [B, T_hist, H, W, C]}
 
         Returns:
             predictions: Either latents [B, horizon, N, C] or images [B, horizon, H, W, C]
@@ -149,20 +246,24 @@ class Predictor(nn.Module):
         b = observation[self._primary_image_key].shape[0]
         h = self._horizon // self._horizon_skip
 
-        image_features, video_features = self.embed_inputs(observation, h)
+        image_features, video_features, secondary_features = self.embed_observations(
+            observation, h, secondary_images=secondary_images,
+        )
 
         image_history = image_features[:, : h]
         video_history = video_features
 
-        # Action features
-        action_features = None
+        # Action features (null token when absent)
         if actions is not None:
-            action_features = self._action_embedder(actions)
+            action_features = self._embed_actions(actions, action_mask)
+        else:
+            action_features = self._null_action.expand(b, h, -1)
 
-        # State features - embed as a single token [B, 1, hidden_size]
-        state_features = None
+        # State features (null token when absent)
         if state is not None:
-            state_features = self._state_embedder(state).unsqueeze(1)
+            state_features = self._embed_state(state, state_mask)
+        else:
+            state_features = self._null_state.expand(b, 1, -1)
 
         # Initialize with noise (shape matches image latents for prediction horizon)
         _, _, n, c = image_features.shape
@@ -186,6 +287,7 @@ class Predictor(nn.Module):
                     action_tokens=action_features,
                     state_tokens=state_features,
                     timestep=t_batch,
+                    secondary_image_histories=secondary_features,
                 )
                 x_pred = x_t + k1 * step_size
 
@@ -196,6 +298,7 @@ class Predictor(nn.Module):
                     action_tokens=action_features,
                     state_tokens=state_features,
                     timestep=t_next_batch,
+                    secondary_image_histories=secondary_features,
                 )
                 x_t = x_t + (k1 + k2) * (step_size / 2.0)
         else:
@@ -208,6 +311,7 @@ class Predictor(nn.Module):
                     action_tokens=action_features,
                     state_tokens=state_features,
                     timestep=t_batch,
+                    secondary_image_histories=secondary_features,
                 )
                 x_t = x_t + v_pred * step_size
 

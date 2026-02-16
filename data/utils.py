@@ -11,6 +11,7 @@ class ObservationMapping:
     action: str
     state: str
     task: str
+    secondary_images: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -21,36 +22,69 @@ class LeRobotDataConfig:
     action_key: str
     state_key: str
     task_key: str
+    secondary_image_keys: list[str] = dataclasses.field(default_factory=list)
 
     @property
     def obs(self) -> ObservationMapping:
-        return ObservationMapping(image=self.image_key, action=self.action_key, state=self.state_key, task=self.task_key)
+        return ObservationMapping(
+            image=self.image_key, action=self.action_key,
+            state=self.state_key, task=self.task_key,
+            secondary_images=self.secondary_image_keys,
+        )
     
 @dataclasses.dataclass
 class NormStat:
     mean: np.ndarray
     std: np.ndarray
+    min: np.ndarray
+    max: np.ndarray
+    _tensor_cache: dict = dataclasses.field(default_factory=dict, repr=False)
 
+    def get_tensors(self, dim: int, dtype: torch.dtype, device: torch.device) -> dict:
+        """Get cached tensors for normalization, creating if needed."""
+        cache_key = (dim, dtype, device)
+        if cache_key not in self._tensor_cache:
+            self._tensor_cache[cache_key] = {
+                "mean": torch.tensor(self.mean[:dim], dtype=dtype, device=device),
+                "std": torch.tensor(self.std[:dim], dtype=dtype, device=device),
+                "min": torch.tensor(self.min[:dim], dtype=dtype, device=device),
+                "max": torch.tensor(self.max[:dim], dtype=dtype, device=device),
+            }
+        return self._tensor_cache[cache_key]
+ 
 
 @dataclasses.dataclass
 class NormStats:
-    state: NormStat
-    actions: NormStat
+    state: NormStat | None = None
+    actions: NormStat | None = None
 
     @classmethod
-    def from_dataset(cls, dataset, mapping: ObservationMapping) -> "NormStats":
-        """Create NormStats from LeRobotDataset metadata statistics."""
+    def from_dataset(cls, dataset, mapping: ObservationMapping) -> "NormStats | None":
+        """Create NormStats from LeRobotDataset metadata statistics.
+
+        Only includes stats for features that exist in the dataset.
+        Returns None if neither state nor action stats are available.
+        """
         stats = dataset.meta.stats
-        return cls(
-            state=NormStat(
+        state_stat = None
+        if mapping.state in stats:
+            state_stat = NormStat(
                 mean=np.array(stats[mapping.state]["mean"]),
                 std=np.array(stats[mapping.state]["std"]),
-            ),
-            actions=NormStat(
+                min=np.array(stats[mapping.state]["min"]),
+                max=np.array(stats[mapping.state]["max"]),
+            )
+        action_stat = None
+        if mapping.action in stats:
+            action_stat = NormStat(
                 mean=np.array(stats[mapping.action]["mean"]),
                 std=np.array(stats[mapping.action]["std"]),
+                min=np.array(stats[mapping.action]["min"]),
+                max=np.array(stats[mapping.action]["max"]),
             )
-        )
+        if state_stat is None and action_stat is None:
+            return None
+        return cls(state=state_stat, actions=action_stat)
 
 
 @dataclasses.dataclass
@@ -59,6 +93,9 @@ class Observation:
     action: torch.Tensor | None  # [t, a], normalized (batched: [b, t, a])
     state: torch.Tensor | None  # [s], normalized (batched: [b, s])
     task: str
+    action_mask: torch.Tensor | None = None  # [t, a], bool, True=real (batched: [b, t, a])
+    state_mask: torch.Tensor | None = None  # [s], bool, True=real (batched: [b, s])
+    secondary_images: dict[str, torch.Tensor] | None = None  # {view: [t_hist, h, w, c]}
 
     @staticmethod
     def _process_image(image: torch.Tensor) -> torch.Tensor:
@@ -88,12 +125,29 @@ class Observation:
 
     @staticmethod
     def _normalize(x: torch.Tensor, stats: NormStat) -> torch.Tensor:
-        """Normalize using (x - mean) / (std + 1e-6)."""
-        # Slice stats to match input dimension if needed
+        """Normalize to [-1, 1] via z-score then min-max rescaling.
+
+        1. Z-score: (x - mean) / std  — centers and scales by distribution
+        2. Min-max on z-scored bounds: maps the observed z-range to [-1, 1]
+        3. Clamp: ensures [-1, 1] for any out-of-distribution values
+        """
         dim = x.shape[-1]
-        mean = torch.tensor(stats.mean[:dim], dtype=x.dtype, device=x.device)
-        std = torch.tensor(stats.std[:dim], dtype=x.dtype, device=x.device)
-        return (x - mean) / (std + 1e-6)
+        tensors = stats.get_tensors(dim, x.dtype, x.device)
+        mean, std = tensors["mean"], tensors["std"]
+        min_val, max_val = tensors["min"], tensors["max"]
+
+        # Z-score normalize
+        std_safe = std.clamp(min=1e-6)
+        x = (x - mean) / std_safe
+
+        # Compute z-scored min/max bounds per dimension
+        z_min = (min_val - mean) / std_safe
+        z_max = (max_val - mean) / std_safe
+        z_span = (z_max - z_min).clamp(min=1e-6)
+
+        # Rescale z-scored values to [-1, 1] using the observed z-range
+        x = 2.0 * (x - z_min) / z_span - 1.0
+        return x.clamp(-1.0, 1.0)
 
     @classmethod
     def from_dict(cls, data: dict, mapping: ObservationMapping, norm_stats: NormStats | None) -> "Observation":
@@ -101,18 +155,34 @@ class Observation:
         image = cls._process_image(data[mapping.image])
 
         action, state = None, None
-        if norm_stats is not None:
-            # Process actions: [t, a], normalized (batch added by DataLoader)
+        action_mask, state_mask = None, None
+
+        if mapping.action in data and norm_stats is not None and norm_stats.actions is not None:
             action = data[mapping.action].to(torch.float32)
             action = cls._normalize(action, norm_stats.actions)
+            action_mask = torch.ones(action.shape, dtype=torch.bool)
 
-            # Process state: [s], normalized (batch added by DataLoader)
+        if mapping.state in data and norm_stats is not None and norm_stats.state is not None:
             state = data[mapping.state].to(torch.float32)
             state = cls._normalize(state, norm_stats.state)
+            state_mask = torch.ones(state.shape, dtype=torch.bool)
+
+        # Process secondary camera views (history only)
+        secondary_images = None
+        if mapping.secondary_images:
+            sec = {}
+            for sec_key in mapping.secondary_images:
+                if sec_key in data:
+                    sec[sec_key] = cls._process_image(data[sec_key])
+            if sec:
+                secondary_images = sec
 
         return cls(
             image=image,
             action=action,
             state=state,
-            task=data[mapping.task]
+            task=data[mapping.task],
+            action_mask=action_mask,
+            state_mask=state_mask,
+            secondary_images=secondary_images,
         )

@@ -289,7 +289,7 @@ class DiTBlock(nn.Module):
     def _get_conditioning(
         self,
         t_embedding: torch.Tensor,
-        actions: Optional[torch.Tensor],
+        actions: torch.Tensor,
         block_type: str,
         b: int,
         t: int,
@@ -299,15 +299,12 @@ class DiTBlock(nn.Module):
         """Prepare conditioning tensors."""
         if block_type == "spatial":
             cond = t_embedding.repeat_interleave(t, dim=0)
+            cond = cond + actions.reshape(b * t, n)
             actions_seq = None
-            if actions is not None:
-                cond = cond + actions.reshape(b * t, n)
         else:
             cond = t_embedding.repeat_interleave(c, dim=0)
-            actions_seq = None
-            if actions is not None:
-                actions_seq = actions[:, None, :, :].expand(b, c, t, n).reshape(b * c, t, n)
-                cond = cond + actions_seq.mean(dim=1)
+            actions_seq = actions[:, None, :, :].expand(b, c, t, n).reshape(b * c, t, n)
+            cond = cond + actions_seq.mean(dim=1)
         return cond, actions_seq
 
     def _compute_action_attention_bias(
@@ -353,8 +350,8 @@ class DiTBlock(nn.Module):
         image_context: torch.Tensor,
         vjepa_context: torch.Tensor,
         block_type: str,
-        state: Optional[torch.Tensor] = None,
-        actions: Optional[torch.Tensor] = None,
+        state: torch.Tensor = None,
+        actions: torch.Tensor = None,
         context_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
@@ -366,8 +363,8 @@ class DiTBlock(nn.Module):
             image_context: Image history context [B, T_hist*N, hidden_size]
             vjepa_context: V-JEPA context for conditioning [B, T_hist*N, hidden_size]
             block_type: "spatial" or "temporal"
-            state: Optional state tokens [B, S, hidden_size]
-            actions: Optional action tokens [B, T, hidden_size]
+            state: State tokens [B, S, hidden_size]
+            actions: Action tokens [B, T, hidden_size]
             context_mask: Optional attention mask
 
         Returns:
@@ -378,7 +375,7 @@ class DiTBlock(nn.Module):
         b, t, c, n = x.shape
 
         # Build full context (state + image history)
-        context = torch.cat([state, image_context], dim=1) if state is not None else image_context
+        context = torch.cat([state, image_context], dim=1)
 
         # 1. Context cross-attention (modulated)
         s_ctx, sc_ctx, g_ctx, _, _, _ = self.mod_context(t_embedding)
@@ -403,7 +400,7 @@ class DiTBlock(nn.Module):
 
         # 4. Compute action attention bias for temporal blocks
         attn_bias = None
-        if block_type == "temporal" and actions_seq is not None and self.use_action_bias:
+        if block_type == "temporal" and self.use_action_bias:
             attn_bias = self._compute_action_attention_bias(actions_seq, t)
 
         # 5. Reshape for factorized attention
@@ -458,10 +455,12 @@ class DiffusionTransformer(nn.Module):
         dropout: float = 0.0,
         use_action_bias: bool = True,
         history_fusion_layers: int = 2,
+        num_secondary_views: int = 0,
     ):
         super().__init__()
         self.hidden_size = hidden_size
         self.n_layers = n_layers
+        self.num_secondary_views = num_secondary_views
 
         # Timestep embedding
         self.time_encoder = TimestepEmbedder(hidden_size)
@@ -479,6 +478,12 @@ class DiffusionTransformer(nn.Module):
         self.image_history_fusion = nn.ModuleList(
             [TransformerBlock(hidden_size, num_heads, mlp_ratio=2.0) for _ in range(history_fusion_layers)]
         )
+
+        # Secondary view fusion (shares image_encoder Linear with primary)
+        if num_secondary_views > 0:
+            self.secondary_image_fusion = nn.ModuleList(
+                [TransformerBlock(hidden_size, num_heads, mlp_ratio=2.0) for _ in range(history_fusion_layers)]
+            )
 
         # DiT blocks with alternating spatial/temporal attention
         self.blocks = nn.ModuleList(
@@ -529,14 +534,45 @@ class DiffusionTransformer(nn.Module):
 
         return vjepa_flat
 
+    def encode_secondary_history(self, secondary_histories: list[torch.Tensor]) -> torch.Tensor | None:
+        """Encode secondary view history features as additional conditioning context.
+
+        Args:
+            secondary_histories: List of [B, T_hist, N, C_img] VAE latent tensors.
+
+        Returns:
+            Fused secondary context [B, sum(T_hist*N), hidden_size] or None.
+        """
+        if not secondary_histories:
+            return None
+        if not hasattr(self, 'secondary_image_fusion') or not self.secondary_image_fusion:
+            return None
+
+        all_secondary = []
+        for hist in secondary_histories:
+            b, t, n, _ = hist.shape
+            encoded = self.image_encoder(hist)  # shared Linear
+            all_secondary.append(encoded.reshape(b, t * n, -1))
+
+        combined = torch.cat(all_secondary, dim=1)
+
+        for fusion_block in self.secondary_image_fusion:
+            if self.training:
+                combined = checkpoint(fusion_block, combined, use_reentrant=False)
+            else:
+                combined = fusion_block(combined)
+
+        return combined
+
     def forward(
         self,
         x_image_noisy: torch.Tensor,
         image_history: torch.Tensor,
         video_history: torch.Tensor,
         timestep: torch.Tensor,
-        action_tokens: Optional[torch.Tensor] = None,
-        state_tokens: Optional[torch.Tensor] = None,
+        action_tokens: torch.Tensor = None,
+        state_tokens: torch.Tensor = None,
+        secondary_image_histories: list[torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """
         Forward pass.
@@ -546,8 +582,9 @@ class DiffusionTransformer(nn.Module):
             image_history: History VAE latents [B, T_hist, N, C_img]
             video_history: History V-JEPA features [B, T_hist, N, C_vid] (conditioning only)
             timestep: Diffusion timestep [B]
-            action_tokens: Optional action conditioning [B, T, hidden_size]
-            state_tokens: Optional state conditioning [B, S, hidden_size]
+            action_tokens: Action conditioning [B, T, hidden_size]
+            state_tokens: State conditioning [B, S, hidden_size]
+            secondary_image_histories: Optional list of [B, T_hist, N, C_img] secondary view VAE latents
 
         Returns:
             pred_velocity: Predicted velocity for VAE latents [B, T, N, C_img]
@@ -566,6 +603,12 @@ class DiffusionTransformer(nn.Module):
         # Encode history contexts
         image_context = self.encode_image_history(image_history)
         vjepa_context = self.encode_vjepa_context(video_history)
+
+        # Encode and concatenate secondary view context
+        if secondary_image_histories and self.num_secondary_views > 0:
+            secondary_context = self.encode_secondary_history(secondary_image_histories)
+            if secondary_context is not None:
+                image_context = torch.cat([image_context, secondary_context], dim=1)
 
         # Process through DiT blocks
         for i, block in enumerate(self.blocks):
@@ -608,8 +651,8 @@ class DiffusionTransformer(nn.Module):
         t_embedding: torch.Tensor,
         image_context: torch.Tensor,
         vjepa_context: torch.Tensor,
-        state: Optional[torch.Tensor],
-        actions: Optional[torch.Tensor],
+        state: torch.Tensor,
+        actions: torch.Tensor,
         block_type: str,
     ) -> torch.Tensor:
         """Static method for checkpointing."""

@@ -13,7 +13,7 @@ class ImageEncoder(nn.Module):
         super().__init__()
         self.vae = AutoencoderKL.from_pretrained(
             config.vae_repo,
-        ).to(config.device, memory_format=torch.channels_last)
+        )
         self.vae.eval()
         for param in self.vae.parameters():
             param.requires_grad = False
@@ -65,7 +65,7 @@ class VideoEncoder(nn.Module):
         super().__init__()
         self._vjepa = AutoModel.from_pretrained(
             config.vjepa_repo,
-        ).to(config.device)
+        )
         self._vjepa_processor = AutoVideoProcessor.from_pretrained(config.vjepa_repo)
         self._vjepa.eval()
         for param in self._vjepa.parameters():
@@ -97,17 +97,27 @@ class VideoEncoder(nn.Module):
             self._patch_size,
             hidden_states.shape[-1],
         )
-        hidden_states_4d_interp = F.interpolate(
-            hidden_states_4d.float().permute(0, 4, 1, 2, 3),  # B, D, T, P, P
-            size=(
-                t,
-                self._vae_resolution,
-                self._vae_resolution,
-            ),
-            mode="trilinear",
+        # Decouple temporal and spatial interpolation
+        h = hidden_states_4d.float().permute(0, 4, 1, 2, 3)  # B, D, T//2, P, P
+        # Temporal: nearest-neighbor to preserve sharp frame boundaries
+        h = F.interpolate(
+            h,
+            size=(t, self._patch_size, self._patch_size),
+            mode="nearest",
+        )
+        # Spatial: bilinear per-frame upsample (16 -> 28)
+        _, d, _, _, _ = h.shape
+        h = h.reshape(b * t, d, self._patch_size, self._patch_size)
+        h = F.interpolate(
+            h,
+            size=(self._vae_resolution, self._vae_resolution),
+            mode="bilinear",
             align_corners=False,
+        )
+        hidden_states_4d_interp = h.reshape(
+            b, t, d, self._vae_resolution, self._vae_resolution
         ).permute(
-            0, 2, 3, 4, 1
+            0, 1, 3, 4, 2
         )  # B, T, P, P, D
         hidden_states_4d_interp = hidden_states_4d_interp.view(
             b, t, self._vae_resolution * self._vae_resolution, hidden_states.shape[-1]

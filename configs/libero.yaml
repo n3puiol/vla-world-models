@@ -9,7 +9,10 @@ datasets:
     sequence_keys:
       - action
       - observation.images.image
+      - observation.images.image2
     image_key: observation.images.image
+    secondary_image_keys:
+      - observation.images.image2
 
 # Horizon settings
 horizon: 30

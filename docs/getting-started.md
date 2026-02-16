@@ -10,7 +10,7 @@ nav_order: 2
 
 - Python 3.11+
 - [uv](https://github.com/astral-sh/uv) package manager
-- CUDA-compatible GPU (recommended)
+- CUDA-compatible GPU (recommended: 24GB+ VRAM for full model)
 
 ## Installation
 
@@ -31,7 +31,7 @@ Using uv (recommended):
 uv sync
 ```
 
-This installs all Python dependencies including PyTorch, diffusers, transformers, and Hydra.
+This installs all Python dependencies including PyTorch, diffusers, transformers, Accelerate, and Hydra.
 
 ### HPC Cluster Setup (Habrok)
 
@@ -39,50 +39,84 @@ For HPC clusters where uv may have issues:
 
 ```bash
 module load Miniconda3/22.11.1-1
-conda create -n halucinator python=3.11
-conda activate halucinator
+conda create -n hallucinator python=3.11
+conda activate hallucinator
 pip install -e .
 ```
 
 ## Verify Installation
 
-Run a quick test:
+Run a quick test with a small model:
 
 ```bash
-uv run scripts/train.py training=fast model=small
+uv run scripts/train.py model=small training=fast
 ```
 
-This runs a minimal training loop with a small model to verify everything works.
+This runs a minimal training loop (1000 steps) with a small model to verify everything works.
 
 ## Dataset Setup
 
-The default dataset is VIOLA. To use other LeRobot datasets:
+HALlucinator uses LeRobot datasets from HuggingFace. The default configuration includes 30+ robotics datasets that are automatically downloaded on first use.
 
-### LeRobot v3.0 Format
+### Supported Datasets
 
-```bash
-python scripts/compute_norm_stats.py \
-  --repo-id=your_dataset_repo_id \
-  --output-dir=path/to/save/stats
+The default config (`configs/config.yaml`) includes:
+
+- **DROID** (`cadene/droid_1.0.1_v30`) - Large-scale robot manipulation
+- **TACO Play** (`lerobot/taco_play`) - Tabletop manipulation
+- **VIOLA** (`n3puiol/viola_lerobot`) - Multi-task manipulation
+- **Something-Something V2** (`n3puiol/something_something_v2_lerobot`) - Human video
+- And 25+ more datasets
+
+### Using a Single Dataset
+
+To train on a specific dataset, create a custom config or override:
+
+```yaml
+# configs/single_dataset.yaml
+defaults:
+  - config
+  - _self_
+
+datasets:
+  - repo_id: lerobot/taco_play
+    sequence_keys:
+      - action
+      - observation.images.rgb_static
+    image_key: observation.images.rgb_static
 ```
 
-### LeRobot v2.1 Format (Legacy)
+```bash
+uv run scripts/train.py --config-name=single_dataset
+```
 
-First download and convert:
+### Multi-View Datasets
+
+For datasets with multiple camera views, specify secondary image keys:
+
+```yaml
+datasets:
+  - repo_id: cadene/droid_1.0.1_v30
+    sequence_keys:
+      - action
+      - observation.images.exterior_1_left
+      - observation.images.wrist_left
+    image_key: observation.images.exterior_1_left
+    secondary_image_keys:
+      - observation.images.wrist_left
+```
+
+### LeRobot Dataset Conversion
+
+If you have a LeRobot v2.1 dataset that needs conversion to v3.0:
 
 ```bash
-# Download (requires lerobot==0.3.3)
-python ./scripts/download_dataset.py --repo-id=your_dataset_repo_id --revision=v2.1
-
-# Convert to v3.0 (requires lerobot>=0.4.0)
+# Requires lerobot>=0.4.0
 python -m lerobot.datasets.v30.convert_dataset_v21_to_v30 \
   --repo-id=your_dataset_repo_id \
   --branch v2.1 \
   --force-conversion \
   --push-to-hub=false
-
-# Compute normalization stats
-python scripts/compute_norm_stats.py --repo-id=your_dataset_repo_id --output-dir=path/to/save/stats
 ```
 
 ## Weights & Biases Setup
@@ -98,3 +132,21 @@ To disable WandB logging:
 ```bash
 uv run scripts/train.py training.wandb_enabled=false
 ```
+
+## GPU Memory Requirements
+
+| Model Size | Min VRAM | Recommended |
+|------------|----------|-------------|
+| Small (6 layers) | 16GB | 24GB |
+| Default (24 layers) | 24GB | 40GB+ |
+
+Tips for limited VRAM:
+- Use gradient accumulation: `training.gradient_accumulation_steps=4`
+- Reduce batch size: `training.batch_size=1`
+- Use fp16 instead of bf16: `training.amp_dtype=float16`
+
+## Next Steps
+
+- [Usage](usage) - Training and inference commands
+- [Configuration](configuration) - Full config reference
+- [Architecture](architecture) - Model design details

@@ -12,8 +12,9 @@ HALlucinator uses [Hydra](https://hydra.cc/) for configuration management. Confi
 
 ```
 configs/
-├── config.yaml          # Main config (defaults)
-├── pretrain.yaml        # Multi-dataset pretraining
+├── config.yaml          # Main config (multi-dataset pretraining)
+├── libero.yaml          # LIBERO finetuning config
+├── pretrain.yaml        # Alternative pretraining config
 ├── model/
 │   ├── default.yaml     # Full model (1024 hidden, 24 layers)
 │   └── small.yaml       # Small model (for testing)
@@ -27,13 +28,17 @@ configs/
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `in_channel` | 4 | VAE latent channels |
-| `hidden_size` | 1024 | Transformer hidden dimension (must match VJEPA2) |
+| `hidden_size` | 1024 | Transformer hidden dimension (must match VJEPA2 output) |
 | `num_heads` | 16 | Number of attention heads |
-| `num_layers` | 24 | Number of transformer layers |
-| `num_denoise_steps` | 12 | Diffusion denoising steps |
+| `num_layers` | 24 | Number of DiT blocks |
+| `num_denoise_steps` | 12 | Flow matching inference steps |
+| `image_channels` | 4 | VAE latent channels |
+| `video_channels` | 1024 | VJEPA2 feature dimension |
+| `vae_resolution` | 28 | VAE latent spatial size |
 | `vae_repo` | `stabilityai/sd-vae-ft-mse` | HuggingFace VAE model |
 | `vjepa_repo` | `facebook/vjepa2-vitl-fpc64-256` | HuggingFace VJEPA2 model |
+| `max_action_dim` | 32 | Max action dim (for variable-dim datasets) |
+| `max_state_dim` | 32 | Max state dim (for variable-dim datasets) |
 
 ### Model Presets
 
@@ -42,11 +47,12 @@ configs/
 hidden_size: 1024
 num_heads: 16
 num_layers: 24
+num_denoise_steps: 12
 ```
 
 **small** - Reduced model for testing:
 ```yaml
-hidden_size: 1024
+hidden_size: 512
 num_heads: 4
 num_layers: 6
 ```
@@ -55,14 +61,22 @@ num_layers: 6
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `batch_size` | 1 | Training batch size |
+| `batch_size` | 4 | Training batch size per GPU |
 | `learning_rate` | 1e-5 | Initial learning rate |
 | `num_train_steps` | 200000 | Total training steps |
 | `warmup_steps` | 5000 | LR warmup steps |
 | `weight_decay` | 1e-4 | AdamW weight decay |
 | `gradient_clip` | 1.0 | Gradient clipping norm |
 | `use_amp` | true | Mixed precision training |
-| `ema_decay` | 0.999 | EMA model decay rate |
+| `amp_dtype` | bfloat16 | AMP dtype (`bfloat16` or `float16`) |
+| `gradient_accumulation_steps` | 1 | Gradient accumulation for larger effective batch |
+| `use_compile` | true | Use `torch.compile()` for faster training |
+
+### EMA Configuration
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `ema_decay` | null | EMA decay rate (disabled by default to save VRAM) |
 
 ### Logging & Checkpoints
 
@@ -70,9 +84,10 @@ num_layers: 6
 |-----------|---------|-------------|
 | `log_interval` | 100 | Steps between log outputs |
 | `save_interval` | 5000 | Steps between checkpoints |
-| `eval_interval` | 1000 | Steps between evaluations |
+| `eval_interval` | 1000 | Steps between prediction visualization |
 | `checkpoint_dir` | `checkpoints` | Checkpoint save directory |
 | `wandb_enabled` | true | Enable WandB logging |
+| `log_sanity_check_images` | false | Log input images at step 0 |
 
 ### Optimizer Settings
 
@@ -81,8 +96,17 @@ num_layers: 6
 | `optimizer_type` | adamw | Optimizer type |
 | `adam_beta1` | 0.9 | Adam beta1 |
 | `adam_beta2` | 0.999 | Adam beta2 |
-| `lr_schedule` | cosine | LR schedule type |
+| `adam_eps` | 1e-8 | Adam epsilon |
+| `lr_schedule` | cosine | LR schedule (`cosine` or `constant`) |
 | `min_lr` | 1e-6 | Minimum learning rate |
+
+### Resume & Finetuning
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `resume` | false | Resume from checkpoint |
+| `resume_checkpoint` | null | Path to checkpoint file |
+| `reset_step` | false | Reset step counter when resuming (for finetuning) |
 
 ### DataLoader Settings
 
@@ -95,15 +119,27 @@ num_layers: 6
 
 ## Dataset Configuration
 
-Datasets are configured in the main config file:
+Datasets are configured as a list in the main config file:
 
 ```yaml
 datasets:
-  - repo_id: IPEC-COMMUNITY/viola_lerobot
+  - repo_id: cadene/droid_1.0.1_v30
     sequence_keys:
       - action
-      - observation.images.agentview_rgb
-    image_key: observation.images.agentview_rgb
+      - observation.images.exterior_1_left
+      - observation.images.wrist_left
+    image_key: observation.images.exterior_1_left
+    secondary_image_keys:
+      - observation.images.wrist_left
+
+  - repo_id: lerobot/taco_play
+    sequence_keys:
+      - action
+      - observation.images.rgb_static
+      - observation.images.rgb_gripper
+    image_key: observation.images.rgb_static
+    secondary_image_keys:
+      - observation.images.rgb_gripper
 ```
 
 | Parameter | Description |
@@ -111,13 +147,18 @@ datasets:
 | `repo_id` | HuggingFace dataset repository |
 | `sequence_keys` | Keys to load from dataset |
 | `image_key` | Primary image observation key |
+| `secondary_image_keys` | Additional camera view keys (optional) |
+| `action_key` | Action key (default: `action`) |
+| `state_key` | State key (default: `observation.state`) |
 
 ### Horizon Settings
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `history_len` | 5 | Number of past frames |
-| `future_len` | 5 | Number of future frames to predict |
+| `horizon` | 30 | Total sequence length (history + future) |
+| `horizon_skip` | 5 | Frame skip factor |
+
+The effective history and future lengths are `horizon / horizon_skip` each (e.g., 30/5 = 6 frames each).
 
 ## Usage Examples
 
@@ -133,4 +174,28 @@ uv run scripts/train.py model=small training=fast
 
 # Combine presets with overrides
 uv run scripts/train.py model=small training.num_train_steps=10000
+
+# Custom experiment name
+uv run scripts/train.py description=_my_experiment
+
+# Disable torch.compile (for debugging)
+uv run scripts/train.py training.use_compile=false
+
+# Use gradient accumulation for larger effective batch
+uv run scripts/train.py training.batch_size=2 training.gradient_accumulation_steps=4
+```
+
+## Distributed Training
+
+HALlucinator uses [Accelerate](https://huggingface.co/docs/accelerate) for distributed training:
+
+```bash
+# Single GPU (default)
+uv run scripts/train.py
+
+# Multi-GPU with accelerate
+accelerate launch scripts/train.py
+
+# Configure accelerate first
+accelerate config
 ```

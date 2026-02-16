@@ -43,8 +43,13 @@ def load_predictor(checkpoint_path: str, device: str = "cuda") -> Predictor:
     config_dict = checkpoint.get("config", {})
     model_config_dict = config_dict.get("model_config", {})
 
-    # Remove non-serializable fields
+    # Remove non-serializable or deprecated fields
     model_config_dict.pop("dtype", None)
+    model_config_dict.pop("use_scalar_tokenizer", None)
+
+    # Ensure new fields have defaults for old checkpoints
+    model_config_dict.setdefault("max_action_dim", 32)
+    model_config_dict.setdefault("max_state_dim", 32)
 
     # Create config
     config = PredictorConfig(**model_config_dict)
@@ -360,6 +365,7 @@ def run_inference(
 
     # Preprocess actions
     actions_tensor = None
+    action_mask = None
     if actions is not None:
         print("Preprocessing actions...")
         actions_tensor = preprocess_actions(
@@ -368,24 +374,21 @@ def run_inference(
             horizon_skip=horizon_skip,
             start_frame=start_frame,
         )
+        action_mask = torch.ones_like(actions_tensor, dtype=torch.bool)
         actions_tensor = actions_tensor.to(device)
+        action_mask = action_mask.to(device)
 
     # Preprocess state
     state_tensor = None
+    state_mask = None
     if robot_states:
         print("Preprocessing state...")
         state_tensor = preprocess_state(robot_states, start_frame=start_frame)
         if state_tensor is not None:
-            # Pad or truncate to match expected state_dim
-            if state_tensor.shape[-1] < config.state_dim:
-                padding = torch.zeros(
-                    state_tensor.shape[0], config.state_dim - state_tensor.shape[-1]
-                )
-                state_tensor = torch.cat([state_tensor, padding], dim=-1)
-            elif state_tensor.shape[-1] > config.state_dim:
-                state_tensor = state_tensor[:, : config.state_dim]
+            state_mask = torch.ones_like(state_tensor, dtype=torch.bool)
             state_tensor = state_tensor.to(device)
-            
+            state_mask = state_mask.to(device)
+
     print(f"State {state_tensor}")
 
     print(f"Input shapes - obs: {obs_tensor['image'].shape}, actions: {actions_tensor.shape if actions_tensor is not None else None}, state: {state_tensor.shape if state_tensor is not None else None}")
@@ -397,6 +400,8 @@ def run_inference(
             observation=obs_tensor,
             actions=actions_tensor,
             state=state_tensor,
+            action_mask=action_mask,
+            state_mask=state_mask,
             decode_to_images=decode_to_images,
             denoise_steps=24,
         )
@@ -500,21 +505,20 @@ def run_episode_inference(
 
         # Select actions
         actions_tensor = None
+        action_mask = None
         if actions is not None:
             act_idx = [min(t + ri, len(actions) - 1) for ri in action_indices]
             selected_actions = actions[act_idx]
             actions_tensor = torch.from_numpy(selected_actions).float().unsqueeze(0).to(device)
+            action_mask = torch.ones_like(actions_tensor, dtype=torch.bool)
 
         # Get state
         state_tensor = None
+        state_mask = None
         if robot_states:
             state_tensor = preprocess_state(robot_states, start_frame=t)
             if state_tensor is not None:
-                if state_tensor.shape[-1] < config.state_dim:
-                    padding = torch.zeros(state_tensor.shape[0], config.state_dim - state_tensor.shape[-1])
-                    state_tensor = torch.cat([state_tensor, padding], dim=-1)
-                elif state_tensor.shape[-1] > config.state_dim:
-                    state_tensor = state_tensor[:, :config.state_dim]
+                state_mask = torch.ones_like(state_tensor, dtype=torch.bool).to(device)
                 state_tensor = state_tensor.to(device)
 
         # Run prediction
@@ -523,6 +527,8 @@ def run_episode_inference(
                 observation={"image": obs_tensor},
                 actions=actions_tensor,
                 state=state_tensor,
+                action_mask=action_mask,
+                state_mask=state_mask,
                 decode_to_images=True,
             )
 

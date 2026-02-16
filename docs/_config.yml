@@ -1,7 +1,6 @@
 title: HALlucinator
 description: Video Prediction for Robotics using VAE-VJEPA2 Fusion
-theme: just-the-docs
-remote_theme: just-the-docs/just-the-docs  # Used by GitHub Pages
+remote_theme: just-the-docs/just-the-docs
 
 # Navigation
 nav_enabled: true
