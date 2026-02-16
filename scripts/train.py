@@ -642,8 +642,6 @@ def main(cfg: DictConfig) -> None:
         num_denoise_steps=cfg.model.num_denoise_steps,
         vae_repo=cfg.model.vae_repo,
         vjepa_repo=cfg.model.vjepa_repo,
-        state_dim=cfg.model.get("state_dim", 8),
-        action_dim=cfg.model.get("action_dim", 7),
         max_action_dim=cfg.model.get("max_action_dim", 32),
         max_state_dim=cfg.model.get("max_state_dim", 32),
         secondary_image_keys=all_secondary_keys,
