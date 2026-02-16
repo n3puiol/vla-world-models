@@ -6,7 +6,7 @@ nav_order: 1
 
 # HALlucinator
 
-Video prediction for robotics using VAE-VJEPA2 fusion and diffusion transformers.
+Video prediction for robotics using VAE-VJEPA2 fusion and flow matching.
 
 ---
 
@@ -16,31 +16,38 @@ HALlucinator is a machine learning framework for predicting future video frames 
 
 - **Stable Diffusion VAE** for image reconstruction in latent space
 - **VJEPA2** (Meta's video encoder) for semantic video understanding
-- **Cross-attention fusion** to combine VAE and VJEPA2 features
-- **Diffusion Transformer** for generating future frames
+- **Diffusion Transformer (DiT)** with factorized spatial-temporal attention
+- **Flow matching** for efficient training and inference
 
-The model is designed for robotics applications, supporting action and proprioceptive state conditioning.
+The model is designed for robotics applications, supporting action and proprioceptive state conditioning, with multi-view camera support.
 
 ## Features
 
-- Multi-dataset training with LeRobot integration
+- Multi-dataset training with 30+ LeRobot datasets
+- Multi-view camera support (primary + secondary views)
+- Flow matching with adaptive ODE solvers (Euler/Heun)
 - Hydra-based configuration management
-- Mixed precision training with AMP
+- Mixed precision training (bf16/fp16) with Accelerate
+- Distributed training support
+- `torch.compile` for faster training
+- Gradient checkpointing for memory efficiency
 - Weights & Biases experiment tracking
-- EMA model averaging
-- Checkpoint save/resume
+- Checkpoint save/resume with best model tracking
 
 ## Quick Start
 
 ```bash
 # Clone with submodules
-git clone --recurse-submodules https://github.com/n3puiol/HALlucinator.git
+git clone --recurse-submodules https://github.com/YOUR_USERNAME/HALlucinator.git
 cd HALlucinator
 
 # Install dependencies
 uv sync
 
-# Run training
+# Run training (small model for testing)
+uv run scripts/train.py model=small training=fast
+
+# Run full training
 uv run scripts/train.py
 ```
 
