@@ -13,7 +13,6 @@ datasets:
     image_key: observation.images.image
     secondary_image_keys:
       - observation.images.image2
-    action_key: action
 
 # Horizon settings
 horizon: 30
