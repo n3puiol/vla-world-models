@@ -302,7 +302,11 @@ class Trainer:
                 cleaned[k] = v
 
         unwrapped_model = self.accelerator.unwrap_model(self.model)
-        unwrapped_model.load_state_dict(cleaned)
+        # If model was torch.compiled, unwrap the OptimizedModule to get the original
+        if hasattr(unwrapped_model, "_orig_mod"):
+            unwrapped_model._orig_mod.load_state_dict(cleaned)
+        else:
+            unwrapped_model.load_state_dict(cleaned)
 
         if reset_step:
             # For fine-tuning: only load model weights, reset everything else
