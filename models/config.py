@@ -23,8 +23,6 @@ class PredictorConfig:
     vjepa_repo: str = "facebook/vjepa2-vitl-fpc64-256"
     num_fusion_layers: int = 4  # Number of VAE-VJEPA cross-attention layers
 
-    action_dim: int = 7
-    state_dim: int = 8
     max_action_dim: int = 32
     max_state_dim: int = 32
     horizon: int = 15
