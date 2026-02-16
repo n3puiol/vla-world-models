@@ -5,7 +5,7 @@ defaults:
 
 # Datasets (list of dataset configs)
 datasets:
-  - repo_id: cadene/droid_1.0.1_v30_compact_5
+  - repo_id: cadene/droid_1.0.1_v30
     sequence_keys:
       - action
       - observation.images.exterior_1_left
@@ -13,7 +13,13 @@ datasets:
     image_key: observation.images.exterior_1_left
     secondary_image_keys:
       - observation.images.wrist_left
-  
+
+  - repo_id: BrunoM42/fractal20220817_data_lerobot
+    sequence_keys:
+      - action
+      - observation.images.image
+    image_key: observation.images.image
+
   - repo_id: lerobot/taco_play
     sequence_keys:
       - action
@@ -245,10 +251,10 @@ datasets:
     secondary_image_keys:
       - observation.images.eye_in_hand_rgb
 
-  # - repo_id: n3puiol/something_something_v2_lerobot
-  #   sequence_keys:
-  #     - observation.images.image
-  #   image_key: observation.images.image
+  - repo_id: n3puiol/something_something_v2_lerobot
+    sequence_keys:
+      - observation.images.image
+    image_key: observation.images.image
 
 # Horizon settings
 horizon: 30
