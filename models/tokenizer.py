@@ -53,6 +53,12 @@ class ScalarTokenizer(nn.Module):
         """
         D = x.shape[-1]
 
+        if D > self.max_dim:
+            raise ValueError(
+                f"Input dimension {D} exceeds max_dim {self.max_dim}. "
+                f"Increase max_action_dim or max_state_dim in config."
+            )
+
         # [... , D, 1] -> [..., D, hidden_size]
         tokens = self.scalar_embed(x.unsqueeze(-1))
 

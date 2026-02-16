@@ -37,8 +37,6 @@ configs/
 | `vae_resolution` | 28 | VAE latent spatial size |
 | `vae_repo` | `stabilityai/sd-vae-ft-mse` | HuggingFace VAE model |
 | `vjepa_repo` | `facebook/vjepa2-vitl-fpc64-256` | HuggingFace VJEPA2 model |
-| `action_dim` | 7 | Action dimension |
-| `state_dim` | 8 | State dimension |
 | `max_action_dim` | 32 | Max action dim (for variable-dim datasets) |
 | `max_state_dim` | 32 | Max state dim (for variable-dim datasets) |
 
@@ -54,7 +52,7 @@ num_denoise_steps: 12
 
 **small** - Reduced model for testing:
 ```yaml
-hidden_size: 1024
+hidden_size: 512
 num_heads: 4
 num_layers: 6
 ```

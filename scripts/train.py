@@ -155,7 +155,9 @@ class Trainer:
             mixed_precision = "no"
 
         # Create Accelerator
-        ddp_kwargs = DistributedDataParallelKwargs(static_graph=True)
+        # Use find_unused_parameters=True because the model has data-dependent branches
+        # (secondary-view conditioning may be present for some batches and absent for others)
+        ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
         self.accelerator = Accelerator(
             mixed_precision=mixed_precision,
             gradient_accumulation_steps=config.gradient_accumulation_steps,
@@ -374,42 +376,47 @@ class Trainer:
         # Backward pass (Accelerate handles scaling and gradient sync)
         self.accelerator.backward(loss)
 
-        # Gradient clipping
-        if self.config.gradient_clip > 0:
-            self.accelerator.clip_grad_norm_(
-                self.accelerator.unwrap_model(self.model).get_trainable_parameters(),
-                self.config.gradient_clip,
-            )
-
-        # Compute gradient and parameter norms BEFORE zero_grad (Issue #1)
+        # Initialize norms (will be computed only on sync_gradients)
         grad_norm = 0.0
         param_norm = 0.0
-        for p in self.accelerator.unwrap_model(self.model).get_trainable_parameters():
-            param_norm += p.data.norm(2).item() ** 2
-            if p.grad is not None:
-                grad_norm += p.grad.data.norm(2).item() ** 2
 
-        self.optimizer.step()
-        self.optimizer.zero_grad()
+        # Only perform optimizer operations on actual gradient sync (real optimizer steps)
+        if self.accelerator.sync_gradients:
+            # Gradient clipping
+            if self.config.gradient_clip > 0:
+                self.accelerator.clip_grad_norm_(
+                    self.accelerator.unwrap_model(self.model).get_trainable_parameters(),
+                    self.config.gradient_clip,
+                )
 
-        # Update EMA
-        if self.ema is not None:
-            self.ema.update()
+            # Compute gradient and parameter norms BEFORE zero_grad
+            for p in self.accelerator.unwrap_model(self.model).get_trainable_parameters():
+                param_norm += p.data.norm(2).item() ** 2
+                if p.grad is not None:
+                    grad_norm += p.grad.data.norm(2).item() ** 2
 
-        # Update scheduler
-        if self.scheduler is not None and self.step >= self.config.warmup_steps:
-            self.scheduler.step()
+            # Optimizer step
+            self.optimizer.step()
+            self.optimizer.zero_grad()
+
+            # Update EMA only on optimizer steps
+            if self.ema is not None:
+                self.ema.update()
+
+            # Update scheduler only on optimizer steps
+            if self.scheduler is not None and self.step >= self.config.warmup_steps:
+                self.scheduler.step()
+
+            # Increment step on actual optimizer steps
+            self.step += 1
 
         metrics = {
             'loss': loss.detach().item(),
             'lr': self.get_lr(),
-            'grad_norm': grad_norm ** 0.5,
-            'param_norm': param_norm ** 0.5,
+            'grad_norm': grad_norm ** 0.5 if self.accelerator.sync_gradients else 0.0,
+            'param_norm': param_norm ** 0.5 if self.accelerator.sync_gradients else 0.0,
         }
 
-        # Only increment step on actual optimizer steps (Issue #2)
-        if self.accelerator.sync_gradients:
-            self.step += 1
         return metrics
 
     @torch.no_grad()
@@ -566,33 +573,35 @@ class Trainer:
                         accumulated_metrics[k] = []
                     accumulated_metrics[k].append(v)
 
-                # Logging (main process only)
-                if self.is_main and self.step % self.config.log_interval == 0 and self.step > 0:
-                    avg_metrics = {
-                        k: sum(v) / len(v) for k, v in accumulated_metrics.items()
-                    }
-                    log_str = ", ".join(f"{k}={v:.4f}" for k, v in avg_metrics.items())
-                    pbar.write(f"Step {self.step}: {log_str}")
+                # Only perform step-based operations on actual optimizer steps
+                if self.accelerator.sync_gradients:
+                    # Logging (main process only)
+                    if self.is_main and self.step % self.config.log_interval == 0 and self.step > 0:
+                        avg_metrics = {
+                            k: sum(v) / len(v) for k, v in accumulated_metrics.items()
+                        }
+                        log_str = ", ".join(f"{k}={v:.4f}" for k, v in avg_metrics.items())
+                        pbar.write(f"Step {self.step}: {log_str}")
 
-                    if self.config.wandb_enabled:
-                        wandb.log(avg_metrics, step=self.step)
+                        if self.config.wandb_enabled:
+                            wandb.log(avg_metrics, step=self.step)
 
-                    accumulated_metrics = {}
+                        accumulated_metrics = {}
 
-                # Checkpointing
-                if self.step % self.config.save_interval == 0 and self.step > 0:
-                    avg_loss = sum(accumulated_metrics.get('loss', [metrics['loss']])) / max(len(accumulated_metrics.get('loss', [1])), 1)
-                    self.save_checkpoint(self.step, loss=avg_loss)
+                    # Checkpointing
+                    if self.step % self.config.save_interval == 0 and self.step > 0:
+                        avg_loss = sum(accumulated_metrics.get('loss', [metrics['loss']])) / max(len(accumulated_metrics.get('loss', [1])), 1)
+                        self.save_checkpoint(self.step, loss=avg_loss)
 
-                # Log predicted future images (main process only)
-                if self.is_main and self.config.wandb_enabled and self.step % self.config.eval_interval == 0 and self.step > 0:
-                    self._log_predictions(observation, actions, state, self.step,
-                                          action_mask=action_mask, state_mask=state_mask,
-                                          secondary_images=secondary_images)
+                    # Log predicted future images (main process only)
+                    if self.is_main and self.config.wandb_enabled and self.step % self.config.eval_interval == 0 and self.step > 0:
+                        self._log_predictions(observation, actions, state, self.step,
+                                              action_mask=action_mask, state_mask=state_mask,
+                                              secondary_images=secondary_images)
 
-                # Update progress bar
-                if self.is_main:
-                    pbar.update(1)
+                    # Update progress bar
+                    if self.is_main:
+                        pbar.update(1)
 
                 if self.step >= self.config.num_train_steps:
                     break

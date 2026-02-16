@@ -38,6 +38,19 @@ class NormStat:
     std: np.ndarray
     min: np.ndarray
     max: np.ndarray
+    _tensor_cache: dict = dataclasses.field(default_factory=dict, repr=False)
+
+    def get_tensors(self, dim: int, dtype: torch.dtype, device: torch.device) -> dict:
+        """Get cached tensors for normalization, creating if needed."""
+        cache_key = (dim, dtype, device)
+        if cache_key not in self._tensor_cache:
+            self._tensor_cache[cache_key] = {
+                "mean": torch.tensor(self.mean[:dim], dtype=dtype, device=device),
+                "std": torch.tensor(self.std[:dim], dtype=dtype, device=device),
+                "min": torch.tensor(self.min[:dim], dtype=dtype, device=device),
+                "max": torch.tensor(self.max[:dim], dtype=dtype, device=device),
+            }
+        return self._tensor_cache[cache_key]
  
 
 @dataclasses.dataclass
@@ -119,10 +132,9 @@ class Observation:
         3. Clamp: ensures [-1, 1] for any out-of-distribution values
         """
         dim = x.shape[-1]
-        mean = torch.tensor(stats.mean[:dim], dtype=x.dtype, device=x.device)
-        std = torch.tensor(stats.std[:dim], dtype=x.dtype, device=x.device)
-        min_val = torch.tensor(stats.min[:dim], dtype=x.dtype, device=x.device)
-        max_val = torch.tensor(stats.max[:dim], dtype=x.dtype, device=x.device)
+        tensors = stats.get_tensors(dim, x.dtype, x.device)
+        mean, std = tensors["mean"], tensors["std"]
+        min_val, max_val = tensors["min"], tensors["max"]
 
         # Z-score normalize
         std_safe = std.clamp(min=1e-6)
