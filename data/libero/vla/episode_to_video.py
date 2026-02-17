@@ -2,11 +2,11 @@
 """
 Convert saved episode observations to a video.
 
-This script reads episode data saved by generate_observation.py and creates
+This script reads episode data saved by generate_episode.py and creates
 a video from the image observations.
 
 Usage:
-    python eval/observation_to_video.py --input_path samples/episode_data.pt --output_path samples/episode_video.mp4
+    python data/libero/vla/episode_to_video.py --input_path samples/episode_data.pt --output_path samples/episode_video.mp4
 """
 
 import argparse

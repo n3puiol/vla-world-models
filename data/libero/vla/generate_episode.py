@@ -6,7 +6,7 @@ This script creates an episode for a specific task and suite in the LIBERO envir
 uses a policy to select actions, and saves the observations and states to a file.
 
 Usage:
-    python eval/generate_observation.py --suite libero_10 --task_id 0 --output_path samples/episode_data.pt
+    python data/libero/vla/generate_episode.py --suite libero_10 --task_id 0 --output_path samples/episode_data.pt
 """
 
 import argparse
