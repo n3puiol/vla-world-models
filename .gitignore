@@ -20,3 +20,5 @@ checkpoints/
 
 exp
 samples
+slurm/scripts/epic_kitchens
+slurm/scripts/libero
