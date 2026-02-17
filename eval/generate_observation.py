@@ -32,6 +32,8 @@ def generate_episode(
     device: str = "cuda",
     seed: int = 0,
     max_steps: int | None = None,
+    perturb_prob: float = 0.0,
+    perturb_scale: float = 0.2,
 ):
     """
     Generate an episode from the LIBERO environment using a policy.
@@ -44,6 +46,8 @@ def generate_episode(
         device: Device to run inference on
         seed: Random seed for reproducibility
         max_steps: Maximum steps per episode (None uses environment default)
+        perturb_prob: Probability of perturbing action at each step (0.0 to disable)
+        perturb_scale: Scale of Gaussian noise added when perturbing actions
     """
     print(f"Generating episode for suite={suite}, task_id={task_id}")
     print(f"Using policy: {policy_path}")
@@ -131,17 +135,10 @@ def generate_episode(
         # Store processed observation
         all_processed_observations.append(deepcopy(processed_obs))
 
-        # Extract robot state from processed observation if available
-        # if "observation.state" in processed_obs:
-        # all_robot_states.append(deepcopy(processed_obs["observation.state"]))
-
         # Get action from policy
         with torch.inference_mode():
             action = policy.select_action(processed_obs)
         action = postprocessor(action)
-
-        # Save action before env_postprocessor
-        # action_numpy = action.to("cpu").numpy()
 
         # Apply environment postprocessor
         action_transition = {"action": action}
@@ -149,8 +146,8 @@ def generate_episode(
         action_env = action_transition["action"]
         
         # randomly perturb action for exploration
-        # if step < max_steps // 2:
-        #     action_env += torch.randn_like(action_env) * 0.1
+        if perturb_prob > 0 and np.random.rand() < perturb_prob:
+            action_env += torch.randn_like(action_env) * perturb_scale
         
         all_actions.append(action_env)
 
@@ -284,6 +281,18 @@ def main():
         default=None,
         help="Maximum steps per episode (None uses environment default)",
     )
+    parser.add_argument(
+        "--perturb_prob",
+        type=float,
+        default=0.0,
+        help="Probability of perturbing action at each step (0.0 to disable)",
+    )
+    parser.add_argument(
+        "--perturb_scale",
+        type=float,
+        default=0.2,
+        help="Scale of Gaussian noise added when perturbing actions",
+    )
 
     args = parser.parse_args()
 
@@ -295,6 +304,8 @@ def main():
         device=args.device,
         seed=args.seed,
         max_steps=args.max_steps,
+        perturb_prob=args.perturb_prob,
+        perturb_scale=args.perturb_scale,
     )
 
 
