@@ -5,14 +5,11 @@ defaults:
 
 # Multiple datasets (concatenated)
 datasets:
-  - repo_id: cadene/droid_1.0.1_v30
+  - repo_id: BrunoM42/fractal20220817_data_lerobot
     sequence_keys:
       - action
-      - observation.images.exterior_1_left
-      - observation.images.wrist_left
-    image_key: observation.images.exterior_1_left
-    secondary_image_keys:
-      - observation.images.wrist_left
+      - observation.images.image
+    image_key: observation.images.image
 
 # Horizon settings
 horizon: 30
