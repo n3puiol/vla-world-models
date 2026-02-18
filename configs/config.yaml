@@ -245,15 +245,10 @@ datasets:
     secondary_image_keys:
       - observation.images.eye_in_hand_rgb
 
-  # Video-only dataset (no actions) - used for video prediction pretraining
-  - repo_id: n3puiol/something_something_v2_lerobot
-    sequence_keys:
-      - observation.images.image
-    image_key: observation.images.image
-
 # Horizon settings
 horizon: 30
 horizon_skip: 5
+disable_secondary_images: true
 
 # Experiment settings
 description: ""

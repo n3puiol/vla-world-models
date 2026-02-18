@@ -641,6 +641,11 @@ def main(cfg: DictConfig) -> None:
         data_configs.append(data_config)
         logging.info(f"Added dataset: {ds_cfg.repo_id}")
 
+    # Apply global override before collecting secondary keys
+    if cfg.get('disable_secondary_images', False):
+        for dc in data_configs:
+            dc.secondary_image_keys = []
+
     # Collect unique secondary image keys across all datasets
     all_secondary_keys = []
     for dc in data_configs:
