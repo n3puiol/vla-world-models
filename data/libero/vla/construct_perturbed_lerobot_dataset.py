@@ -393,10 +393,8 @@ def construct_dataset(
 
         # Random perturbation parameters
         seed = random.randint(0, 10000)
-        # perturb_prob = random.uniform(0, 0.05)
-        # perturb_scale = random.uniform(0, 0.2)
-        perturb_prob = 0
-        perturb_scale = 0
+        perturb_prob = random.uniform(0, 0.3)
+        perturb_scale = random.uniform(0, 0.3)
 
         logging.info(
             f"Episode {ep_idx}: suite={suite}, task={task_id}, "
