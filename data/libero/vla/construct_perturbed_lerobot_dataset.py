@@ -19,7 +19,6 @@ import logging
 import os
 import random
 import time
-from copy import deepcopy
 from pathlib import Path
 
 os.environ["FFREPORT"] = ""
@@ -33,14 +32,15 @@ av.logging.set_level(av.logging.PANIC)
 import cv2
 import numpy as np
 import torch
-from tqdm import tqdm, trange
+from tqdm import tqdm
 
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
 from lerobot.envs.configs import LiberoEnv as LiberoEnvConfig
-from lerobot.envs.factory import make_env, make_env_pre_post_processors
-from lerobot.envs.utils import add_envs_task, preprocess_observation
-from lerobot.policies.factory import make_policy, make_pre_post_processors
+from lerobot.envs.factory import make_env
+from lerobot.policies.factory import make_policy
+
+from episode_utils import check_success, get_task_description, make_preprocessors, run_episode_loop
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -173,8 +173,7 @@ def generate_single_episode(
     """Generate a single episode using the VLA policy.
 
     Returns:
-        Dict with processed_observations, actions, robot_states, task_description,
-        success, n_steps. Or None on failure.
+        Dict with observations, actions, task_description, success, n_steps. Or None on failure.
     """
     try:
         envs = make_env(cfg=env_cfg, n_envs=1, use_async_envs=False)
@@ -184,95 +183,35 @@ def generate_single_episode(
         return None
 
     try:
-        # Create preprocessors
-        preprocessor_overrides = {
-            "device_processor": {"device": str(policy.config.device)},
-        }
-        preprocessor, postprocessor = make_pre_post_processors(
+        preprocessor, postprocessor, env_preprocessor, env_postprocessor = make_preprocessors(
             policy_cfg=policy_cfg,
-            pretrained_path=policy_path,
-            preprocessor_overrides=preprocessor_overrides,
-        )
-        env_preprocessor, env_postprocessor = make_env_pre_post_processors(
+            policy_path=policy_path,
             env_cfg=env_cfg,
-            policy_cfg=policy_cfg,
         )
 
-        # Run the episode
-        policy.reset()
-        observation, info = vec_env.reset(seed=[seed])
+        result = run_episode_loop(
+            vec_env=vec_env,
+            policy=policy,
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+            env_preprocessor=env_preprocessor,
+            env_postprocessor=env_postprocessor,
+            seed=seed,
+            perturb_prob=perturb_prob,
+            perturb_scale=perturb_scale,
+            max_steps=max_steps,
+        )
 
-        all_processed_observations = []
-        all_actions = []
-
-        env_max_steps = vec_env.call("_max_episode_steps")[0]
-        if max_steps is None:
-            max_steps = env_max_steps
-
-        done = np.array([False])
-        step = 0
-
-        while not np.all(done) and step < max_steps:
-            # Preprocess observation for policy
-            processed_obs = preprocess_observation(observation)
-            processed_obs = add_envs_task(vec_env, processed_obs)
-            processed_obs = env_preprocessor(processed_obs)
-            processed_obs = preprocessor(processed_obs)
-
-            all_processed_observations.append(deepcopy(processed_obs))
-
-            # Get action from policy
-            with torch.inference_mode():
-                action = policy.select_action(processed_obs)
-            action = postprocessor(action)
-
-            # Apply environment postprocessor
-            action_transition = {"action": action}
-            action_transition = env_postprocessor(action_transition)
-            action_env = action_transition["action"]
-
-            # Randomly perturb action
-            if perturb_prob > 0 and np.random.rand() < perturb_prob:
-                action_env = action_env + torch.randn_like(action_env) * perturb_scale
-
-            all_actions.append(action_env.cpu().numpy().flatten())
-
-            # Step environment
-            action_env_numpy = action_env.to("cpu").numpy()
-            observation, reward, terminated, truncated, info = vec_env.step(action_env_numpy)
-
-            done = terminated | truncated | done
-            step += 1
-
-        # Final observation
-        processed_obs = preprocess_observation(observation)
-        processed_obs = add_envs_task(vec_env, processed_obs)
-        processed_obs = env_preprocessor(processed_obs)
-        processed_obs = preprocessor(processed_obs)
-        all_processed_observations.append(deepcopy(processed_obs))
-
-        # Get task description
-        task_description = ""
-        if hasattr(vec_env.envs[0], "task_description"):
-            task_description = vec_env.envs[0].task_description
-        elif hasattr(vec_env.envs[0], "task"):
-            task_description = vec_env.envs[0].task
-
-        # Check success
-        success = False
-        if "final_info" in info:
-            final_info = info["final_info"]
-            if isinstance(final_info, dict) and "is_success" in final_info:
-                success = bool(final_info["is_success"])
-
+        task_description = get_task_description(vec_env)
+        success = check_success(result["infos"])
         vec_env.close()
 
         return {
-            "observations": all_processed_observations,
-            "actions": all_actions,
+            "observations": result["observations"],
+            "actions": result["actions"],
             "task_description": task_description,
             "success": success,
-            "n_steps": step,
+            "n_steps": result["n_steps"],
             "suite": suite,
             "task_id": task_id,
             "seed": seed,
