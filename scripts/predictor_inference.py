@@ -6,7 +6,7 @@ This script loads episode data saved by generate_observation.py and uses
 the Predictor model to predict future frames.
 
 Usage:
-    python eval/predictor_inference.py \
+    python scripts/predictor_inference.py \
         --episode_path samples/episode_data.pt \
         --checkpoint_path checkpoints/predictor/checkpoint_latest.pt \
         --output_path samples/predictions.pt
