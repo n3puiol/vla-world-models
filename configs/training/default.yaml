@@ -1,5 +1,5 @@
 # Training configuration
-batch_size: 4
+batch_size: 1
 learning_rate: 1e-5
 num_train_steps: 200000
 warmup_steps: 5000
@@ -21,8 +21,9 @@ wandb_enabled: true
 log_sanity_check_images: false
 
 # Resume
-resume: false
+resume: false 
 resume_checkpoint: null
+reset_step: false
 
 # Optimizer
 optimizer_type: adamw

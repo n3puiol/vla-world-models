@@ -44,12 +44,6 @@ datasets:
     secondary_image_keys:
       - observation.images.image_wrist
   
-  - repo_id: lerobot/berkeley_rpt
-    sequence_keys:
-      - action
-      - observation.images.hand_image
-    image_key: observation.images.hand_image
-  
   - repo_id: lerobot/toto
     sequence_keys:
       - action
