@@ -5,9 +5,9 @@ defaults:
 
 # Multiple datasets (concatenated)
 datasets:
-  - repo_id: BrunoM42/fractal20220817_data_lerobot
+  - repo_id: builddotai/Egocentric-100K
+    streaming: true
     sequence_keys:
-      - action
       - observation.images.image
     image_key: observation.images.image
 

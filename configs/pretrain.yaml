@@ -15,6 +15,13 @@ datasets:
       - observation.images.image
     image_key: observation.images.image
 
+  - repo_id: builddotai/Egocentric-100K
+    streaming: true
+    sequence_keys:
+      - observation.images.image
+    image_key: observation.images.image
+
+
 # Horizon settings
 horizon: 30
 horizon_skip: 5
