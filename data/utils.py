@@ -31,7 +31,8 @@ class LeRobotDataConfig:
             state=self.state_key, task=self.task_key,
             secondary_images=self.secondary_image_keys,
         )
-    
+
+
 @dataclasses.dataclass
 class NormStat:
     mean: np.ndarray
