@@ -55,9 +55,9 @@ def create_lerobot_dataset(data_config: LeRobotDataConfig, horizon: int, horizon
     delta_timestamps = {
         data_config.image_key: [t / dataset_meta.fps for t in range(-horizon, horizon, horizon_skip)],
     }
-    # Secondary image keys: history only (conditioning, not predicted)
+    # Secondary image keys: current frame only (conditioning, not predicted)
     for sec_key in data_config.secondary_image_keys:
-        delta_timestamps[sec_key] = [t / dataset_meta.fps for t in range(-horizon, 0, horizon_skip)]
+        delta_timestamps[sec_key] = [0.0]
     if data_config.action_key in dataset_meta.features:
         delta_timestamps[data_config.action_key] = [t / dataset_meta.fps for t in range(0, horizon, horizon_skip)]
 
