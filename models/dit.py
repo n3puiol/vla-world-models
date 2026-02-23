@@ -474,16 +474,15 @@ class DiffusionTransformer(nn.Module):
             [TransformerBlock(hidden_size, num_heads, mlp_ratio=2.0) for _ in range(history_fusion_layers)]
         )
 
-        # Image history fusion transformer
-        self.image_history_fusion = nn.ModuleList(
+        # Joint context fusion (primary + secondary views fused together)
+        self.context_fusion = nn.ModuleList(
             [TransformerBlock(hidden_size, num_heads, mlp_ratio=2.0) for _ in range(history_fusion_layers)]
         )
 
-        # Secondary view fusion (shares image_encoder Linear with primary)
+        # Learned view identity embedding: index 0=primary, 1..V=secondary cameras
         if num_secondary_views > 0:
-            self.secondary_image_fusion = nn.ModuleList(
-                [TransformerBlock(hidden_size, num_heads, mlp_ratio=2.0) for _ in range(history_fusion_layers)]
-            )
+            self.view_embedding = nn.Embedding(1 + num_secondary_views, hidden_size)
+            nn.init.zeros_(self.view_embedding.weight)
 
         # DiT blocks with alternating spatial/temporal attention
         self.blocks = nn.ModuleList(
@@ -504,20 +503,56 @@ class DiffusionTransformer(nn.Module):
         nn.init.zeros_(self.final_linear.weight)
         nn.init.zeros_(self.final_linear.bias)
 
-    def encode_image_history(self, image_history: torch.Tensor) -> torch.Tensor:
-        """Encode image history features."""
-        b, t, n, _ = image_history.shape
-        image_hist = self.image_encoder(image_history)
+    def encode_context(
+        self,
+        image_history: torch.Tensor,
+        secondary_histories: list[torch.Tensor] | None,
+    ) -> torch.Tensor:
+        """Jointly encode primary and secondary view tokens with view identity embeddings.
 
-        # Flatten and fuse
-        img_hist_flat = image_hist.reshape(b, t * n, -1)
-        for fusion_block in self.image_history_fusion:
-            if self.training:
-                img_hist_flat = checkpoint(fusion_block, img_hist_flat, use_reentrant=False)
-            else:
-                img_hist_flat = fusion_block(img_hist_flat)
+        Primary history and secondary current-frame tokens are concatenated before
+        the fusion transformer, enabling cross-view self-attention during encoding.
 
-        return img_hist_flat
+        Args:
+            image_history: Primary VAE latents [B, T_hist, N, C_img]
+            secondary_histories: List of [B, T_sec, N, C_img] secondary view latents, or None
+
+        Returns:
+            context: [B, T_hist*N + sum(T_sec_i*N), hidden_size]
+        """
+        b, t_hist, n, _ = image_history.shape
+        primary_flat = self.image_encoder(image_history).reshape(b, t_hist * n, -1)
+        # [B, T_hist*N, hidden_size]
+
+        has_secondary = (
+            secondary_histories
+            and self.num_secondary_views > 0
+            and hasattr(self, "view_embedding")
+        )
+
+        if not has_secondary:
+            x = primary_flat
+            for blk in self.context_fusion:
+                x = checkpoint(blk, x, use_reentrant=False) if self.training else blk(x)
+            return x  # [B, T_hist*N, hidden_size]
+
+        # Tag primary tokens with view index 0
+        v0 = torch.zeros(1, dtype=torch.long, device=image_history.device)
+        primary_flat = primary_flat + self.view_embedding(v0)  # broadcasts over [B, T_hist*N]
+
+        all_seqs = [primary_flat]
+        for i, hist in enumerate(secondary_histories):
+            b_s, t_sec, n_s, _ = hist.shape
+            flat = self.image_encoder(hist).reshape(b_s, t_sec * n_s, -1)
+            vi = torch.tensor([i + 1], dtype=torch.long, device=hist.device)
+            flat = flat + self.view_embedding(vi)  # broadcasts over [B, T_sec*N]
+            all_seqs.append(flat)
+
+        # Concatenate all views then run joint cross-view fusion
+        x = torch.cat(all_seqs, dim=1)  # [B, T_hist*N + sum(T_sec_i*N), hidden_size]
+        for blk in self.context_fusion:
+            x = checkpoint(blk, x, use_reentrant=False) if self.training else blk(x)
+        return x
 
     def encode_vjepa_context(self, video_history: torch.Tensor) -> torch.Tensor:
         """Encode V-JEPA history as conditioning context."""
@@ -533,36 +568,6 @@ class DiffusionTransformer(nn.Module):
                 vjepa_flat = fusion_block(vjepa_flat)
 
         return vjepa_flat
-
-    def encode_secondary_history(self, secondary_histories: list[torch.Tensor]) -> torch.Tensor | None:
-        """Encode secondary view history features as additional conditioning context.
-
-        Args:
-            secondary_histories: List of [B, T_hist, N, C_img] VAE latent tensors.
-
-        Returns:
-            Fused secondary context [B, sum(T_hist*N), hidden_size] or None.
-        """
-        if not secondary_histories:
-            return None
-        if not hasattr(self, 'secondary_image_fusion') or not self.secondary_image_fusion:
-            return None
-
-        all_secondary = []
-        for hist in secondary_histories:
-            b, t, n, _ = hist.shape
-            encoded = self.image_encoder(hist)  # shared Linear
-            all_secondary.append(encoded.reshape(b, t * n, -1))
-
-        combined = torch.cat(all_secondary, dim=1)
-
-        for fusion_block in self.secondary_image_fusion:
-            if self.training:
-                combined = checkpoint(fusion_block, combined, use_reentrant=False)
-            else:
-                combined = fusion_block(combined)
-
-        return combined
 
     def forward(
         self,
@@ -600,15 +605,9 @@ class DiffusionTransformer(nn.Module):
         # Encode timestep
         t_embedding = self.time_encoder(torch.log(timestep + 1e-8))
 
-        # Encode history contexts
-        image_context = self.encode_image_history(image_history)
+        # Encode history contexts (joint cross-view fusion when secondary views present)
+        image_context = self.encode_context(image_history, secondary_image_histories)
         vjepa_context = self.encode_vjepa_context(video_history)
-
-        # Encode and concatenate secondary view context
-        if secondary_image_histories and self.num_secondary_views > 0:
-            secondary_context = self.encode_secondary_history(secondary_image_histories)
-            if secondary_context is not None:
-                image_context = torch.cat([image_context, secondary_context], dim=1)
 
         # Process through DiT blocks
         for i, block in enumerate(self.blocks):
