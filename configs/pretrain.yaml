@@ -3,13 +3,13 @@ defaults:
   - training: default
   - _self_
 
-# Multiple datasets (concatenated)
+# Video-only dataset (no actions) - used for video prediction pretraining
 datasets:
-  # Video-only dataset (no actions) - used for video prediction pretraining
   - repo_id: n3puiol/something_something_v2_lerobot
     sequence_keys:
       - observation.images.image
     image_key: observation.images.image
+    
   - repo_id: n3puiol/epic_kitchens_100_lerobot
     sequence_keys:
       - observation.images.image
