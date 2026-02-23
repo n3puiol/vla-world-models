@@ -65,6 +65,11 @@ def get_features(image_height: int, image_width: int, state_dim: int) -> dict:
             "shape": (image_height, image_width, 3),
             "names": ["height", "width", "channels"],
         },
+        "observation.images.wrist": {
+            "dtype": "video",
+            "shape": (image_height, image_width, 3),
+            "names": ["height", "width", "channels"],
+        },
         "observation.state": {
             "dtype": "float32",
             "shape": (state_dim,),
@@ -137,6 +142,57 @@ def extract_frame_image(
         img = cv2.resize(img, (image_size[1], image_size[0]))
 
     # Ensure uint8
+    if img.dtype != np.uint8:
+        img = img.clip(0, 255).astype(np.uint8)
+
+    return img
+
+
+def extract_wrist_image(
+    obs: dict,
+    image_size: tuple[int, int] = IMAGE_SIZE,
+) -> np.ndarray | None:
+    """Extract the wrist (eye-in-hand) image from a VLA observation dict.
+
+    Looks for robot0_eye_in_hand_image in the pixels dict, or
+    observation.images.wrist in the processed format.
+
+    Returns:
+        uint8 HWC RGB numpy array of shape (H, W, 3), or None if not found.
+    """
+    img = None
+
+    # Try processed observation format
+    if "observation.images.wrist" in obs:
+        img = obs["observation.images.wrist"]
+        if isinstance(img, torch.Tensor):
+            img = img.cpu().numpy()
+        if img.ndim == 4:
+            img = img[0]
+        if img.ndim == 3 and img.shape[0] in [1, 3]:
+            img = np.transpose(img, (1, 2, 0))
+        if img.dtype != np.uint8:
+            img_min, img_max = img.min(), img.max()
+            if img_max - img_min > 1e-8:
+                img = (img - img_min) / (img_max - img_min) * 255
+            else:
+                img = np.zeros_like(img)
+            img = img.clip(0, 255).astype(np.uint8)
+
+    # Try raw observation format (pixels dict)
+    if img is None and "pixels" in obs:
+        pixels = obs["pixels"]
+        if isinstance(pixels, dict) and "robot0_eye_in_hand_image" in pixels:
+            img = pixels["robot0_eye_in_hand_image"]
+            if isinstance(img, np.ndarray) and img.ndim == 4:
+                img = img[0]
+
+    if img is None:
+        return None
+
+    if img.shape[:2] != image_size:
+        img = cv2.resize(img, (image_size[1], image_size[0]))
+
     if img.dtype != np.uint8:
         img = img.clip(0, 255).astype(np.uint8)
 
@@ -374,8 +430,11 @@ def construct_dataset(
                 logging.warning(f"No image at frame {frame_idx} of episode {ep_idx}, skipping frame.")
                 continue
 
+            wrist_img = extract_wrist_image(obs, image_size=img_size)
+
             frame_data = {
                 "observation.images.primary": img,
+                "observation.images.wrist": wrist_img if wrist_img is not None else np.zeros((*img_size, 3), dtype=np.uint8),
                 "action": np.array(actions[frame_idx], dtype=np.float32),
                 "task": task_description,
             }
