@@ -86,6 +86,9 @@ class TrainingConfig:
     wandb_enabled: bool = True
     log_sanity_check_images: bool = False
 
+    # Maximum number of checkpoints to keep (0 = keep all)
+    max_checkpoints: int = 0
+
     # Resume
     resume: bool = False
     resume_checkpoint: Optional[str] = None
@@ -235,10 +238,18 @@ class Trainer:
             return
 
         unwrapped_model = self.accelerator.unwrap_model(self.model)
+
+        # Only save trainable parameters (excludes frozen VAE & V-JEPA weights)
+        trainable_names = {name for name, p in unwrapped_model.named_parameters() if p.requires_grad}
+        trainable_state_dict = {
+            name: param for name, param in unwrapped_model.state_dict().items()
+            if name in trainable_names
+        }
+
         checkpoint = {
             'step': step,
             'epoch': self.epoch,
-            'model_state_dict': unwrapped_model.state_dict(),
+            'model_state_dict': trainable_state_dict,
             'optimizer_state_dict': self.optimizer.state_dict(),
             'config': dataclasses.asdict(self.config),
             'best_loss': self.best_loss,
@@ -285,6 +296,21 @@ class Trainer:
             latest_path.unlink()
         latest_path.symlink_to(checkpoint_path.name)
 
+        # Prune old checkpoints if max_checkpoints is set
+        if self.config.max_checkpoints > 0:
+            ckpts = sorted(
+                self.checkpoint_dir.glob("checkpoint_[0-9]*.pt"),
+                key=lambda p: p.stat().st_mtime,
+            )
+            # Never delete the best checkpoint
+            best_path = self.checkpoint_dir / f"checkpoint_{self.best_step}.pt" if self.best_step else None
+            while len(ckpts) > self.config.max_checkpoints:
+                oldest = ckpts.pop(0)
+                if best_path and oldest.resolve() == best_path.resolve():
+                    continue
+                oldest.unlink()
+                logging.info(f"Pruned old checkpoint: {oldest}")
+
     def load_checkpoint(self, checkpoint_path: str, reset_step: bool = False):
         """Load training checkpoint.
 
@@ -306,10 +332,14 @@ class Trainer:
 
         unwrapped_model = self.accelerator.unwrap_model(self.model)
         # If model was torch.compiled, unwrap the OptimizedModule to get the original
-        if hasattr(unwrapped_model, "_orig_mod"):
-            unwrapped_model._orig_mod.load_state_dict(cleaned)
-        else:
-            unwrapped_model.load_state_dict(cleaned)
+        target = unwrapped_model._orig_mod if hasattr(unwrapped_model, "_orig_mod") else unwrapped_model
+        # strict=False: checkpoint may only contain trainable params (frozen encoder weights
+        # are re-initialized from pretrained sources on model construction)
+        missing, unexpected = target.load_state_dict(cleaned, strict=False)
+        if unexpected:
+            raise RuntimeError(f"Unexpected keys in checkpoint: {unexpected}")
+        if self.is_main and missing:
+            logging.info(f"Keys not in checkpoint (using pretrained init): {len(missing)} keys")
 
         if reset_step:
             # For fine-tuning: only load model weights, reset everything else
@@ -637,6 +667,7 @@ def main(cfg: DictConfig) -> None:
             state_key=ds_cfg.get('state_key', 'observation.state'),
             task_key=ds_cfg.get('task_key', 'task'),
             secondary_image_keys=list(ds_cfg.get('secondary_image_keys', [])),
+            streaming=ds_cfg.get('streaming', False),
         )
         data_configs.append(data_config)
         logging.info(f"Added dataset: {ds_cfg.repo_id}")
@@ -702,6 +733,7 @@ def main(cfg: DictConfig) -> None:
         num_workers=cfg.training.num_workers,
         gradient_accumulation_steps=cfg.training.get('gradient_accumulation_steps', 1),
         use_compile=cfg.training.get('use_compile', True),
+        max_checkpoints=cfg.training.get('max_checkpoints', 3),
     )
 
     # DataLoader configuration

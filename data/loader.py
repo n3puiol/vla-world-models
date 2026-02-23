@@ -9,6 +9,7 @@ from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata, LeRobotData
 from lerobot.datasets.transforms import ImageTransformsConfig, ImageTransforms
 
 from .utils import LeRobotDataConfig, Observation, NormStats
+from .egocentric import create_egocentric_dataset
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +183,7 @@ def create_data_loader(
         loader_config: DataLoaderConfig,
         horizon: int,
         horizon_skip: int,
+        egocentric_buffer_size: int = 500,
 ) -> torch.utils.data.DataLoader:
     """
     Create a DataLoader for the LeRobot dataset.
@@ -191,13 +193,17 @@ def create_data_loader(
         loader_config: Configuration for the DataLoader
         horizon: Number of timesteps in horizon
         horizon_skip: Number of timesteps to skip in horizon
+        egocentric_buffer_size: Number of episodes to buffer for streaming egocentric datasets
 
     Returns:
         DataLoader ready for training
     """
     datasets = []
     for data_config in data_configs:
-        datasets.append(create_lerobot_dataset(data_config, horizon, horizon_skip))
+        if getattr(data_config, "streaming", False):
+            datasets.append(create_egocentric_dataset(data_config, horizon, horizon_skip, egocentric_buffer_size))
+        else:
+            datasets.append(create_lerobot_dataset(data_config, horizon, horizon_skip))
 
     dataset = torch.utils.data.ConcatDataset(datasets)
 

@@ -23,6 +23,7 @@ class LeRobotDataConfig:
     state_key: str
     task_key: str
     secondary_image_keys: list[str] = dataclasses.field(default_factory=list)
+    streaming: bool = False  # If True, stream from HF hub instead of loading from disk
 
     @property
     def obs(self) -> ObservationMapping:
