@@ -1,14 +1,14 @@
 from .config import PredictorConfig
 from .dit import DiffusionTransformer
-from .encoder import ImageEncoder, VideoEncoder
+from .encoder import VAEEncoder, VJEPA2Encoder
 from .predictor import Predictor
 from .tokenizer import ScalarTokenizer
 
 __all__ = [
     "PredictorConfig",
     "DiffusionTransformer",
-    "ImageEncoder",
-    "VideoEncoder",
+    "VAEEncoder",
+    "VJEPA2Encoder",
     "Predictor",
     "ScalarTokenizer",
 ]

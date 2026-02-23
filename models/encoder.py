@@ -8,7 +8,7 @@ from transformers import AutoModel, AutoVideoProcessor
 from models import PredictorConfig
 
 
-class ImageEncoder(nn.Module):
+class VAEEncoder(nn.Module):
     def __init__(self, config: PredictorConfig):
         super().__init__()
         self.vae = AutoencoderKL.from_pretrained(
@@ -60,7 +60,7 @@ class ImageEncoder(nn.Module):
         return decoded
 
 
-class VideoEncoder(nn.Module):
+class VJEPA2Encoder(nn.Module):
     def __init__(self, config: PredictorConfig):
         super().__init__()
         self._vjepa = AutoModel.from_pretrained(
