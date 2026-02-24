@@ -183,7 +183,7 @@ def create_data_loader(
         loader_config: DataLoaderConfig,
         horizon: int,
         horizon_skip: int,
-        egocentric_buffer_size: int = 500,
+        egocentric_buffer_size: int = 50,
 ) -> torch.utils.data.DataLoader:
     """
     Create a DataLoader for the LeRobot dataset.
