@@ -205,11 +205,12 @@ class Trainer:
                 self.accelerator.prepare(model, optimizer, train_loader)
             self.scheduler = None
 
-        # Re-apply channels_last to VAE conv weights for performance
+        # Re-apply channels_last to VAE conv weights for performance (VAE mode only)
         unwrapped = self.accelerator.unwrap_model(self.model)
-        unwrapped._image_encoder.vae = unwrapped._image_encoder.vae.to(
-            memory_format=torch.channels_last
-        )
+        if config.model_config.encoder_type == "vae":
+            unwrapped._image_encoder.vae = unwrapped._image_encoder.vae.to(
+                memory_format=torch.channels_last
+            )
 
         # Initialize EMA on the unwrapped model (before compile, so parameter names are clean)
         self.ema = EMA(unwrapped, decay=config.ema_decay) if config.ema_decay else None
@@ -623,8 +624,14 @@ class Trainer:
                         avg_loss = sum(accumulated_metrics.get('loss', [metrics['loss']])) / max(len(accumulated_metrics.get('loss', [1])), 1)
                         self.save_checkpoint(self.step, loss=avg_loss)
 
-                    # Log predicted future images (main process only)
-                    if self.is_main and self.config.wandb_enabled and self.step % self.config.eval_interval == 0 and self.step > 0:
+                    # Log predicted future images (main process only, VAE mode only)
+                    if (
+                        self.is_main
+                        and self.config.wandb_enabled
+                        and self.config.model_config.encoder_type == "vae"
+                        and self.step % self.config.eval_interval == 0
+                        and self.step > 0
+                    ):
                         self._log_predictions(observation, actions, state, self.step,
                                               action_mask=action_mask, state_mask=state_mask,
                                               secondary_images=secondary_images)
@@ -699,6 +706,8 @@ def main(cfg: DictConfig) -> None:
         max_action_dim=cfg.model.get("max_action_dim", 32),
         max_state_dim=cfg.model.get("max_state_dim", 32),
         secondary_image_keys=all_secondary_keys,
+        encoder_type=cfg.model.get("encoder_type", "vae"),
+        vlm_model_name=cfg.model.get("vlm_model_name", "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"),
     )
 
     # Create training config from hydra config

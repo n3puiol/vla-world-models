@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models import DiffusionTransformer, VAEEncoder, PredictorConfig, VJEPA2Encoder
+from models import DiffusionTransformer, VAEEncoder, PredictorConfig, VJEPA2Encoder, SmolVLAEncoder
 from models.tokenizer import ScalarTokenizer
 
 
@@ -33,8 +33,15 @@ class Predictor(nn.Module):
         self._horizon_skip = config.horizon_skip
         self._num_denoise_steps = config.num_denoise_steps
 
-        # Encoders
-        self._image_encoder = VAEEncoder(config)
+        # Image encoder (VAE or SmolVLA)
+        if config.encoder_type == "smolvla":
+            self._image_encoder = SmolVLAEncoder(config)
+            image_channels = self._image_encoder.output_channels
+        else:
+            self._image_encoder = VAEEncoder(config)
+            image_channels = config.image_channels
+
+        # VJEPA2 is always used for conditioning
         self._video_encoder = VJEPA2Encoder(config)
 
         # Action and state embedders
@@ -51,9 +58,9 @@ class Predictor(nn.Module):
         self._null_action = nn.Parameter(torch.zeros(1, 1, config.hidden_size))
         self._null_state = nn.Parameter(torch.zeros(1, 1, config.hidden_size))
 
-        # Single-stream diffusion transformer (predicts VAE latents only)
+        # Single-stream diffusion transformer
         self._diffusion_transformer = DiffusionTransformer(
-            image_channels=config.image_channels,
+            image_channels=image_channels,
             vjepa_channels=config.video_channels,
             hidden_size=config.hidden_size,
             num_heads=config.num_heads,
@@ -332,6 +339,8 @@ class Predictor(nn.Module):
                 x_t = x_t + v_pred * step_size
 
         if decode_to_images:
+            if self.config.encoder_type == "smolvla":
+                raise ValueError("decode_to_images is not supported in SmolVLA mode (no decoder available)")
             return self._image_encoder.decode(x_t)
 
         return x_t

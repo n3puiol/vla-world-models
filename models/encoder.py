@@ -123,3 +123,60 @@ class VJEPA2Encoder(nn.Module):
             b, t, self._vae_resolution * self._vae_resolution, hidden_states.shape[-1]
         )
         return hidden_states_4d_interp
+
+
+class SmolVLAEncoder(nn.Module):
+    def __init__(self, config: PredictorConfig):
+        super().__init__()
+        from transformers import SmolVLMForConditionalGeneration
+
+        vlm = SmolVLMForConditionalGeneration.from_pretrained(
+            config.vlm_model_name,
+            torch_dtype=torch.float32,
+        )
+        self.vision_model = vlm.model.vision_model
+        self.connector = vlm.model.connector
+        del vlm
+
+        self.vision_model.eval()
+        self.connector.eval()
+        for param in self.vision_model.parameters():
+            param.requires_grad = False
+        for param in self.connector.parameters():
+            param.requires_grad = False
+
+        # Run a dummy forward to determine output_channels dynamically
+        with torch.no_grad():
+            dummy = torch.zeros(1, 3, 384, 384)
+            vis_out = self.vision_model(dummy).last_hidden_state  # [1, N_patches, D_vis]
+            conn_out = self.connector(vis_out)  # [1, N_tokens, D_conn]
+            self._output_channels = conn_out.shape[-1]
+            self._num_tokens = conn_out.shape[1]
+
+    @property
+    def output_channels(self) -> int:
+        return self._output_channels
+
+    @property
+    def num_tokens(self) -> int:
+        return self._num_tokens
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Encode images through SigLIP vision model + VLM connector.
+
+        Args:
+            x: Images [B, T, H, W, C] in [-1, 1] float
+
+        Returns:
+            Embeddings [B, T, num_tokens, output_channels]
+        """
+        b, t, h, w, c = x.shape
+        inputs = x.permute(0, 1, 4, 2, 3)  # B, T, C, H, W
+        inputs = inputs.reshape(b * t, c, h, w)
+
+        with torch.no_grad():
+            vis_out = self.vision_model(inputs).last_hidden_state  # [B*T, N_patches, D_vis]
+            emb = self.connector(vis_out)  # [B*T, num_tokens, output_channels]
+
+        emb = emb.view(b, t, emb.shape[-2], emb.shape[-1])  # B, T, N, D
+        return emb
