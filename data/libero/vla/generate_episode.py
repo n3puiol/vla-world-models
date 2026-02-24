@@ -35,6 +35,7 @@ def generate_episode(
     max_steps: int | None = None,
     perturb_prob: float = 0.0,
     perturb_scale: float = 0.2,
+    control_mode: str = "absolute",
 ):
     """
     Generate an episode from the LIBERO environment using a policy.
@@ -57,7 +58,7 @@ def generate_episode(
     env_cfg = LiberoEnvConfig(
         task=suite,
         task_ids=[task_id],
-        control_mode="absolute",
+        control_mode=control_mode,
     )
 
     # Create the environment
@@ -239,6 +240,13 @@ def main():
         default=0.2,
         help="Scale of Gaussian noise added when perturbing actions",
     )
+    parser.add_argument(
+        "--control_mode",
+        type=str,
+        default="absolute",
+        choices=["absolute", "relative"],
+        help="Control mode for the environment (absolute or relative)",
+    )
 
     args = parser.parse_args()
 
@@ -252,6 +260,7 @@ def main():
         max_steps=args.max_steps,
         perturb_prob=args.perturb_prob,
         perturb_scale=args.perturb_scale,
+        control_mode=args.control_mode,
     )
 
 
