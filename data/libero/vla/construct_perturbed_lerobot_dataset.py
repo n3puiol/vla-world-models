@@ -19,7 +19,6 @@ import logging
 import os
 import random
 import time
-from pathlib import Path
 
 os.environ["FFREPORT"] = ""
 os.environ["AV_LOG_FORCE_NOCOLOR"] = "1"
