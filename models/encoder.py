@@ -147,7 +147,8 @@ class XVLAEncoder(nn.Module):
 
         # Determine output dims via dummy forward through the vision pipeline
         with torch.no_grad():
-            dummy = torch.zeros(1, 3, 512, 512)
+            device = next(self._vlm.parameters()).device
+            dummy = torch.zeros(1, 3, 512, 512, device=device)
             out = self._vlm._encode_image(dummy)
             self._output_channels = out.shape[-1]  # 1024
             self._num_tokens = out.shape[1]
@@ -228,6 +229,10 @@ class SmolVLAEncoder(nn.Module):
         b, t, h, w, c = x.shape
         inputs = x.permute(0, 1, 4, 2, 3)  # B, T, C, H, W
         inputs = inputs.reshape(b * t, c, h, w)
+
+        # Resize to 384x384 expected by SigLIP vision encoder / SmolVLM connector
+        if h != 384 or w != 384:
+            inputs = F.interpolate(inputs, size=(384, 384), mode="bilinear", align_corners=False)
 
         with torch.no_grad():
             vis_out = self.vision_model(inputs).last_hidden_state  # [B*T, N_patches, D_vis]
