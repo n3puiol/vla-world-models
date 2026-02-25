@@ -125,6 +125,61 @@ class VJEPA2Encoder(nn.Module):
         return hidden_states_4d_interp
 
 
+class XVLAEncoder(nn.Module):
+    def __init__(self, config: PredictorConfig):
+        super().__init__()
+        # Florence2 is a custom implementation in lerobot, not in HF transformers
+        from lerobot.policies.xvla.modeling_xvla import XVLAPolicy
+
+        # Load full policy, extract Florence2 VLM, then free the rest
+        policy = XVLAPolicy.from_pretrained(config.xvla_model_name)
+        self._vlm = policy.model.vlm  # Florence2ForConditionalGeneration
+
+        # Free memory: delete language model and the rest of the policy
+        if hasattr(self._vlm, "language_model"):
+            del self._vlm.language_model
+        del policy
+
+        # Freeze all params
+        self._vlm.eval()
+        for param in self._vlm.parameters():
+            param.requires_grad = False
+
+        # Determine output dims via dummy forward through the vision pipeline
+        with torch.no_grad():
+            dummy = torch.zeros(1, 3, 512, 512)
+            out = self._vlm._encode_image(dummy)
+            self._output_channels = out.shape[-1]  # 1024
+            self._num_tokens = out.shape[1]
+
+    @property
+    def output_channels(self) -> int:
+        return self._output_channels
+
+    @property
+    def num_tokens(self) -> int:
+        return self._num_tokens
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Encode images through Florence2 DaViT vision backbone.
+
+        Args:
+            x: Images [B, T, H, W, C] in [-1, 1] float
+
+        Returns:
+            Embeddings [B, T, num_tokens, output_channels]
+        """
+        b, t, h, w, c = x.shape
+        inputs = x.permute(0, 1, 4, 2, 3)  # B, T, C, H, W
+        inputs = inputs.reshape(b * t, c, h, w)
+
+        with torch.no_grad():
+            emb = self._vlm._encode_image(inputs)  # [B*T, num_tokens, 1024]
+
+        emb = emb.view(b, t, emb.shape[-2], emb.shape[-1])  # B, T, N, D
+        return emb
+
+
 class SmolVLAEncoder(nn.Module):
     def __init__(self, config: PredictorConfig):
         super().__init__()

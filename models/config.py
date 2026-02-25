@@ -16,9 +16,10 @@ class PredictorConfig:
     ignore_image_keys: list = dataclasses.field(default_factory=list)
     secondary_image_keys: list = dataclasses.field(default_factory=list)
 
-    # Encoder type: "vae" or "smolvla"
+    # Encoder type: "vae", "smolvla", or "xvla"
     encoder_type: str = "vae"
     vlm_model_name: str = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
+    xvla_model_name: str = "lerobot/xvla-libero"
 
     # VAE config
     vae_repo: str = "stabilityai/sd-vae-ft-mse"

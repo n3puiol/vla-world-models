@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models import DiffusionTransformer, VAEEncoder, PredictorConfig, VJEPA2Encoder, SmolVLAEncoder
+from models import DiffusionTransformer, VAEEncoder, PredictorConfig, VJEPA2Encoder, SmolVLAEncoder, XVLAEncoder
 from models.tokenizer import ScalarTokenizer
 
 
@@ -33,9 +33,12 @@ class Predictor(nn.Module):
         self._horizon_skip = config.horizon_skip
         self._num_denoise_steps = config.num_denoise_steps
 
-        # Image encoder (VAE or SmolVLA)
+        # Image encoder (VAE, SmolVLA, or XVLA)
         if config.encoder_type == "smolvla":
             self._image_encoder = SmolVLAEncoder(config)
+            image_channels = self._image_encoder.output_channels
+        elif config.encoder_type == "xvla":
+            self._image_encoder = XVLAEncoder(config)
             image_channels = self._image_encoder.output_channels
         else:
             self._image_encoder = VAEEncoder(config)
@@ -339,8 +342,8 @@ class Predictor(nn.Module):
                 x_t = x_t + v_pred * step_size
 
         if decode_to_images:
-            if self.config.encoder_type == "smolvla":
-                raise ValueError("decode_to_images is not supported in SmolVLA mode (no decoder available)")
+            if self.config.encoder_type in ("smolvla", "xvla"):
+                raise ValueError("decode_to_images is not supported in VLM encoder mode (no decoder available)")
             return self._image_encoder.decode(x_t)
 
         return x_t

@@ -708,6 +708,7 @@ def main(cfg: DictConfig) -> None:
         secondary_image_keys=all_secondary_keys,
         encoder_type=cfg.model.get("encoder_type", "vae"),
         vlm_model_name=cfg.model.get("vlm_model_name", "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"),
+        xvla_model_name=cfg.model.get("xvla_model_name", "lerobot/xvla-libero"),
     )
 
     # Create training config from hydra config
