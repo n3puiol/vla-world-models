@@ -3,7 +3,7 @@ import torch
 from diffusers import AutoencoderKL
 from torch import nn
 import torch.nn.functional as F
-from transformers import AutoModel, AutoVideoProcessor
+from transformers import AutoImageProcessor, AutoModel, AutoVideoProcessor
 
 from models import PredictorConfig
 
@@ -123,6 +123,67 @@ class VJEPA2Encoder(nn.Module):
             b, t, self._vae_resolution * self._vae_resolution, hidden_states.shape[-1]
         )
         return hidden_states_4d_interp
+
+
+class DINOv3Encoder(nn.Module):
+    def __init__(self, config: PredictorConfig):
+        super().__init__()
+        self._model = AutoModel.from_pretrained(config.dino_repo)
+        self._processor = AutoImageProcessor.from_pretrained(config.dino_repo)
+        self._model.eval()
+        for param in self._model.parameters():
+            param.requires_grad = False
+
+        self._patch_size = int(self._model.config.patch_size)
+        self._hidden_size = int(self._model.config.hidden_size)
+        # Number of special tokens (CLS + registers) to strip
+        self._num_register_tokens = getattr(self._model.config, "num_register_tokens", 0)
+        self._num_prefix_tokens = 1 + self._num_register_tokens  # 1 CLS + registers
+        self._vae_resolution = config.vae_resolution
+
+    @torch.compiler.disable
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Encode frames independently through DINOv3.
+
+        Args:
+            x: Images [B, T, H, W, C] in [-1, 1] float
+
+        Returns:
+            Features [B, T, vae_resolution², hidden_size]
+        """
+        b, t, h, w, c = x.shape
+        inputs = x.permute(0, 1, 4, 2, 3)  # B, T, C, H, W
+
+        # Convert from [-1, 1] to [0, 255] uint8 for processor
+        inputs = ((inputs + 1.0) / 2.0 * 255).clamp(0, 255).to(torch.uint8)
+        inputs = inputs.reshape(b * t, c, h, w)
+        # Processor expects list of PIL or [C, H, W] tensors
+        processed = self._processor(
+            images=[img for img in inputs], return_tensors="pt"
+        ).to(device=x.device)
+
+        with torch.no_grad():
+            hidden_states = self._model(**processed).last_hidden_state  # [B*T, 1+reg+N, D]
+
+        # Strip CLS and register tokens, keep only patch tokens
+        patch_tokens = hidden_states[:, self._num_prefix_tokens:]  # [B*T, N_patches, D]
+
+        # Reshape to spatial grid and interpolate to vae_resolution
+        n_patches = patch_tokens.shape[1]
+        grid_size = int(math.sqrt(n_patches))
+        d = patch_tokens.shape[-1]
+        h_feat = patch_tokens.reshape(b * t, grid_size, grid_size, d)
+        h_feat = h_feat.permute(0, 3, 1, 2)  # [B*T, D, grid, grid]
+        h_feat = F.interpolate(
+            h_feat.float(),
+            size=(self._vae_resolution, self._vae_resolution),
+            mode="bilinear",
+            align_corners=False,
+        )
+        # [B*T, D, vae_res, vae_res] -> [B, T, vae_res², D]
+        h_feat = h_feat.reshape(b, t, d, self._vae_resolution * self._vae_resolution)
+        h_feat = h_feat.permute(0, 1, 3, 2)  # [B, T, N, D]
+        return h_feat
 
 
 class XVLAEncoder(nn.Module):

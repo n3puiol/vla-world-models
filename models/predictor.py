@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models import DiffusionTransformer, VAEEncoder, PredictorConfig, VJEPA2Encoder, SmolVLAEncoder, XVLAEncoder
+from models import DiffusionTransformer, VAEEncoder, PredictorConfig, VJEPA2Encoder, DINOv3Encoder, SmolVLAEncoder, XVLAEncoder
 from models.tokenizer import ScalarTokenizer
 
 
@@ -44,8 +44,11 @@ class Predictor(nn.Module):
             self._image_encoder = VAEEncoder(config)
             image_channels = config.image_channels
 
-        # VJEPA2 is always used for conditioning
-        self._video_encoder = VJEPA2Encoder(config)
+        # Video encoder for conditioning
+        if config.video_encoder_type == "dinov3":
+            self._video_encoder = DINOv3Encoder(config)
+        else:
+            self._video_encoder = VJEPA2Encoder(config)
 
         # Action and state embedders
         self._action_tokenizer = ScalarTokenizer(

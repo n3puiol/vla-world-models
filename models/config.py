@@ -24,8 +24,10 @@ class PredictorConfig:
     # VAE config
     vae_repo: str = "stabilityai/sd-vae-ft-mse"
 
-    # VJEPA2 config
+    # Video encoder config
+    video_encoder_type: str = "vjepa2"  # "vjepa2" or "dinov3"
     vjepa_repo: str = "facebook/vjepa2-vitl-fpc64-256"
+    dino_repo: str = "facebook/dinov3-vits16-pretrain-lvd1689m"
     num_fusion_layers: int = 4  # Number of VAE-VJEPA cross-attention layers
 
     max_action_dim: int = 32
