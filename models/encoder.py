@@ -7,6 +7,8 @@ from transformers import AutoImageProcessor, AutoModel, AutoVideoProcessor
 
 from models import PredictorConfig
 
+_PI05_VISION_KEY_PREFIX = "model.paligemma_with_expert.paligemma.model."
+
 
 class VAEEncoder(nn.Module):
     def __init__(self, config: PredictorConfig):
@@ -298,6 +300,132 @@ class SmolVLAEncoder(nn.Module):
         with torch.no_grad():
             vis_out = self.vision_model(inputs).last_hidden_state  # [B*T, N_patches, D_vis]
             emb = self.connector(vis_out)  # [B*T, num_tokens, output_channels]
+
+        emb = emb.view(b, t, emb.shape[-2], emb.shape[-1])  # B, T, N, D
+        return emb
+
+
+class PI05Encoder(nn.Module):
+    """Encoder that extracts SigLIP vision features from a PI05 checkpoint."""
+
+    _IMAGE_SIZE = 224
+
+    def __init__(self, config: PredictorConfig):
+        super().__init__()
+        from transformers.models.auto import CONFIG_MAPPING
+        from transformers.models.paligemma.modeling_paligemma import (
+            PaliGemmaForConditionalGeneration,
+        )
+
+        # Build PaliGemma config matching PI05's gemma_2b vision setup
+        vlm_cfg = CONFIG_MAPPING["paligemma"]()
+        vlm_cfg._vocab_size = 257152  # noqa: SLF001
+        vlm_cfg.image_token_index = 257152
+        vlm_cfg.text_config.hidden_size = 2048
+        vlm_cfg.text_config.intermediate_size = 16384
+        vlm_cfg.text_config.num_attention_heads = 8
+        vlm_cfg.text_config.head_dim = 256
+        vlm_cfg.text_config.num_hidden_layers = 18
+        vlm_cfg.text_config.num_key_value_heads = 1
+        vlm_cfg.text_config.hidden_activation = "gelu_pytorch_tanh"
+        vlm_cfg.text_config.torch_dtype = "float32"
+        vlm_cfg.text_config.vocab_size = 257152
+        vlm_cfg.vision_config.image_size = self._IMAGE_SIZE
+        vlm_cfg.vision_config.intermediate_size = 4304
+        vlm_cfg.vision_config.projection_dim = 2048
+        vlm_cfg.vision_config.projector_hidden_act = "gelu_fast"
+        vlm_cfg.vision_config.torch_dtype = "float32"
+
+        paligemma = PaliGemmaForConditionalGeneration(config=vlm_cfg)
+
+        # Load vision weights from PI05 checkpoint
+        if config.pi05_model_name:
+            self._load_vision_weights(paligemma, config.pi05_model_name)
+
+        # Keep only vision tower + multi-modal projector
+        self._vision_tower = paligemma.vision_tower
+        self._multi_modal_projector = paligemma.multi_modal_projector
+        del paligemma
+
+        # Freeze
+        self._vision_tower.eval()
+        self._multi_modal_projector.eval()
+        for p in self._vision_tower.parameters():
+            p.requires_grad = False
+        for p in self._multi_modal_projector.parameters():
+            p.requires_grad = False
+
+        # Determine output shape via dummy forward
+        with torch.no_grad():
+            dummy = torch.zeros(1, 3, self._IMAGE_SIZE, self._IMAGE_SIZE)
+            vis_out = self._vision_tower(dummy).last_hidden_state
+            proj_out = self._multi_modal_projector(vis_out)
+            self._output_channels = proj_out.shape[-1]
+            self._num_tokens = proj_out.shape[1]
+
+    @staticmethod
+    def _load_vision_weights(paligemma, model_name: str):
+        from safetensors.torch import load_file
+        from transformers.utils import cached_file
+
+        try:
+            resolved = cached_file(model_name, "model.safetensors")
+        except Exception:
+            print(f"[PI05Encoder] Could not resolve checkpoint for {model_name}, using random init")
+            return
+
+        full_state_dict = load_file(resolved)
+
+        # Filter and remap: keep only paligemma vision keys
+        # Checkpoint keys: model.paligemma_with_expert.paligemma.model.vision_tower.*
+        # PaliGemma expects: model.vision_tower.* and model.multi_modal_projector.*
+        prefix = _PI05_VISION_KEY_PREFIX
+        vision_sd = {}
+        for key, value in full_state_dict.items():
+            if key.startswith(prefix) and (
+                "vision_tower" in key or "multi_modal_projector" in key
+            ):
+                new_key = "model." + key[len(prefix):]
+                vision_sd[new_key] = value
+
+        missing, _ = paligemma.load_state_dict(vision_sd, strict=False)
+        # Only the language model keys should be missing
+        non_lang_missing = [k for k in missing if "language_model" not in k and "embed_tokens" not in k and "lm_head" not in k]
+        if non_lang_missing:
+            print(f"[PI05Encoder] Missing vision keys: {non_lang_missing[:10]}")
+        print(f"[PI05Encoder] Loaded {len(vision_sd)} vision weights from {model_name}")
+
+    @property
+    def output_channels(self) -> int:
+        return self._output_channels
+
+    @property
+    def num_tokens(self) -> int:
+        return self._num_tokens
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Encode frames through PI05's SigLIP vision tower.
+
+        Args:
+            x: Images [B, T, H, W, C] in [-1, 1] float
+
+        Returns:
+            Features [B, T, num_tokens, output_channels]
+        """
+        b, t, h, w, c = x.shape
+        inputs = x.permute(0, 1, 4, 2, 3)  # B, T, C, H, W
+        inputs = inputs.reshape(b * t, c, h, w)
+
+        # Resize to 224x224 expected by SigLIP
+        if h != self._IMAGE_SIZE or w != self._IMAGE_SIZE:
+            inputs = F.interpolate(
+                inputs, size=(self._IMAGE_SIZE, self._IMAGE_SIZE),
+                mode="bilinear", align_corners=False,
+            )
+
+        with torch.no_grad():
+            vis_out = self._vision_tower(inputs).last_hidden_state
+            emb = self._multi_modal_projector(vis_out)  # [B*T, N, D]
 
         emb = emb.view(b, t, emb.shape[-2], emb.shape[-1])  # B, T, N, D
         return emb

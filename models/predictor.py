@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models import DiffusionTransformer, VAEEncoder, PredictorConfig, VJEPA2Encoder, DINOv3Encoder, SmolVLAEncoder, XVLAEncoder
+from models import DiffusionTransformer, VAEEncoder, PredictorConfig, VJEPA2Encoder, DINOv3Encoder, SmolVLAEncoder, XVLAEncoder, PI05Encoder
 from models.tokenizer import ScalarTokenizer
 
 
@@ -39,6 +39,9 @@ class Predictor(nn.Module):
             image_channels = self._image_encoder.output_channels
         elif config.encoder_type == "xvla":
             self._image_encoder = XVLAEncoder(config)
+            image_channels = self._image_encoder.output_channels
+        elif config.encoder_type == "pi05":
+            self._image_encoder = PI05Encoder(config)
             image_channels = self._image_encoder.output_channels
         else:
             self._image_encoder = VAEEncoder(config)

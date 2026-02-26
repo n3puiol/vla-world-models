@@ -20,6 +20,7 @@ class PredictorConfig:
     encoder_type: str = "vae"
     vlm_model_name: str = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
     xvla_model_name: str = "lerobot/xvla-libero"
+    pi05_model_name: str = "lerobot/pi05_libero_finetuned"
 
     # VAE config
     vae_repo: str = "stabilityai/sd-vae-ft-mse"
