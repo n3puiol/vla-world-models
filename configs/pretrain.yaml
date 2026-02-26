@@ -29,7 +29,7 @@ disable_secondary_images: true
 
 # Experiment settings
 description: ""
-exp_name: predictor_experiment_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
+exp_name: predictor_pretrain_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
 project_name: hallucinator
 
 # Hydra settings

@@ -5,8 +5,7 @@ defaults:
 
 # Multiple datasets (concatenated)
 datasets:
-  - repo_id: builddotai/Egocentric-100K
-    streaming: true
+  - repo_id: HuggingFaceVLA/libero
     sequence_keys:
       - observation.images.image
     image_key: observation.images.image
