@@ -5,10 +5,10 @@ defaults:
 
 # Multiple datasets (concatenated)
 datasets:
-  - repo_id: HuggingFaceVLA/libero
+  - repo_id: n3puiol/ego_exo_lerobot
     sequence_keys:
-      - observation.images.image
-    image_key: observation.images.image
+      - observation.images.ego
+    image_key: observation.images.ego
 
 # Horizon settings
 horizon: 30
