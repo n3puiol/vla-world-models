@@ -4,32 +4,27 @@ This script converts the Ego-Exo4D dataset into the LeRobot format using the
 official LeRobot API (LeRobotDataset.create, add_frame, save_episode, finalize).
 
 Dataset structure expected:
-    data_dir/
-    ├── train/
-    │   ├── <uuid-episode>/
-    │   │   ├── aria01_214-1/    (egocentric camera - primary)
-    │   │   │   ├── 0.jpg
-    │   │   │   ├── 30.jpg
-    │   │   │   ├── 60.jpg
-    │   │   │   └── ...
-    │   │   └── cam01/           (exocentric camera - secondary)
-    │   │       ├── 0.jpg
-    │   │       ├── 30.jpg
-    │   │       └── ...
-    │   └── ...
-    └── val/
-        └── ...
+    data_dir/                          (takes directory)
+    ├── indiana_bike_06_3/
+    │   └── frame_aligned_videos/downscaled/448/
+    │       ├── aria01_214-1.mp4       (egocentric camera)
+    │       └── cam01.mp4              (exocentric camera)
+    └── ...
 
-Frames are numbered with a step of 30 (0, 30, 60, 90, ...).
-Only frames present in both cameras are included.
+    annotations_path:                  (procedure_understanding JSON)
+    └── procedure_understanding_val.json
+
+The annotations JSON maps take_name -> scenario (task description).
 
 Usage:
     python ego_exo_to_lerobot.py \
-        --data_dir /path/to/ego_exo \
+        --data_dir /path/to/takes \
+        --annotations_path /path/to/procedure_understanding_val.json \
         --repo_id user/ego_exo_lerobot
 """
 
 import argparse
+import json
 import logging
 import time
 from pathlib import Path
@@ -55,12 +50,12 @@ MIN_EPISODE_FRAMES = 10
 def get_features() -> dict:
     """Get feature definitions for LeRobot dataset."""
     return {
-        "observation.images.primary": {
+        "observation.images.ego": {
             "dtype": "video",
             "shape": (IMAGE_HEIGHT, IMAGE_WIDTH, 3),
             "names": ["height", "width", "channels"],
         },
-        "observation.images.secondary": {
+        "observation.images.exo": {
             "dtype": "video",
             "shape": (IMAGE_HEIGHT, IMAGE_WIDTH, 3),
             "names": ["height", "width", "channels"],
@@ -68,42 +63,44 @@ def get_features() -> dict:
     }
 
 
-def discover_episodes(data_dir: Path, split: str = "train") -> list[Path]:
-    """Discover episode directories within a split folder.
+def discover_episodes(annotations_path: Path, data_dir: Path) -> list[dict]:
+    """Discover episodes from annotations JSON, filtered to those with video files.
 
     Args:
-        data_dir: Root dataset directory
-        split: Which split to scan ("train" or "val")
+        annotations_path: Path to procedure_understanding_{split}.json
+        data_dir: Root takes directory (e.g., .cache/data/takes)
 
     Returns:
-        Sorted list of episode directory paths
+        Sorted list of episode info dicts with keys:
+        take_uid, take_name, scenario, ego_video_path, exo_video_path
     """
-    split_dir = data_dir / split
-    if not split_dir.exists():
-        raise FileNotFoundError(f"Split directory not found: {split_dir}")
+    with open(annotations_path) as f:
+        data = json.load(f)
 
-    episodes = sorted(
-        p for p in split_dir.iterdir()
-        if p.is_dir() and (p / ARIA_CAM).is_dir() and (p / EXO_CAM).is_dir()
-    )
+    episodes = []
+    skipped = 0
+    for uid, ann in data["annotations"].items():
+        take_name = ann["take_name"]
+        scenario = ann["scenario"]
 
-    logging.info(f"Discovered {len(episodes)} episodes in {split} split")
+        video_base = data_dir / take_name / "frame_aligned_videos" / "downscaled" / "448"
+        ego_path = video_base / f"{ARIA_CAM}.mp4"
+        exo_path = video_base / f"{EXO_CAM}.mp4"
+
+        if ego_path.exists() and exo_path.exists():
+            episodes.append({
+                "take_uid": uid,
+                "take_name": take_name,
+                "scenario": scenario,
+                "ego_video_path": ego_path,
+                "exo_video_path": exo_path,
+            })
+        else:
+            skipped += 1
+
+    episodes.sort(key=lambda e: e["take_name"])
+    logging.info(f"Discovered {len(episodes)} episodes with videos ({skipped} skipped - missing video files)")
     return episodes
-
-
-def get_frame_indices(episode_dir: Path) -> list[int]:
-    """Get sorted frame indices present in both cameras.
-
-    Args:
-        episode_dir: Path to an episode directory
-
-    Returns:
-        Sorted list of frame indices common to both cameras
-    """
-    aria_frames = {int(p.stem) for p in (episode_dir / ARIA_CAM).glob("*.jpg")}
-    exo_frames = {int(p.stem) for p in (episode_dir / EXO_CAM).glob("*.jpg")}
-    common = sorted(aria_frames & exo_frames)
-    return common
 
 
 def preprocess_frame(
@@ -141,20 +138,49 @@ def preprocess_frame(
     return frame
 
 
-def load_frame(frame_path: Path) -> np.ndarray | None:
-    """Load and preprocess a single frame from disk.
+def extract_frames_from_video(video_path: Path, target_fps: int = TARGET_FPS) -> list[np.ndarray]:
+    """Extract frames from a video file at the target FPS.
 
     Args:
-        frame_path: Path to JPG file
+        video_path: Path to MP4 file
+        target_fps: Desired output frame rate
 
     Returns:
-        Preprocessed RGB frame or None on error
+        List of preprocessed RGB frames (224x224x3 numpy arrays)
     """
-    frame = cv2.imread(str(frame_path))
-    if frame is None:
-        logging.warning(f"Could not read frame: {frame_path}")
-        return None
-    return preprocess_frame(frame)
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        logging.warning(f"Could not open video: {video_path}")
+        return []
+
+    source_fps = cap.get(cv2.CAP_PROP_FPS)
+
+    if source_fps <= 0:
+        logging.warning(f"Invalid FPS for video: {video_path}")
+        cap.release()
+        return []
+
+    # Calculate frame step: sample every N-th frame to achieve target_fps
+    frame_step = source_fps / target_fps
+
+    frames = []
+    frame_idx = 0
+    next_sample = 0.0
+
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        if frame_idx >= int(next_sample):
+            processed = preprocess_frame(frame)
+            frames.append(processed)
+            next_sample += frame_step
+
+        frame_idx += 1
+
+    cap.release()
+    return frames
 
 
 def validate_dataset(repo_id: str):
@@ -177,9 +203,9 @@ def validate_dataset(repo_id: str):
 
 def port_ego_exo(
     data_dir: Path,
+    annotations_path: Path,
     repo_id: str,
     push_to_hub: bool = False,
-    split: str = "train",
     max_episodes: int | None = None,
     num_shards: int | None = None,
     shard_index: int | None = None,
@@ -187,16 +213,16 @@ def port_ego_exo(
     """Convert Ego-Exo4D dataset to LeRobot format.
 
     Args:
-        data_dir: Root dataset directory
+        data_dir: Root takes directory
+        annotations_path: Path to procedure_understanding JSON
         repo_id: Repository identifier (e.g., user/ego_exo_lerobot)
         push_to_hub: Whether to upload to HuggingFace Hub
-        split: Which split to convert ("train" or "val")
         max_episodes: Maximum number of episodes to convert
         num_shards: Number of shards for distributed processing
         shard_index: Index of this shard (0 to num_shards-1)
     """
-    # Discover episodes
-    episodes = discover_episodes(data_dir, split)
+    # Discover episodes from annotations
+    episodes = discover_episodes(annotations_path, data_dir)
 
     # Apply sharding if specified
     if num_shards is not None and shard_index is not None:
@@ -224,37 +250,27 @@ def port_ego_exo(
     episode_count = 0
     skipped_count = 0
 
-    for episode_dir in tqdm(episodes, desc="Converting episodes"):
-        frame_indices = get_frame_indices(episode_dir)
+    for episode_info in tqdm(episodes, desc="Converting episodes"):
+        ego_frames = extract_frames_from_video(episode_info["ego_video_path"])
+        exo_frames = extract_frames_from_video(episode_info["exo_video_path"])
 
-        if len(frame_indices) < MIN_EPISODE_FRAMES:
+        # Truncate to common length
+        min_len = min(len(ego_frames), len(exo_frames))
+        ego_frames = ego_frames[:min_len]
+        exo_frames = exo_frames[:min_len]
+
+        if min_len < MIN_EPISODE_FRAMES:
             skipped_count += 1
+            logging.debug(f"Skipping {episode_info['take_name']}: only {min_len} frames")
             continue
 
-        # Load all paired frames
-        frames_valid = True
-        frame_pairs = []
+        task = episode_info["scenario"]
 
-        for idx in frame_indices:
-            aria_frame = load_frame(episode_dir / ARIA_CAM / f"{idx}.jpg")
-            exo_frame = load_frame(episode_dir / EXO_CAM / f"{idx}.jpg")
-
-            if aria_frame is None or exo_frame is None:
-                frames_valid = False
-                break
-
-            frame_pairs.append((aria_frame, exo_frame))
-
-        if not frames_valid or len(frame_pairs) < MIN_EPISODE_FRAMES:
-            skipped_count += 1
-            continue
-
-        # Add frames to dataset
-        for aria_frame, exo_frame in frame_pairs:
+        for ego_frame, exo_frame in zip(ego_frames, exo_frames):
             lerobot_dataset.add_frame({
-                "observation.images.primary": aria_frame,
-                "observation.images.secondary": exo_frame,
-                "task": "ego-exo manipulation",
+                "observation.images.ego": ego_frame,
+                "observation.images.exo": exo_frame,
+                "task": task,
             })
 
         lerobot_dataset.save_episode()
@@ -291,7 +307,13 @@ def main():
         "--data_dir",
         type=Path,
         required=True,
-        help="Root directory containing train/ and val/ subdirectories",
+        help="Root takes directory (e.g., .cache/data/takes)",
+    )
+    parser.add_argument(
+        "--annotations_path",
+        type=Path,
+        required=True,
+        help="Path to procedure_understanding JSON (e.g., procedure_understanding_val.json)",
     )
     parser.add_argument(
         "--repo_id",
@@ -303,13 +325,6 @@ def main():
         "--push_to_hub",
         action="store_true",
         help="Upload to HuggingFace Hub after conversion",
-    )
-    parser.add_argument(
-        "--split",
-        type=str,
-        default="train",
-        choices=["train", "val"],
-        help="Which split to convert (default: train)",
     )
     parser.add_argument(
         "--max_episodes",
@@ -334,9 +349,9 @@ def main():
 
     port_ego_exo(
         data_dir=args.data_dir,
+        annotations_path=args.annotations_path,
         repo_id=args.repo_id,
         push_to_hub=args.push_to_hub,
-        split=args.split,
         max_episodes=args.max_episodes,
         num_shards=args.num_shards,
         shard_index=args.shard_index,

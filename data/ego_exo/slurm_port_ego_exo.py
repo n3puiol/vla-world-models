@@ -31,8 +31,8 @@ cd {project_dir}
 
 python data/ego_exo/ego_exo_to_lerobot.py \\
     --data_dir {data_dir} \\
+    --annotations_path {annotations_path} \\
     --repo_id {repo_id}_shard_{shard_index} \\
-    --split {split} \\
     --num_shards {num_shards} \\
     --shard_index {shard_index}
 """
@@ -40,10 +40,10 @@ python data/ego_exo/ego_exo_to_lerobot.py \\
 
 def main():
     parser = argparse.ArgumentParser(description="Submit SLURM jobs for Ego-Exo4D conversion")
-    parser.add_argument("--data_dir", type=Path, required=True, help="Path to Ego-Exo4D data")
+    parser.add_argument("--data_dir", type=Path, required=True, help="Root takes directory (e.g., .cache/data/takes)")
+    parser.add_argument("--annotations_path", type=Path, required=True, help="Path to procedure_understanding JSON")
     parser.add_argument("--repo_id", type=str, required=True, help="Base repo ID (shards will be suffixed)")
     parser.add_argument("--num_shards", type=int, default=20, help="Number of parallel shards")
-    parser.add_argument("--split", type=str, default="train", choices=["train", "val"])
     parser.add_argument("--dry_run", action="store_true", help="Print commands without submitting")
 
     args = parser.parse_args()
@@ -59,8 +59,8 @@ def main():
             shard_index=shard_index,
             project_dir=project_dir,
             data_dir=args.data_dir,
+            annotations_path=args.annotations_path,
             repo_id=args.repo_id,
-            split=args.split,
             num_shards=args.num_shards,
         )
 
