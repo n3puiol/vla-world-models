@@ -15,4 +15,4 @@ conda activate hallucinator
 # Navigate to project root
 cd "${SLURM_SUBMIT_DIR:-.}" || exit
 
-accelerate launch --num_processes=1 --mixed_precision=bf16 scripts/train.py --config-name=experiment training=default model=default training.batch_size=1 training.resume_checkpoint="./checkpoints/predictor_experiment_1024_1_2026-02-17/checkpoint_70000.pt"
+accelerate launch --num_processes=1 --mixed_precision=bf16 scripts/train.py --config-name=experiment training=default model=default
