@@ -197,13 +197,12 @@ class Trainer:
             scheduler = None
 
         # Prepare with Accelerate (handles DDP wrapping, device placement, distributed sampler)
-        if scheduler is not None:
-            self.model, self.optimizer, self.train_loader, self.scheduler = \
-                self.accelerator.prepare(model, optimizer, train_loader, scheduler)
-        else:
-            self.model, self.optimizer, self.train_loader = \
-                self.accelerator.prepare(model, optimizer, train_loader)
-            self.scheduler = None
+        # NOTE: Do NOT pass scheduler to accelerator.prepare() — Accelerate's
+        # AcceleratedScheduler auto-steps on optimizer.step(), which conflicts with
+        # our manual warmup + scheduler.step() logic and breaks state restoration on resume.
+        self.model, self.optimizer, self.train_loader = \
+            self.accelerator.prepare(model, optimizer, train_loader)
+        self.scheduler = scheduler
 
         # Re-apply channels_last to VAE conv weights for performance (VAE mode only)
         unwrapped = self.accelerator.unwrap_model(self.model)
