@@ -21,6 +21,11 @@ datasets:
       - observation.images.image
     image_key: observation.images.image
 
+  - repo_id: n3puiol/ego_exo_lerobot
+    sequence_keys:
+      - observation.images.ego
+    image_key: observation.images.ego
+
 
 # Horizon settings
 horizon: 30
