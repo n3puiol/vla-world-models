@@ -69,7 +69,13 @@ def load_predictor(checkpoint_path: str, device: str = "cuda") -> Predictor:
         else:
             new_state_dict[k] = v
 
-    model.load_state_dict(new_state_dict)
+    # strict=False: checkpoint only contains trainable params (frozen encoder weights
+    # are re-initialized from pretrained sources on model construction)
+    missing, unexpected = model.load_state_dict(new_state_dict, strict=False)
+    if unexpected:
+        raise RuntimeError(f"Unexpected keys in checkpoint: {unexpected}")
+    if missing:
+        print(f"Keys not in checkpoint (using pretrained init): {len(missing)} keys")
     model.to(device)
     model.eval()
 
