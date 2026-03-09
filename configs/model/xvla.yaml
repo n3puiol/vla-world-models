@@ -1,10 +1,11 @@
-encoder_type: xvla
-xvla_model_name: "lerobot/xvla-libero"
 image_channels: 1024  # Florence2 projection_dim (overridden dynamically by Predictor)
 video_channels: 1024  # VJEPA2 still used
 hidden_size: 1024     # Matches projection_dim
 num_heads: 16
-num_layers: 12
-num_denoise_steps: 10
+num_layers: 24
+num_denoise_steps: 12
+
+encoder_type: xvla
+xvla_model_name: "lerobot/xvla-libero"
 vae_repo: "stabilityai/sd-vae-ft-mse"     # Unused but kept for config compat
 vjepa_repo: "facebook/vjepa2-vitl-fpc64-256"  # Still used
