@@ -6,7 +6,7 @@ maintaining an in-memory buffer of decoded episodes.  Compatible with
 
 Design
 ------
-- A background thread continuously streams episodes, decodes mp4 bytes to
+- ``_fill_buffer()`` synchronously streams episodes, decodes mp4 bytes to
   frames, and fills a ring buffer.
 - Each episode's frames are stored as a contiguous uint8 numpy array.
 - A flat index maps sample indices → (episode_buffer_slot, center_frame).

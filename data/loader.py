@@ -9,7 +9,6 @@ from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata, LeRobotData
 from lerobot.datasets.transforms import ImageTransformsConfig, ImageTransforms
 
 from .utils import LeRobotDataConfig, Observation, NormStats
-from .egocentric import create_egocentric_dataset
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +197,8 @@ def create_data_loader(
     Returns:
         DataLoader ready for training
     """
+    from .egocentric import create_egocentric_dataset
+
     datasets = []
     for data_config in data_configs:
         if getattr(data_config, "streaming", False):

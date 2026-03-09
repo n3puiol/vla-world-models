@@ -161,7 +161,7 @@ class DINOv3Encoder(nn.Module):
         inputs = inputs.reshape(b * t, c, h, w)
         # Processor expects list of PIL or [C, H, W] tensors
         processed = self._processor(
-            images=[img for img in inputs], return_tensors="pt"
+            images=list(inputs), return_tensors="pt"
         ).to(device=x.device)
 
         with torch.no_grad():

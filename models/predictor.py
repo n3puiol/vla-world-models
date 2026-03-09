@@ -348,7 +348,7 @@ class Predictor(nn.Module):
                 x_t = x_t + v_pred * step_size
 
         if decode_to_images:
-            if self.config.encoder_type in ("smolvla", "xvla"):
+            if self.config.encoder_type in ("smolvla", "xvla", "pi05"):
                 raise ValueError("decode_to_images is not supported in VLM encoder mode (no decoder available)")
             return self._image_encoder.decode(x_t)
 

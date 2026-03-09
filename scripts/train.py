@@ -333,8 +333,8 @@ class Trainer:
         unwrapped_model = self.accelerator.unwrap_model(self.model)
         # If model was torch.compiled, unwrap the OptimizedModule to get the original
         target = unwrapped_model._orig_mod if hasattr(unwrapped_model, "_orig_mod") else unwrapped_model
-        # strict=False: checkpoint may only contain trainable params (frozen encoder weights
-        # are re-initialized from pretrained sources on model construction)
+        # Semi-strict loading: allow missing keys (frozen encoder weights are
+        # re-initialized from pretrained sources), but reject unexpected keys.
         missing, unexpected = target.load_state_dict(cleaned, strict=False)
         if unexpected:
             raise RuntimeError(f"Unexpected keys in checkpoint: {unexpected}")

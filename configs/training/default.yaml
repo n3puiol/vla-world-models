@@ -21,7 +21,7 @@ wandb_enabled: true
 log_sanity_check_images: false
 
 # Resume
-resume: false 
+resume: false
 resume_checkpoint: null
 reset_step: false
 
