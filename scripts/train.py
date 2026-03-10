@@ -763,6 +763,10 @@ def main(cfg: DictConfig) -> None:
     # Create trainer (Accelerate is initialized inside)
     trainer = Trainer(config, train_loader)
 
+    effective_batch_size = config.batch_size * config.gradient_accumulation_steps * trainer.accelerator.num_processes
+    logging.info(f"Effective batch size: {effective_batch_size} "
+                 f"(batch_size={config.batch_size} × accum={config.gradient_accumulation_steps} × gpus={trainer.accelerator.num_processes})")
+
     # Resume if needed
     if config.resume and config.resume_checkpoint:
         trainer.load_checkpoint(config.resume_checkpoint, reset_step=config.reset_step)

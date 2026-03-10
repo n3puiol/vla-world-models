@@ -5,10 +5,11 @@ defaults:
 
 # Multiple datasets (concatenated)
 datasets:
-  - repo_id: n3puiol/ego_exo_lerobot
+  - repo_id: BrunoM42/fractal20220817_data_lerobot
     sequence_keys:
-      - observation.images.ego
-    image_key: observation.images.ego
+      - action
+      - observation.images.image
+    image_key: observation.images.image
 
 # Horizon settings
 horizon: 30

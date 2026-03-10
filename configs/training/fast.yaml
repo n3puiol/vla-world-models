@@ -5,8 +5,9 @@ num_train_steps: 1000
 warmup_steps: 100
 weight_decay: 0.01
 gradient_clip: 1.0
+gradient_accumulation_steps: 16
 use_amp: true
-amp_dtype: float16
+# amp_dtype: float16
 
 # EMA
 #ema_decay: 0.999
