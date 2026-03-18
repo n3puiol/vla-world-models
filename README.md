@@ -76,7 +76,7 @@ There are issues with uv in Habròk clusters, so to run the code there, please f
 
 ```bash
 module load Miniconda3/22.11.1-1
-conda create -n halucinator python=3.11
+conda create -n hallucinator python=3.11
 conda activate halucinator
 pip install -e .
 ```
