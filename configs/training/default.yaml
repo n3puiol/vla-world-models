@@ -2,10 +2,10 @@
 batch_size: 16
 learning_rate: 1e-5
 num_train_steps: 100000
-warmup_steps: 5000
+warmup_steps: 500
 weight_decay: 1e-4
 gradient_clip: 1.0
-gradient_accumulation_steps: 4
+gradient_accumulation_steps: 2
 use_amp: true
 use_compile: false
 
