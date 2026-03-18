@@ -1,11 +1,10 @@
 import logging
-import random
 from dataclasses import dataclass
 from typing import Dict, List
 
 import torch
 import torch.nn.functional as F
-from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata, LeRobotDataset
+from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset
 from lerobot.datasets.transforms import ImageTransformsConfig, ImageTransforms
 
 from .utils import LeRobotDataConfig, Observation, NormStats
@@ -24,27 +23,21 @@ class DataLoaderConfig:
     prefetch_factor: int = 4  # Prefetch more batches per worker
 
 
-class LeRobotTransformed(torch.utils.data.Dataset):
-    def __init__(self, dataset: LeRobotDataset, data_config: LeRobotDataConfig, norm_stats: NormStats | None):
+class LeRobotTransformed(torch.utils.data.IterableDataset):
+    def __init__(self, dataset: StreamingLeRobotDataset, data_config: LeRobotDataConfig, norm_stats: NormStats | None):
         self.dataset = dataset
         self.data_config = data_config
         self.norm_stats = norm_stats
 
-    def __len__(self) -> int:
-        return len(self.dataset)
-
-    def __getitem__(self, index: int) -> Observation:
-        for _ in range(10):
+    def __iter__(self):
+        for item in self.dataset:
             try:
-                return Observation.from_dict(self.dataset[index], self.data_config.obs, self.norm_stats)
+                yield Observation.from_dict(item, self.data_config.obs, self.norm_stats)
             except Exception as e:
-                logger.warning(f"Error processing index {index} in dataset {self.data_config.repo_id}: {e}. Retrying with a random index.")
-                index = random.randint(0, len(self) - 1)
-        raise RuntimeError(f"Failed to load a valid sample after 10 retries in dataset {self.data_config.repo_id}.")
+                logger.warning(f"Error processing item in dataset {self.data_config.repo_id}: {e}. Skipping.")
 
 
-def create_lerobot_dataset(data_config: LeRobotDataConfig, horizon: int, horizon_skip: int) -> torch.utils.data.Dataset:
-    dataset_meta = LeRobotDatasetMetadata(data_config.repo_id)
+def create_lerobot_dataset(data_config: LeRobotDataConfig, horizon: int, horizon_skip: int) -> torch.utils.data.IterableDataset:
     transforms_config = ImageTransformsConfig(
         enable=True,
         max_num_transforms=3,
@@ -52,19 +45,26 @@ def create_lerobot_dataset(data_config: LeRobotDataConfig, horizon: int, horizon
     )
     image_transforms = ImageTransforms(transforms_config)
 
+    dataset = StreamingLeRobotDataset(
+        data_config.repo_id,
+        image_transforms=image_transforms,
+        streaming=True,
+    )
+
     delta_timestamps = {
-        data_config.image_key: [t / dataset_meta.fps for t in range(-horizon, horizon, horizon_skip)],
+        data_config.image_key: [t / dataset.fps for t in range(-horizon, horizon, horizon_skip)],
     }
     # Secondary image keys: current frame only (conditioning, not predicted)
     for sec_key in data_config.secondary_image_keys:
         delta_timestamps[sec_key] = [0.0]
-    if data_config.action_key in dataset_meta.features:
-        delta_timestamps[data_config.action_key] = [t / dataset_meta.fps for t in range(0, horizon, horizon_skip)]
+    if data_config.action_key in dataset.meta.features:
+        delta_timestamps[data_config.action_key] = [t / dataset.fps for t in range(0, horizon, horizon_skip)]
 
-    dataset = LeRobotDataset(
+    dataset = StreamingLeRobotDataset(
         data_config.repo_id,
         image_transforms=image_transforms,
         delta_timestamps=delta_timestamps,
+        streaming=True,
     )
     norm_stats = NormStats.from_dataset(dataset, data_config.obs)
 
@@ -206,7 +206,7 @@ def create_data_loader(
         else:
             datasets.append(create_lerobot_dataset(data_config, horizon, horizon_skip))
 
-    dataset = torch.utils.data.ConcatDataset(datasets)
+    dataset = torch.utils.data.ChainDataset(datasets)
 
     # persistent_workers and prefetch_factor require num_workers > 0
     use_persistent = loader_config.persistent_workers and loader_config.num_workers > 0
@@ -215,7 +215,8 @@ def create_data_loader(
     return torch.utils.data.DataLoader(
         dataset,
         batch_size=loader_config.batch_size,
-        shuffle=loader_config.shuffle,
+        # Shuffle is handled internally by StreamingLeRobotDataset for IterableDatasets
+        shuffle=False,
         num_workers=loader_config.num_workers,
         pin_memory=loader_config.pin_memory,
         drop_last=loader_config.drop_last,

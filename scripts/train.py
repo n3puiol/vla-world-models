@@ -758,7 +758,7 @@ def main(cfg: DictConfig) -> None:
 
     # Create data loader (supports multiple datasets via ConcatDataset)
     train_loader = create_data_loader(data_configs, loader_config, horizon, horizon_skip)
-    logging.info(f"Created data loader with {len(train_loader.dataset)} samples from {len(data_configs)} dataset(s)")
+    logging.info(f"Created streaming data loader from {len(data_configs)} dataset(s)")
 
     # Create trainer (Accelerate is initialized inside)
     trainer = Trainer(config, train_loader)
