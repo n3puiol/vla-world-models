@@ -78,7 +78,7 @@ class TrainingConfig:
     log_interval: int = 100
     save_interval: int = 5000
     eval_interval: int = 1000
-    checkpoint_dir: str = "checkpoints"
+    checkpoint_dir: str = "/scratch/checkpoints/s5649552/HALlucinator"
     exp_name: str = "predictor"
     project_name: str = "predictor"
 
@@ -319,7 +319,7 @@ class Trainer:
             reset_step: If True, reset step/epoch counters and optimizer/scheduler state
                        (useful for fine-tuning on a different dataset).
         """
-        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        checkpoint = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
 
         # Clean state dict keys (handle torch.compile _orig_mod. prefix for backward compat)
         state_dict = checkpoint['model_state_dict']
