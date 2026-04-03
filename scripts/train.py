@@ -529,22 +529,32 @@ class Trainer:
                 )
                 wandb_id_file.write_text(wandb.run.id)
 
-                # Sanity check: log images from first batch
+                # Sanity check: log all timestep images from first sample
                 if self.config.log_sanity_check_images:
-                    first_batch = next(iter(self.train_loader))
+                    loader_it = iter(self.train_loader)
+                    # Advance until we find a batch whose first sample shows real temporal
+                    # variation (robot may not move for many frames at episode start).
+                    first_batch = None
+                    for _ in range(50):
+                        candidate = next(loader_it)
+                        frames = candidate['observation']['image'][0]  # [T, H, W, C]
+                        if frames.std() > 1e-2:
+                            first_batch = candidate
+                            break
+                    if first_batch is None:
+                        first_batch = candidate  # use last candidate if none passed threshold
+                        logging.warning("Sanity check: no batch with temporal variation found in 50 attempts")
                     obs = first_batch['observation']
-                    # Images are [B*T, H, W, C] in range [-1, 1]
-                    num_samples = min(5, obs['image'].shape[0])
-                    images_to_log = []
-                    for i in range(num_samples):
-                        # Concatenate all camera views horizontally
-                        views = [obs[key][i].numpy() for key in obs.keys()]
-                        concat_img = np.concatenate(views, axis=1)
-                        # Convert from [-1, 1] to [0, 255] uint8
-                        concat_img = ((concat_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
-                        images_to_log.append(wandb.Image(concat_img))
-                    wandb.log({"camera_views": images_to_log}, step=0)
-                    logging.info(f"Logged {num_samples} sanity check images to wandb")
+                    # Concatenate all T frames from sample 0 horizontally (same as eval ground truth logging)
+                    input_views = []
+                    for view_tensor in obs.values():
+                        for frame in view_tensor[0]:  # iterate over T frames [H, W, C]
+                            frame_img = frame.detach().cpu().numpy()
+                            frame_img = ((frame_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
+                            input_views.append(frame_img)
+                    concat_input = np.concatenate(input_views, axis=1)
+                    wandb.log({"sanity_check_frames": [wandb.Image(concat_input, caption="Sanity check: input frames")]}, step=0)
+                    logging.info(f"Logged sanity check frames to wandb")
             elif wandb_id_file.exists():
                 # Resume existing run
                 wandb_id = wandb_id_file.read_text().strip()
@@ -580,14 +590,14 @@ class Trainer:
         while self.step < self.config.num_train_steps:
             for batch in self.train_loader:
                 # Move batch to device
-                observation = {k: v.to(self.device) for k, v in batch["observation"].items()}
-                actions = batch["actions"].to(self.device) if batch["actions"] is not None else None
-                state = batch["state"].to(self.device) if batch["state"] is not None else None
-                action_mask = batch["action_mask"].to(self.device) if batch.get("action_mask") is not None else None
-                state_mask = batch["state_mask"].to(self.device) if batch.get("state_mask") is not None else None
+                observation = {k: v.to(self.device, non_blocking=True) for k, v in batch["observation"].items()}
+                actions = batch["actions"].to(self.device, non_blocking=True) if batch["actions"] is not None else None
+                state = batch["state"].to(self.device, non_blocking=True) if batch["state"] is not None else None
+                action_mask = batch["action_mask"].to(self.device, non_blocking=True) if batch.get("action_mask") is not None else None
+                state_mask = batch["state_mask"].to(self.device, non_blocking=True) if batch.get("state_mask") is not None else None
                 secondary_images = None
                 if batch.get("secondary_images") is not None:
-                    secondary_images = {k: v.to(self.device) for k, v in batch["secondary_images"].items()}
+                    secondary_images = {k: v.to(self.device, non_blocking=True) for k, v in batch["secondary_images"].items()}
 
                 # Accelerate accumulation context handles grad sync and loss scaling
                 with self.accelerator.accumulate(self.model):
@@ -754,6 +764,8 @@ def main(cfg: DictConfig) -> None:
         shuffle=cfg.training.shuffle,
         pin_memory=cfg.training.pin_memory,
         drop_last=cfg.training.drop_last,
+        persistent_workers=cfg.training.get('persistent_workers', True),
+        prefetch_factor=cfg.training.get('prefetch_factor', 4),
     )
 
     # Create data loader (supports multiple datasets via ConcatDataset)
