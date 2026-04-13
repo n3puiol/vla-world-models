@@ -23,3 +23,5 @@ samples
 slurm/scripts/epic_kitchens
 slurm/scripts/libero
 slurm/scripts/ego_exo
+embeddings
+eval_outputs

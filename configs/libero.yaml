@@ -1,6 +1,6 @@
 defaults:
   - model: default
-  - training: finetune
+  - training: default
   - _self_
 
 # Multiple datasets (concatenated)
@@ -34,8 +34,8 @@ datasets:
     
 
 # Horizon settings
-horizon: 30
-horizon_skip: 5
+horizon: 15
+horizon_skip: 3
 disable_secondary_images: true
 
 # Experiment settings
