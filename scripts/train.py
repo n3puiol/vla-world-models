@@ -259,6 +259,10 @@ class Trainer:
         if self.scheduler is not None:
             checkpoint['scheduler_state_dict'] = self.scheduler.state_dict()
 
+        # Save GradScaler state for fp16 AMP (not needed for bf16 but harmless)
+        if hasattr(self.accelerator, 'scaler') and self.accelerator.scaler is not None:
+            checkpoint['scaler_state_dict'] = self.accelerator.scaler.state_dict()
+
         if self.ema is not None:
             checkpoint['ema_shadow'] = self.ema.shadow
 
@@ -361,6 +365,11 @@ class Trainer:
 
             if self.scheduler is not None and 'scheduler_state_dict' in checkpoint:
                 self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+
+            # Restore GradScaler state for fp16 AMP
+            if (hasattr(self.accelerator, 'scaler') and self.accelerator.scaler is not None
+                    and 'scaler_state_dict' in checkpoint):
+                self.accelerator.scaler.load_state_dict(checkpoint['scaler_state_dict'])
 
             if self.is_main:
                 logging.info(f"Loaded checkpoint from {checkpoint_path} (step {self.step})")
