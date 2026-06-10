@@ -246,23 +246,27 @@ class DiTBlock(nn.Module):
         num_heads: int,
         dropout: float = 0.0,
         use_action_bias: bool = True,
+        use_video_conditioning: bool = True,
     ):
         super().__init__()
         self.hidden_size = hidden_size
         self.num_heads = num_heads
         self.use_action_bias = use_action_bias
+        self.use_video_conditioning = use_video_conditioning
 
         # Layer norms
         self.norm_context = nn.LayerNorm(hidden_size, eps=1e-6)
-        self.norm_vjepa = nn.LayerNorm(hidden_size, eps=1e-6)
         self.norm_attn = nn.LayerNorm(hidden_size, eps=1e-6)
         self.norm_mlp = nn.LayerNorm(hidden_size, eps=1e-6)
 
         # Context cross-attention (to image history + state)
         self.context_attn = CrossAttention(hidden_size, num_heads, dropout)
 
-        # V-JEPA cross-attention (conditioning from V-JEPA features)
-        self.vjepa_cross_attn = CrossAttention(hidden_size, num_heads, dropout)
+        # V-JEPA cross-attention (conditioning from V-JEPA features) — optional
+        if use_video_conditioning:
+            self.norm_vjepa = nn.LayerNorm(hidden_size, eps=1e-6)
+            self.vjepa_cross_attn = CrossAttention(hidden_size, num_heads, dropout)
+            self.mod_vjepa = AdaLNModulator(hidden_size)
 
         # Self-attention (single stream)
         self.self_attn = SelfAttention(hidden_size, num_heads, dropout)
@@ -273,7 +277,6 @@ class DiTBlock(nn.Module):
 
         # AdaLN modulators (single set for VAE stream only)
         self.mod_context = AdaLNModulator(hidden_size)
-        self.mod_vjepa = AdaLNModulator(hidden_size)
         self.mod_attn = AdaLNModulator(hidden_size)
 
         # Action bias projection for temporal attention
@@ -386,14 +389,15 @@ class DiTBlock(nn.Module):
         x_flat = x_flat + (1.0 + g_ctx[:, None, :]) * y_ctx
         x = x_flat.reshape(b, t, c, n)
 
-        # 2. V-JEPA cross-attention (modulated conditioning)
-        s_vj, sc_vj, g_vj, _, _, _ = self.mod_vjepa(t_embedding)
-        x_flat = x.reshape(b, t * c, n)
-        x_normed = self.norm_vjepa(x_flat)
-        x_normed = x_normed * (1.0 + sc_vj[:, None, :]) + s_vj[:, None, :]
-        y_vjepa = self.vjepa_cross_attn(x_normed, vjepa_context)
-        x_flat = x_flat + (1.0 + g_vj[:, None, :]) * y_vjepa
-        x = x_flat.reshape(b, t, c, n)
+        # 2. V-JEPA cross-attention (modulated conditioning) — skipped when disabled
+        if self.use_video_conditioning:
+            s_vj, sc_vj, g_vj, _, _, _ = self.mod_vjepa(t_embedding)
+            x_flat = x.reshape(b, t * c, n)
+            x_normed = self.norm_vjepa(x_flat)
+            x_normed = x_normed * (1.0 + sc_vj[:, None, :]) + s_vj[:, None, :]
+            y_vjepa = self.vjepa_cross_attn(x_normed, vjepa_context)
+            x_flat = x_flat + (1.0 + g_vj[:, None, :]) * y_vjepa
+            x = x_flat.reshape(b, t, c, n)
 
         # 3. Prepare conditioning for self-attention
         cond, actions_seq = self._get_conditioning(t_embedding, actions, block_type, b, t, c, n)
@@ -456,11 +460,13 @@ class DiffusionTransformer(nn.Module):
         use_action_bias: bool = True,
         history_fusion_layers: int = 2,
         num_secondary_views: int = 0,
+        use_video_conditioning: bool = True,
     ):
         super().__init__()
         self.hidden_size = hidden_size
         self.n_layers = n_layers
         self.num_secondary_views = num_secondary_views
+        self.use_video_conditioning = use_video_conditioning
 
         # Timestep embedding
         self.time_encoder = TimestepEmbedder(hidden_size)
@@ -468,11 +474,12 @@ class DiffusionTransformer(nn.Module):
         # Input projection for VAE latents
         self.image_encoder = nn.Linear(image_channels, hidden_size)
 
-        # V-JEPA encoder and context fusion
-        self.vjepa_encoder = nn.Linear(vjepa_channels, hidden_size)
-        self.vjepa_context_fusion = nn.ModuleList(
-            [TransformerBlock(hidden_size, num_heads, mlp_ratio=2.0) for _ in range(history_fusion_layers)]
-        )
+        # V-JEPA encoder and context fusion (optional)
+        if use_video_conditioning:
+            self.vjepa_encoder = nn.Linear(vjepa_channels, hidden_size)
+            self.vjepa_context_fusion = nn.ModuleList(
+                [TransformerBlock(hidden_size, num_heads, mlp_ratio=2.0) for _ in range(history_fusion_layers)]
+            )
 
         # Joint context fusion (primary + secondary views fused together)
         self.context_fusion = nn.ModuleList(
@@ -492,6 +499,7 @@ class DiffusionTransformer(nn.Module):
                     num_heads=num_heads,
                     dropout=dropout,
                     use_action_bias=use_action_bias,
+                    use_video_conditioning=use_video_conditioning,
                 )
                 for _ in range(n_layers)
             ]
@@ -524,6 +532,13 @@ class DiffusionTransformer(nn.Module):
         primary_flat = self.image_encoder(image_history).reshape(b, t_hist * n, -1)
         # [B, T_hist*N, hidden_size]
 
+        # 2D sin-cos pos embed (temporal + spatial) so fusion self-attn and
+        # downstream cross-attn can use positional alignment, not just content.
+        primary_pos = get_2d_sincos_pos_embed(
+            self.hidden_size, (t_hist, n), image_history.device
+        ).reshape(t_hist * n, -1)
+        primary_flat = primary_flat + primary_pos
+
         has_secondary = (
             secondary_histories
             and self.num_secondary_views > 0
@@ -544,6 +559,10 @@ class DiffusionTransformer(nn.Module):
         for i, hist in enumerate(secondary_histories):
             b_s, t_sec, n_s, _ = hist.shape
             flat = self.image_encoder(hist).reshape(b_s, t_sec * n_s, -1)
+            sec_pos = get_2d_sincos_pos_embed(
+                self.hidden_size, (t_sec, n_s), hist.device
+            ).reshape(t_sec * n_s, -1)
+            flat = flat + sec_pos
             vi = torch.tensor([i + 1], dtype=torch.long, device=hist.device)
             flat = flat + self.view_embedding(vi)  # broadcasts over [B, T_sec*N]
             all_seqs.append(flat)
@@ -554,13 +573,22 @@ class DiffusionTransformer(nn.Module):
             x = checkpoint(blk, x, use_reentrant=False) if self.training else blk(x)
         return x
 
-    def encode_vjepa_context(self, video_history: torch.Tensor) -> torch.Tensor:
+    def encode_vjepa_context(self, video_history: torch.Tensor | None) -> torch.Tensor | None:
         """Encode V-JEPA history as conditioning context."""
+        if not self.use_video_conditioning or video_history is None:
+            return None
         b, t, n, _ = video_history.shape
         vjepa_hist = self.vjepa_encoder(video_history)
 
         # Flatten and fuse
         vjepa_flat = vjepa_hist.reshape(b, t * n, -1)
+
+        # 2D sin-cos pos embed (temporal + spatial) — see encode_context.
+        vjepa_pos = get_2d_sincos_pos_embed(
+            self.hidden_size, (t, n), video_history.device
+        ).reshape(t * n, -1)
+        vjepa_flat = vjepa_flat + vjepa_pos
+
         for fusion_block in self.vjepa_context_fusion:
             if self.training:
                 vjepa_flat = checkpoint(fusion_block, vjepa_flat, use_reentrant=False)
@@ -604,6 +632,17 @@ class DiffusionTransformer(nn.Module):
 
         # Encode timestep
         t_embedding = self.time_encoder(torch.log(timestep + 1e-8))
+
+        # Add 1D temporal pos embed to action tokens so AdaLN conditioning and
+        # the temporal action bias can distinguish per-timestep ordering.
+        if action_tokens is not None:
+            t_act = action_tokens.shape[1]
+            action_pos = get_1d_sincos_embed(
+                torch.arange(t_act, device=action_tokens.device).float(),
+                self.hidden_size,
+                action_tokens.device,
+            )
+            action_tokens = action_tokens + action_pos[None, :, :]
 
         # Encode history contexts (joint cross-view fusion when secondary views present)
         image_context = self.encode_context(image_history, secondary_image_histories)

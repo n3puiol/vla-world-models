@@ -20,6 +20,7 @@ Usage:
 """
 
 import argparse
+import json
 import logging
 import random
 import sys
@@ -34,6 +35,7 @@ import numpy as np
 import torch
 from omegaconf import OmegaConf
 from scipy.stats import pearsonr, spearmanr
+from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_absolute_error, r2_score
 
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -93,22 +95,29 @@ def build_encoder(cfg, device: torch.device) -> VAEEncoder:
     return encoder
 
 
+_R2_GT_STD_THRESHOLD = 0.01  # episodes with gt std below this get r2=nan (near-constant reward)
+
+
 def compute_episode_metrics(
     predicted: list[float],
     ground_truth: list[float],
 ) -> dict[str, float]:
-    """Compute all four metrics comparing predicted vs ground-truth reward lists."""
+    """Compute all four metrics comparing predicted vs ground-truth reward lists.
+
+    R² is set to nan when next.reward is near-constant (gt_std < _R2_GT_STD_THRESHOLD),
+    since the metric is ill-defined and misleadingly negative in that case.
+    """
     y_pred = np.array(predicted)
     y_true = np.array(ground_truth)
 
     mae = mean_absolute_error(y_true, y_pred)
-    r2 = r2_score(y_true, y_pred)
+    r2  = float("nan") if np.std(y_true) < _R2_GT_STD_THRESHOLD else r2_score(y_true, y_pred)
 
     if len(y_pred) < 2 or np.std(y_pred) == 0 or np.std(y_true) == 0:
-        pearson = float("nan")
+        pearson  = float("nan")
         spearman = float("nan")
     else:
-        pearson, _ = pearsonr(y_true, y_pred)
+        pearson,  _ = pearsonr(y_true, y_pred)
         spearman, _ = spearmanr(y_true, y_pred)
 
     return {"mae": mae, "r2": r2, "pearson": pearson, "spearman": spearman}
@@ -125,10 +134,10 @@ def evaluate_episode(
     baseline_emb: torch.Tensor,
     alpha: float,
     device: torch.device,
-) -> dict[str, float] | None:
+) -> tuple[list[float], list[float]] | None:
     """
-    Evaluate one episode and return metrics.
-    Returns None if the dataset lacks next.reward or fewer than 2 frames are available.
+    Collect raw (predicted, ground_truth) reward pairs for one episode.
+    Returns None if fewer than 2 frames are available.
     """
     predicted, ground_truth = [], []
 
@@ -143,7 +152,48 @@ def evaluate_episode(
     if len(predicted) < 2:
         return None
 
-    return compute_episode_metrics(predicted, ground_truth)
+    return predicted, ground_truth
+
+
+def normalize_rewards(
+    episode_pairs: list[tuple[list[float], list[float]]],
+) -> tuple[list[tuple[list[float], list[float]]], float, float, float, float]:
+    """
+    Min-max normalize both estimated and ground-truth rewards to [0, 1] using
+    global stats pooled across all episodes.
+    Returns (normalized_pairs, est_min, est_max, gt_min, gt_max).
+    """
+    all_pred = [v for p, _ in episode_pairs for v in p]
+    all_gt   = [v for _, g in episode_pairs for v in g]
+
+    est_min, est_max = float(np.min(all_pred)), float(np.max(all_pred))
+    gt_min,  gt_max  = float(np.min(all_gt)),   float(np.max(all_gt))
+
+    est_denom = est_max - est_min if est_max > est_min else 1.0
+    gt_denom  = gt_max  - gt_min  if gt_max  > gt_min  else 1.0
+
+    normalized = [
+        (
+            [(v - est_min) / est_denom for v in p],
+            [(v - gt_min)  / gt_denom  for v in g],
+        )
+        for p, g in episode_pairs
+    ]
+    return normalized, est_min, est_max, gt_min, gt_max
+
+
+def fit_calibration(
+    all_predicted: list[float],
+    all_gt: list[float],
+) -> tuple[float, float]:
+    """
+    Fit affine calibration r_gt ≈ a * r_est + b via OLS.
+    Returns (a, b).
+    """
+    x = np.array(all_predicted).reshape(-1, 1)
+    y = np.array(all_gt)
+    reg = LinearRegression().fit(x, y)
+    return float(reg.coef_[0]), float(reg.intercept_)
 
 
 _COLOR       = "#4C72B0"   # main accent blue
@@ -155,22 +205,26 @@ _METRIC_SPECS = [
     (
         "mae", "MAE", "Mean Absolute Error",
         "Lower is better  ·  0 = perfect",
-        None,           # no reference line
+        None,   # no reference line
+        None,   # percentile clip (lo, hi) — None = auto
     ),
     (
         "r2", "R²", "Coefficient of Determination",
         "Higher is better  ·  1 = perfect,  0 = mean-baseline",
-        0.0,            # reference: random baseline
+        0.0,    # reference: random baseline
+        (5, 100),  # clip bottom 5 % — very negative R² are uninformative outliers
     ),
     (
         "pearson", "Pearson r", "Pearson Correlation",
         "Higher is better  ·  ±1 = perfect linear relationship",
-        0.0,            # reference: no correlation
+        0.0,    # reference: no correlation
+        None,
     ),
     (
         "spearman", "Spearman ρ", "Spearman Rank Correlation",
         "Higher is better  ·  ±1 = perfect rank agreement",
-        0.0,            # reference: no correlation
+        0.0,    # reference: no correlation
+        None,
     ),
 ]
 
@@ -185,13 +239,14 @@ def _plot_single_metric(
     out_path: Path,
     n_samples: int,
     alpha: float,
+    pct_clip: tuple[float, float] | None = None,
 ) -> None:
     """Render and save one polished metric figure."""
     mean_val   = float(np.mean(values))
     std_val    = float(np.std(values))
     median_val = float(np.median(values))
 
-    fig, ax = plt.subplots(figsize=(5, 6.5))
+    fig, ax = plt.subplots(figsize=(5, 5))
     fig.patch.set_facecolor("white")
     ax.set_facecolor("#f8f9fa")
 
@@ -264,6 +319,31 @@ def _plot_single_metric(
                   edgecolor=_GRID_COLOR, linewidth=1),
     )
 
+    # Percentile-based y-axis clipping (reduces outlier visual dominance)
+    if pct_clip is not None:
+        lo_pct, hi_pct = pct_clip
+        y_lo = float(np.percentile(values, lo_pct))
+        y_hi = float(np.percentile(values, hi_pct))
+        pad  = (y_hi - y_lo) * 0.08 or 0.05
+        ax.set_ylim(y_lo - pad, y_hi + pad)
+
+        # Count clipped outliers and mark each with a downward triangle on the bottom edge
+        n_clipped = int(np.sum(values < y_lo - pad))
+        if n_clipped > 0:
+            clip_jitter = np.random.default_rng(1).uniform(-0.13, 0.13, size=n_clipped)
+            ax.scatter(
+                clip_jitter,
+                np.full(n_clipped, y_lo - pad * 0.5),
+                marker="v", s=30, color=_COLOR_REF, alpha=0.7,
+                zorder=7, clip_on=False,
+            )
+            ax.text(
+                0.03, 0.03,
+                f"{n_clipped} outlier{'s' if n_clipped > 1 else ''} below axis",
+                va="bottom", ha="left", fontsize=7.5, color=_COLOR_REF,
+                transform=ax.transAxes,
+            )
+
     # Axis labels & title
     ax.set_title(title, fontsize=14, fontweight="bold", pad=14, color="#1a1a2e")
     ax.text(
@@ -302,13 +382,14 @@ def save_metric_plots(
 ) -> None:
     """Save one PNG per metric into out_dir."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    for key, label, title, subtitle, ref_line in _METRIC_SPECS:
+    for key, label, title, subtitle, ref_line, pct_clip in _METRIC_SPECS:
         values = np.array([m[key] for m in all_metrics if not np.isnan(m[key])])
         _plot_single_metric(
             values, key, label, title, subtitle, ref_line,
             out_dir / f"{key}.png",
             n_samples=n_samples,
             alpha=alpha,
+            pct_clip=pct_clip,
         )
 
 
@@ -333,6 +414,11 @@ def main():
                         help="Hydra config file (used to build encoder + load dataset)")
     parser.add_argument("--output-dir", type=Path, default=None,
                         help="Directory to write per-metric PNGs (default: <embeddings>/plots/)")
+    parser.add_argument("--calibrate", action="store_true",
+                        help="Fit affine calibration (a·r_est + b = r_gt) and save coefficients")
+    parser.add_argument("--sparse-threshold", type=float, default=0.05,
+                        help="Skip episodes where the fraction of non-zero reward frames is "
+                             "below this value (default: 0.05 = 5%%)")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -379,36 +465,106 @@ def main():
 
     encoder = build_encoder(cfg, device)
 
-    all_metrics: list[dict[str, float]] = []
+    # Collect raw (predicted, gt) pairs per episode, keeping track of episode index
+    episode_pairs: list[tuple[list[float], list[float]]] = []
+    valid_ep_indices: list[int] = []
+    n_sparse_skipped = 0
     for i, ep_idx in enumerate(sampled_indices):
         ep_start, ep_end = boundaries[ep_idx]
+
+        # Skip sparse-reward episodes before running the encoder
+        if args.sparse_threshold > 0:
+            gt_frames = ds.hf_dataset[ep_start : ep_end + 1]["next.reward"]
+            nonzero_frac = float(np.sum(np.array(gt_frames) > 0.01) / len(gt_frames))
+            print(f"Episode {ep_idx}: non-zero reward fraction = {nonzero_frac:.3f}")
+            if nonzero_frac < args.sparse_threshold:
+                log.info(f"[{i + 1}/{n_samples}] Episode {ep_idx}: skipped (sparse reward, "
+                         f"non-zero fraction={nonzero_frac:.3f} < {args.sparse_threshold})")
+                n_sparse_skipped += 1
+                continue
+
         log.info(f"[{i + 1}/{n_samples}] Episode {ep_idx}: frames {ep_start}–{ep_end}")
-        metrics = evaluate_episode(
+        result = evaluate_episode(
             encoder, ds, image_key,
             ep_start, ep_end, args.skip,
             goal_emb, baseline_emb, args.alpha, device,
         )
-        if metrics is None:
+        if result is None:
             log.warning(f"  Episode {ep_idx} skipped (too short).")
             continue
-        all_metrics.append(metrics)
-        log.info(
-            f"  MAE={metrics['mae']:.4f}  R²={metrics['r2']:.4f}  "
-            f"Pearson={metrics['pearson']:.4f}  Spearman={metrics['spearman']:.4f}"
-        )
+        episode_pairs.append(result)
+        valid_ep_indices.append(ep_idx)
 
-    if not all_metrics:
+    if n_sparse_skipped:
+        log.info(f"Skipped {n_sparse_skipped} sparse-reward episodes "
+                 f"(threshold={args.sparse_threshold})")
+
+    if not episode_pairs:
         log.error("No valid episodes evaluated. Exiting.")
         sys.exit(1)
 
-    # Summary statistics
-    for key, label in [("mae", "MAE"), ("r2", "R²"), ("pearson", "Pearson"), ("spearman", "Spearman")]:
-        vals = [m[key] for m in all_metrics if not np.isnan(m[key])]
-        log.info(f"{label}: mean={np.mean(vals):.4f}  std={np.std(vals):.4f}  "
-                 f"min={np.min(vals):.4f}  max={np.max(vals):.4f}")
+    # Raw metrics per episode
+    raw_metrics = [compute_episode_metrics(p, g) for p, g in episode_pairs]
+
+    def _log_summary(label: str, metrics: list[dict[str, float]], ep_indices: list[int]) -> None:
+        log.info(f"── {label} ──")
+        for key, name in [("mae", "MAE"), ("r2", "R²"), ("pearson", "Pearson"), ("spearman", "Spearman")]:
+            vals = np.array([m[key] for m in metrics])
+            finite = vals[np.isfinite(vals)]
+            log.info(f"  {name}: mean={np.mean(finite):.4f}  std={np.std(finite):.4f}  "
+                     f"min={np.min(finite):.4f}  max={np.max(finite):.4f}")
+
+            # Outliers: more than 2 std below the mean
+            threshold = np.mean(finite) - 2 * np.std(finite)
+            outlier_mask = vals < threshold
+            if outlier_mask.any():
+                log.info(f"  {name} outliers (< mean − 2σ = {threshold:.4f}):")
+                for idx, m, ep in zip(range(len(metrics)), metrics, ep_indices):
+                    if outlier_mask[idx]:
+                        gt_vals = episode_pairs[idx][1]
+                        gt_std  = float(np.std(gt_vals))
+                        log.info(
+                            f"    ep {ep:4d}  {key}={m[key]:+.4f}  "
+                            f"n_frames={len(gt_vals)}  gt_std={gt_std:.4f}"
+                        )
+
+    _log_summary("Raw", raw_metrics, valid_ep_indices)
 
     out_dir = args.output_dir or (args.embeddings / "plots")
-    save_metric_plots(all_metrics, out_dir, n_samples=len(all_metrics), alpha=args.alpha)
+
+    if args.calibrate:
+        # Step 1 — min-max normalize both estimated and GT rewards to [0, 1]
+        norm_pairs, est_min, est_max, gt_min, gt_max = normalize_rewards(episode_pairs)
+        log.info(f"Normalization:    est=[{est_min:.6f}, {est_max:.6f}]  gt=[{gt_min:.6f}, {gt_max:.6f}]")
+
+        norm_metrics = [compute_episode_metrics(p, g) for p, g in norm_pairs]
+        _log_summary("Normalized", norm_metrics, valid_ep_indices)
+
+        # Step 2 — fit affine calibration on top of normalized rewards
+        all_pred_norm = [v for p, _ in norm_pairs for v in p]
+        all_gt        = [v for _, g in norm_pairs for v in g]
+        a, b = fit_calibration(all_pred_norm, all_gt)
+        log.info(f"Calibration fit:  r_calibrated = {a:.6f} · r_norm + {b:.6f}")
+
+        calib_path = args.embeddings / "calibration.json"
+        calib_path.write_text(json.dumps(
+            {"est_min": est_min, "est_max": est_max,
+             "gt_min": gt_min,   "gt_max": gt_max,
+             "a": a, "b": b, "alpha": args.alpha},
+            indent=2,
+        ))
+        log.info(f"Saved calibration → {calib_path}")
+
+        # Calibrated metrics per episode
+        calib_pairs   = [([a * v + b for v in p], g) for p, g in norm_pairs]
+        calib_metrics = [compute_episode_metrics(p, g) for p, g in calib_pairs]
+        _log_summary("Normalized + Calibrated", calib_metrics, valid_ep_indices)
+
+        save_metric_plots(raw_metrics,   out_dir / "raw",        len(raw_metrics),   args.alpha)
+        save_metric_plots(norm_metrics,  out_dir / "normalized", len(norm_metrics),  args.alpha)
+        save_metric_plots(calib_metrics, out_dir / "calibrated", len(calib_metrics), args.alpha)
+    else:
+        save_metric_plots(raw_metrics, out_dir, len(raw_metrics), args.alpha)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 defaults:
-  - pusht
+  - libero
   - _self_
 
 # Script-specific overrides (override on CLI: mode=evaluate episode=2 episodes=[0,1,2] skip=5)

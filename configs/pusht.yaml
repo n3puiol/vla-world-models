@@ -5,12 +5,16 @@ defaults:
 
 # Multiple datasets (concatenated)
 datasets:
-  - repo_id: lerobot/pusht
+  - repo_id: n3puiol/pusht_synthetic_10k_lerobotv3
     sequence_keys:
       - action
       - observation.image
     image_key: observation.image
 
+
+# Model overrides
+model:
+  use_video_conditioning: false
 
 # Horizon settings
 horizon: 15
@@ -19,7 +23,7 @@ disable_secondary_images: true
 
 # Experiment settings
 description: ""
-exp_name: predictor_pusht_finetune_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
+exp_name: predictor_pusht_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
 project_name: hallucinator
 checkpoint_dir: /scratch/checkpoints/s5649552/hallucinator
 

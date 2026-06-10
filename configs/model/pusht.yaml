@@ -1,0 +1,10 @@
+hidden_size: 512       # or 1024 if you have the VRAM
+num_heads: 8           # keep heads = hidden_size / 64 as a rule of thumb
+num_layers: 12         # doubles depth, usually worth it before widening
+num_denoise_steps: 50
+
+# VAE configuration
+vae_repo: "stabilityai/sd-vae-ft-mse"
+
+# VJEPA2 configuration
+vjepa_repo: "facebook/vjepa2-vitl-fpc64-256"

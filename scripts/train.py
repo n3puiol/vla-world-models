@@ -729,6 +729,7 @@ def main(cfg: DictConfig) -> None:
         xvla_model_name=cfg.model.get("xvla_model_name", "lerobot/xvla-libero"),
         video_encoder_type=cfg.model.get("video_encoder_type", "vjepa2"),
         dino_repo=cfg.model.get("dino_repo", "facebook/dinov3-vits16-pretrain-lvd1689m"),
+        use_video_conditioning=cfg.model.get("use_video_conditioning", True),
     )
 
     # Create training config from hydra config

@@ -22,6 +22,12 @@ class Predictor(nn.Module):
     Predicts future VAE latents using V-JEPA features as conditioning context.
     """
 
+    # Flow-matching timestep range. Shared between training (sampling) and
+    # inference (model-input clamping) so the model is never queried OOD at
+    # t=0 or t=1.
+    _TIMESTEP_MIN = 0.02
+    _TIMESTEP_MAX = 0.98
+
     def __init__(self, config: PredictorConfig):
         super().__init__()
         self.config = config
@@ -32,6 +38,7 @@ class Predictor(nn.Module):
         self._horizon = config.horizon
         self._horizon_skip = config.horizon_skip
         self._num_denoise_steps = config.num_denoise_steps
+        self._use_video_conditioning = config.use_video_conditioning
 
         # Image encoder (VAE, SmolVLA, or XVLA)
         if config.encoder_type == "smolvla":
@@ -47,11 +54,12 @@ class Predictor(nn.Module):
             self._image_encoder = VAEEncoder(config)
             image_channels = config.image_channels
 
-        # Video encoder for conditioning
-        if config.video_encoder_type == "dinov3":
-            self._video_encoder = DINOv3Encoder(config)
-        else:
-            self._video_encoder = VJEPA2Encoder(config)
+        # Video encoder for conditioning (optional)
+        if self._use_video_conditioning:
+            if config.video_encoder_type == "dinov3":
+                self._video_encoder = DINOv3Encoder(config)
+            else:
+                self._video_encoder = VJEPA2Encoder(config)
 
         # Action and state embedders
         self._action_tokenizer = ScalarTokenizer(
@@ -75,6 +83,7 @@ class Predictor(nn.Module):
             num_heads=config.num_heads,
             n_layers=config.num_layers,
             num_secondary_views=len(config.secondary_image_keys),
+            use_video_conditioning=config.use_video_conditioning,
         )
 
     def _embed_actions(
@@ -129,7 +138,10 @@ class Predictor(nn.Module):
         images = observation[self._primary_image_key]  # [B, T, H, W, C]
 
         image_features = self._image_encoder(images)
-        video_features = self._video_encoder(images[:, :h])
+        if self._use_video_conditioning:
+            video_features = self._video_encoder(images[:, :h])
+        else:
+            video_features = None
 
         # Encode secondary views (VAE only, history only)
         secondary_features = None
@@ -219,7 +231,8 @@ class Predictor(nn.Module):
 
         # Flow matching training
         image_noise = torch.randn_like(image_future)
-        timestep = torch.rand(b, device=image_future.device) * 0.96 + 0.02
+        t_min, t_max = self._TIMESTEP_MIN, self._TIMESTEP_MAX
+        timestep = torch.rand(b, device=image_future.device) * (t_max - t_min) + t_min
 
         t_expanded = timestep[:, None, None, None]
         x_t_image = (1 - t_expanded) * image_noise + t_expanded * image_future
@@ -303,14 +316,19 @@ class Predictor(nn.Module):
         step_size = 1.0 / num_steps
         timesteps = torch.linspace(0.0, 1.0 - step_size, num_steps, device=x_t.device)
 
+        # Clamp timesteps passed to the model to the training range. The
+        # integration trajectory still covers [0, 1] via step_size, but the
+        # model is never evaluated at t < t_min or t > t_max (OOD).
+        t_min, t_max = self._TIMESTEP_MIN, self._TIMESTEP_MAX
+        eval_timesteps = timesteps.clamp(t_min, t_max)
+        eval_timesteps_next = (timesteps + step_size).clamp(t_min, t_max)
+
         use_heun = num_steps >= 10
 
         if use_heun:
-            for timestep in timesteps:
-                t_batch = torch.full((b,), timestep, device=x_t.device)
-                t_next_batch = torch.full(
-                    (b,), min(timestep + step_size, 1.0), device=x_t.device
-                )
+            for i in range(num_steps):
+                t_batch = eval_timesteps[i].unsqueeze(0).expand(b)
+                t_next_batch = eval_timesteps_next[i].unsqueeze(0).expand(b)
 
                 k1 = self._diffusion_transformer(
                     x_image_noisy=x_t,
@@ -334,8 +352,8 @@ class Predictor(nn.Module):
                 )
                 x_t = x_t + (k1 + k2) * (step_size / 2.0)
         else:
-            for timestep in timesteps:
-                t_batch = torch.full((b,), timestep, device=x_t.device)
+            for i in range(num_steps):
+                t_batch = eval_timesteps[i].unsqueeze(0).expand(b)
                 v_pred = self._diffusion_transformer(
                     x_image_noisy=x_t,
                     image_history=image_history,

@@ -26,6 +26,7 @@ class PredictorConfig:
     vae_repo: str = "stabilityai/sd-vae-ft-mse"
 
     # Video encoder config
+    use_video_conditioning: bool = True  # False = VAE-only, no video encoder loaded
     video_encoder_type: str = "vjepa2"  # "vjepa2" or "dinov3"
     vjepa_repo: str = "facebook/vjepa2-vitl-fpc64-256"
     dino_repo: str = "facebook/dinov3-vits16-pretrain-lvd1689m"

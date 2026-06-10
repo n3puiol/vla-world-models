@@ -16,9 +16,9 @@ Usage:
 """
 
 import argparse
-import dataclasses
 import sys
 from pathlib import Path
+from typing import cast
 
 import matplotlib
 matplotlib.use("Agg")
@@ -33,7 +33,7 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from data.loader import create_lerobot_dataset
+from data.loader import LeRobotTransformed, create_lerobot_dataset
 from data.utils import LeRobotDataConfig, Observation
 from models import Predictor, PredictorConfig
 
@@ -338,7 +338,13 @@ def parse_args():
                         help="Dataset key for robot state")
     parser.add_argument("--task_key", default="task", help="Dataset key for task description")
     parser.add_argument("--sample_idx", type=int, default=0,
-                        help="Index of the sample to evaluate")
+                        help="Global frame index in the (concatenated) dataset to evaluate. "
+                             "Ignored if --episode_idx is set.")
+    parser.add_argument("--episode_idx", type=int, default=None,
+                        help="If set, select sample by episode + frame-within-episode instead "
+                             "of by global index.")
+    parser.add_argument("--frame_in_episode", type=int, default=0,
+                        help="Frame offset within the chosen episode (only used with --episode_idx).")
     parser.add_argument("--horizon", type=int, default=15)
     parser.add_argument("--horizon_skip", type=int, default=3)
     parser.add_argument("--denoise_steps", type=int, default=20,
@@ -418,7 +424,6 @@ def load_model(args, device: torch.device) -> Predictor:
 
 def load_sample(args, device: torch.device):
     """Return a single batch dict with batch_size=1."""
-    print(f"[*] Loading dataset {args.repo_id}, sample index {args.sample_idx}")
     data_config = LeRobotDataConfig(
         repo_id=args.repo_id,
         sequence_keys=[args.action_key, args.image_key],
@@ -427,8 +432,29 @@ def load_sample(args, device: torch.device):
         state_key=args.state_key,
         task_key=args.task_key,
     )
-    dataset = create_lerobot_dataset(data_config, args.horizon, args.horizon_skip)
-    obs: Observation = dataset[args.sample_idx % len(dataset)]
+    dataset = cast(
+        LeRobotTransformed,
+        create_lerobot_dataset(data_config, args.horizon, args.horizon_skip),
+    )
+
+    if args.episode_idx is not None:
+        episodes = dataset.dataset.meta.episodes
+        ep_from = int(episodes["dataset_from_index"][args.episode_idx])
+        ep_to = int(episodes["dataset_to_index"][args.episode_idx])
+        ep_len = ep_to - ep_from
+        if not (0 <= args.frame_in_episode < ep_len):
+            raise ValueError(
+                f"--frame_in_episode={args.frame_in_episode} out of range for "
+                f"episode {args.episode_idx} (length {ep_len})"
+            )
+        sample_idx = ep_from + args.frame_in_episode
+        print(f"[*] Loading dataset {args.repo_id}, episode {args.episode_idx} "
+              f"frame {args.frame_in_episode} (global index {sample_idx})")
+    else:
+        sample_idx = args.sample_idx % len(dataset)
+        print(f"[*] Loading dataset {args.repo_id}, sample index {sample_idx}")
+
+    obs: Observation = dataset[sample_idx]
 
     # Wrap single sample into batch dict (batch_size=1)
     batch = {
@@ -544,7 +570,11 @@ def main():
         results["history_imgs"],
         results["gt_imgs"],
         results["pred_imgs"],
-        title=f"Prediction vs Ground Truth — sample {args.sample_idx}",
+        title=(
+            f"Prediction vs Ground Truth — sample {args.episode_idx}"
+            if args.episode_idx is not None
+            else f"Prediction vs Ground Truth — sample {args.sample_idx}"
+        ),
     )
     frames_path = output_dir / "frames_comparison.png"
     fig_frames.savefig(frames_path, dpi=120, bbox_inches="tight")
