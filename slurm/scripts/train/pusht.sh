@@ -1,6 +1,6 @@
 #!/bin/bash
 
-#SBATCH --time=48:00:00
+#SBATCH --time=10:00:00
 #SBATCH --cpus-per-task=16
 #SBATCH --ntasks=1
 #SBATCH --mem=256G
@@ -17,5 +17,5 @@ cd "${SLURM_SUBMIT_DIR:-.}" || exit
 
 export TQDM_DISABLE=1
 
-accelerate launch --num_processes=1 --mixed_precision=bf16 scripts/train.py --config-name=pusht training.batch_size=16
+accelerate launch --num_processes=1 --mixed_precision=bf16 scripts/train.py --config-name=pusht training.batch_size=32
 # accelerate launch --num_processes=1 --mixed_precision=bf16 scripts/train.py --config-name=pusht training.resume=true training.reset_step=false training.resume_checkpoint="./checkpoints/predictor_pusht_1024_48_2026-04-17/checkpoint_latest.pt"
