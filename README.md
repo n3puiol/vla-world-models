@@ -12,6 +12,8 @@ The model is trained and evaluated across several manipulation domains:
 DINO / VJEPA2 encoders, and future frames are generated with a diffusion
 transformer (DiT) over latents.
 
+![PushT: predicted future frames vs. ground truth. Given five history frames and an action sequence, the world model dreams the next frames the robot would observe.](assets/pusht_prediction_vs_groundtruth.png)
+
 ## Repository layout
 
 | Path | Contents |
@@ -100,7 +102,14 @@ python scripts/evaluate.py --checkpoint <ckpt> --repo_id <repo_id> \
 
 # Full evaluation suite (PSNR/SSIM/LPIPS, FVD, reward, ablations)
 python scripts/full_eval.py --checkpoint <ckpt> ...
+```
 
+Prediction quality is reported in both latent and image space and degrades
+gracefully over the rollout horizon:
+
+![PushT prediction metrics over the rollout horizon: latent-space MSE/cosine-sim/L1 and image-space MSE/PSNR/L1 across predicted timesteps.](assets/pusht_metrics_over_horizon.png)
+
+```bash
 # Closed-loop planning-and-refinement (Algorithm 1) on PushT:
 # baseline vs refine vs best-of-N, on paired seeds
 python scripts/closed_loop_eval.py ...
