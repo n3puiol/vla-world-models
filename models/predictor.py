@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models import DiffusionTransformer, VAEEncoder, PredictorConfig, VJEPA2Encoder, DINOv3Encoder, SmolVLAEncoder, XVLAEncoder, PI05Encoder
+from models import DiffusionTransformer, VAEEncoder, CNNEncoder, PredictorConfig, VJEPA2Encoder, DINOv3Encoder, SmolVLAEncoder, XVLAEncoder, PI05Encoder
 from models.tokenizer import ScalarTokenizer
 
 
@@ -50,9 +50,17 @@ class Predictor(nn.Module):
         elif config.encoder_type == "pi05":
             self._image_encoder = PI05Encoder(config)
             image_channels = self._image_encoder.output_channels
+        elif config.encoder_type == "cnn":
+            self._image_encoder = CNNEncoder(config)
+            image_channels = config.image_channels
         else:
             self._image_encoder = VAEEncoder(config)
             image_channels = config.image_channels
+
+        # Trainable encoder is optimized via reconstruction loss only; its
+        # latents are detached before being used as flow-matching targets.
+        self._train_image_encoder = config.encoder_type == "cnn"
+        self._recon_loss_weight = config.recon_loss_weight
 
         # Video encoder for conditioning (optional)
         if self._use_video_conditioning:
@@ -212,6 +220,16 @@ class Predictor(nn.Module):
             secondary_images=secondary_images,
         )
 
+        # Trainable encoder: reconstruction loss with gradients, then detach so
+        # the flow-matching loss cannot collapse the latent space.
+        recon_loss = None
+        if self._train_image_encoder:
+            recon = self._image_encoder.decode(image_features)
+            recon_loss = F.mse_loss(recon, observation[self._primary_image_key])
+            image_features = image_features.detach()
+            if secondary_features is not None:
+                secondary_features = [f.detach() for f in secondary_features]
+
         # Split into history and future
         image_history = image_features[:, :h]
         video_history = video_features
@@ -249,8 +267,15 @@ class Predictor(nn.Module):
             secondary_image_histories=secondary_features,
         )
 
+        flow_loss = F.mse_loss(v_image_pred, target_velocity_image)
+        if recon_loss is not None:
+            return {
+                "loss": flow_loss + self._recon_loss_weight * recon_loss,
+                "flow_loss": flow_loss,
+                "recon_loss": recon_loss,
+            }
         return {
-            "loss": F.mse_loss(v_image_pred, target_velocity_image),
+            "loss": flow_loss,
         }
 
     @torch.inference_mode()
@@ -369,6 +394,106 @@ class Predictor(nn.Module):
             if self.config.encoder_type in ("smolvla", "xvla", "pi05"):
                 raise ValueError("decode_to_images is not supported in VLM encoder mode (no decoder available)")
             return self._image_encoder.decode(x_t)
+
+        return x_t
+
+    @torch.no_grad()
+    def encode_history(self, history_images: torch.Tensor) -> torch.Tensor:
+        """Encode history frames into image latents usable in autograd graphs.
+
+        Uses no_grad (not inference_mode) so the resulting latents can be
+        consumed by dream() while gradients flow w.r.t. actions.
+
+        Args:
+            history_images: [B, T_hist, H, W, C] in [-1, 1]
+
+        Returns:
+            latents: [B, T_hist, N, C]
+        """
+        return self._image_encoder(history_images)
+
+    def dream(
+        self,
+        image_history_latents: torch.Tensor,
+        actions: torch.Tensor | None = None,
+        state: torch.Tensor | None = None,
+        action_mask: torch.Tensor | None = None,
+        state_mask: torch.Tensor | None = None,
+        denoise_steps: int = 5,
+        noise: torch.Tensor | None = None,
+        use_grad_checkpointing: bool = True,
+    ) -> torch.Tensor:
+        """Differentiable flow-matching rollout (gradients flow into actions).
+
+        Same Euler integration as predict_future, but without inference_mode
+        and taking precomputed history latents (from encode_history). Intended
+        for action refinement: freeze model params and make `actions` the only
+        grad leaf.
+
+        Args:
+            image_history_latents: [B, T_hist, N, C] from encode_history
+            actions: [B, h, action_dim] normalized to [-1, 1]
+            state: [B, state_dim] normalized
+            action_mask: Bool [B, h, action_dim], True=real
+            state_mask: Bool [B, state_dim], True=real
+            denoise_steps: Euler steps (kept small for tractable backprop)
+            noise: Optional initial noise [B, h, N, C] for reproducibility
+            use_grad_checkpointing: Toggle DiT activation checkpointing
+                (gated on .training; dropout is 0.0 so this is numerically
+                a no-op apart from memory/compute)
+
+        Returns:
+            Dreamed latents [B, h, N, C]
+        """
+        if self._use_video_conditioning:
+            raise NotImplementedError(
+                "dream() supports VAE-only checkpoints (use_video_conditioning=False)"
+            )
+
+        b = image_history_latents.shape[0]
+        h = self._horizon // self._horizon_skip
+        image_history = image_history_latents[:, :h]
+
+        if actions is not None:
+            action_features = self._embed_actions(actions, action_mask)
+        else:
+            action_features = self._null_action.expand(b, h, -1)
+
+        if state is not None:
+            state_features = self._embed_state(state, state_mask)
+        else:
+            state_features = self._null_state.expand(b, 1, -1)
+
+        _, _, n, c = image_history.shape
+        if noise is None:
+            noise = torch.randn(
+                b, h, n, c,
+                device=image_history.device,
+                dtype=image_history.dtype,
+            )
+        x_t = noise
+
+        step_size = 1.0 / denoise_steps
+        timesteps = torch.linspace(0.0, 1.0 - step_size, denoise_steps, device=x_t.device)
+        eval_timesteps = timesteps.clamp(self._TIMESTEP_MIN, self._TIMESTEP_MAX)
+
+        was_training = self._diffusion_transformer.training
+        if use_grad_checkpointing and torch.is_grad_enabled():
+            self._diffusion_transformer.train(True)
+        try:
+            for i in range(denoise_steps):
+                t_batch = eval_timesteps[i].unsqueeze(0).expand(b)
+                v_pred = self._diffusion_transformer(
+                    x_image_noisy=x_t,
+                    image_history=image_history,
+                    video_history=None,
+                    action_tokens=action_features,
+                    state_tokens=state_features,
+                    timestep=t_batch,
+                )
+                x_t = x_t + v_pred * step_size
+        finally:
+            self._diffusion_transformer.train(was_training)
 
         return x_t
 

@@ -285,8 +285,9 @@ def compute_sample_metrics(result: dict, lpips_model=None) -> dict:
 
             if _LPIPS_AVAILABLE and lpips_model is not None:
                 with torch.no_grad():
-                    p_t = torch.from_numpy(pred_imgs_r[r, t]).permute(2, 0, 1).float() / 127.5 - 1.0
-                    g_t = torch.from_numpy(gt_imgs[t]).permute(2, 0, 1).float() / 127.5 - 1.0
+                    _dev = next(lpips_model.parameters()).device
+                    p_t = torch.from_numpy(pred_imgs_r[r, t]).permute(2, 0, 1).float().to(_dev) / 127.5 - 1.0
+                    g_t = torch.from_numpy(gt_imgs[t]).permute(2, 0, 1).float().to(_dev) / 127.5 - 1.0
                     metrics["LPIPS"][r, t] = lpips_model(
                         p_t.unsqueeze(0), g_t.unsqueeze(0)
                     ).item()

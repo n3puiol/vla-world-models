@@ -62,6 +62,121 @@ class VAEEncoder(nn.Module):
         return decoded
 
 
+class CNNEncoder(nn.Module):
+    """Small trainable conv autoencoder (alternative to the frozen VAE).
+
+    Encodes 224x224 images to a 14x14 latent grid (16x downsample) with
+    config.image_channels channels. Trained via reconstruction loss in the
+    Predictor; unlike VAEEncoder, forward/decode keep gradients.
+
+    Latents are normalized to zero mean / unit variance per channel using
+    running statistics (the trainable analogue of the VAE scaling_factor) so
+    flow matching against N(0,1) noise sees a well-scaled target. decode()
+    inverts the normalization, so the encode->decode roundtrip is exact.
+    """
+
+    _NUM_DOWN = 4  # 224 -> 14
+    _STATS_MOMENTUM = 0.01
+    # Freeze running stats after this many updates so the DiT's target latent
+    # distribution becomes stationary (the encoder has long converged by then)
+    _STATS_FREEZE_UPDATES = 2000
+
+    def __init__(self, config: PredictorConfig):
+        super().__init__()
+        base = config.cnn_base_channels
+        latent_channels = config.image_channels
+
+        self.register_buffer("latent_mean", torch.zeros(latent_channels))
+        self.register_buffer("latent_std", torch.ones(latent_channels))
+        self.register_buffer("latent_stats_initialized", torch.tensor(False))
+        self.register_buffer("latent_stats_updates", torch.tensor(0, dtype=torch.long))
+
+        channels = [base * (2**i) for i in range(self._NUM_DOWN)]  # 32, 64, 128, 256
+
+        enc_layers = []
+        in_ch = 3
+        for out_ch in channels:
+            enc_layers += [
+                nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=2, padding=1),
+                nn.GroupNorm(8, out_ch),
+                nn.SiLU(),
+            ]
+            in_ch = out_ch
+        enc_layers.append(nn.Conv2d(in_ch, latent_channels, kernel_size=1))
+        self.encoder = nn.Sequential(*enc_layers)
+
+        dec_layers = [nn.Conv2d(latent_channels, channels[-1], kernel_size=1)]
+        in_ch = channels[-1]
+        for out_ch in reversed(channels[:-1]):
+            dec_layers += [
+                nn.Upsample(scale_factor=2, mode="nearest"),
+                nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1),
+                nn.GroupNorm(8, out_ch),
+                nn.SiLU(),
+            ]
+            in_ch = out_ch
+        dec_layers += [
+            nn.Upsample(scale_factor=2, mode="nearest"),
+            nn.Conv2d(in_ch, 3, kernel_size=3, padding=1),
+            nn.Tanh(),
+        ]
+        self.decoder = nn.Sequential(*dec_layers)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Encode images [B, T, H, W, C] in [-1, 1] to latents [B, T, N, C_lat]."""
+        b, t, h, w, c = x.shape
+        inputs = x.permute(0, 1, 4, 2, 3).reshape(b * t, c, h, w)
+
+        latents = self.encoder(inputs)  # [B*T, C_lat, H', W']
+        _, c_lat, h_lat, w_lat = latents.shape
+        latents = latents.view(b, t, c_lat, h_lat * w_lat)
+        latents = latents.permute(0, 1, 3, 2)  # B, T, N, C
+
+        # Update running per-channel stats (training only; inference_mode in
+        # predict_future disables grad, so eval/rollout never mutates buffers)
+        if (
+            self.training
+            and torch.is_grad_enabled()
+            and self.latent_stats_updates < self._STATS_FREEZE_UPDATES
+        ):
+            with torch.no_grad():
+                flat = latents.detach().float().reshape(-1, c_lat)
+                batch_mean = flat.mean(dim=0)
+                batch_std = flat.std(dim=0).clamp(min=1e-4)
+                if self.latent_stats_initialized:
+                    self.latent_mean.lerp_(batch_mean, self._STATS_MOMENTUM)
+                    self.latent_std.lerp_(batch_std, self._STATS_MOMENTUM)
+                else:
+                    self.latent_mean.copy_(batch_mean)
+                    self.latent_std.copy_(batch_std)
+                    self.latent_stats_initialized.fill_(True)
+                self.latent_stats_updates += 1
+
+        latents = (latents - self.latent_mean) / self.latent_std
+
+        return latents.to(x.dtype)
+
+    def decode(self, z: torch.Tensor) -> torch.Tensor:
+        """Decode latents [B, T, N, C_lat] to images [B, T, H, W, C] in [-1, 1]."""
+        z = (z * self.latent_std + self.latent_mean).to(z.dtype)
+        b, t, n, c = z.shape
+        h_lat = int(math.sqrt(n))
+        if h_lat * h_lat != n:
+            raise ValueError(
+                f"Cannot reshape flattened spatial dim {n} to square. "
+                f"Expected perfect square."
+            )
+
+        z = z.permute(0, 1, 3, 2).reshape(b * t, c, h_lat, h_lat)
+        decoded = self.decoder(z)  # [B*T, 3, H, W]
+
+        _, c_dec, h_dec, w_dec = decoded.shape
+        decoded = decoded.reshape(b, t, c_dec, h_dec, w_dec)
+        decoded = decoded.permute(0, 1, 3, 4, 2)  # B, T, H, W, C
+
+        return decoded
+
+
 class VJEPA2Encoder(nn.Module):
     def __init__(self, config: PredictorConfig):
         super().__init__()

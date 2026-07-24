@@ -289,7 +289,10 @@ class LeRobotTransformed(torch.utils.data.Dataset):
 
 
 def create_lerobot_dataset(
-    data_config: LeRobotDataConfig, horizon: int, horizon_skip: int
+    data_config: LeRobotDataConfig,
+    horizon: int,
+    horizon_skip: int,
+    video_backend: str | None = None,
 ) -> torch.utils.data.Dataset:
     dataset_meta = LeRobotDatasetMetadata(data_config.repo_id)
     transforms_config = ImageTransformsConfig(
@@ -314,10 +317,14 @@ def create_lerobot_dataset(
             t / dataset_meta.fps for t in range(0, horizon, horizon_skip)
         ]
 
+    dataset_kwargs = {}
+    if video_backend is not None:
+        dataset_kwargs["video_backend"] = video_backend
     dataset = LeRobotDataset(
         data_config.repo_id,
         image_transforms=image_transforms,
         delta_timestamps=delta_timestamps,
+        **dataset_kwargs,
     )
     norm_stats = NormStats.from_dataset(dataset, data_config.obs)
 

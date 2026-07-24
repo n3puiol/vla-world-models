@@ -10,7 +10,7 @@ use_amp: true
 use_compile: false
 
 # EMA
-#ema_decay: 0.999
+# ema_decay: 0.999
 
 # Logging and checkpointing
 log_interval: 50

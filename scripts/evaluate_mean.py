@@ -67,9 +67,13 @@ def parse_args():
     parser.add_argument("--vae_repo", default="stabilityai/sd-vae-ft-mse")
     parser.add_argument("--vjepa_repo", default="facebook/vjepa2-vitl-fpc64-256")
     parser.add_argument("--encoder_type", default="vae",
-                        choices=["vae", "smolvla", "xvla", "pi05"])
+                        choices=["vae", "cnn", "smolvla", "xvla", "pi05"])
     parser.add_argument("--video_encoder_type", default="vjepa2",
                         choices=["vjepa2", "dinov3"])
+    parser.add_argument("--no_ema", action="store_true",
+                        help="Use raw weights even if the checkpoint contains EMA weights")
+    parser.add_argument("--video_backend", default=None,
+                        help="LeRobot video decode backend (e.g. pyav); default uses torchcodec")
     return parser.parse_args()
 
 
@@ -84,7 +88,10 @@ def build_dataset(args) -> LeRobotTransformed:
     )
     return cast(
         LeRobotTransformed,
-        create_lerobot_dataset(data_config, args.horizon, args.horizon_skip),
+        create_lerobot_dataset(
+            data_config, args.horizon, args.horizon_skip,
+            video_backend=args.video_backend,
+        ),
     )
 
 

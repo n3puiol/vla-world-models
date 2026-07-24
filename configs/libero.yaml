@@ -1,6 +1,6 @@
 defaults:
   - model: default
-  - training: default
+  - training: libero
   - _self_
 
 # Multiple datasets (concatenated)
@@ -40,9 +40,8 @@ disable_secondary_images: true
 
 # Experiment settings
 description: ""
-exp_name: predictor_libero_finetune_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
+exp_name: predictor_libero_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
 project_name: hallucinator
-checkpoint_dir: /scratch/checkpoints/s5649552/hallucinator
 
 # Hydra settings
 hydra:

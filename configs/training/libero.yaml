@@ -1,0 +1,14 @@
+defaults:
+  - default
+  - _self_
+
+batch_size: 32
+learning_rate: 1e-4
+min_lr: 1e-5
+num_train_steps: 100000
+warmup_steps: 500
+weight_decay: 1e-2
+adam_beta2: 0.95
+ema_decay: 0.999
+
+num_workers: 16

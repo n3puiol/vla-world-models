@@ -1,0 +1,20 @@
+# Scaled-up PushT world model: proven CNN encoder + a much larger DiT dynamics
+# core. Memory note (closed-loop-pusht-experiment): the CNN reconstructs the 2D
+# PushT scene to ±0.02 coverage, so the prediction error lives in the dynamics,
+# not the encoder. We therefore scale ONLY the DiT (hidden/heads/layers) and
+# leave the encoder identical to predictor_pusht_384_32_2026-06-14, so any
+# quality gain is cleanly attributable to the bigger dynamics model.
+hidden_size: 768   # 384 -> 768
+num_heads: 12      # 6 -> 12  (head_dim 64)
+num_layers: 16     # 8 -> 16
+num_denoise_steps: 16  # more inference sampling steps for sharper dreams
+
+# Trainable CNN encoder (224x224 -> 14x14 latent grid) — UNCHANGED from 384/32
+encoder_type: cnn
+image_channels: 8
+cnn_base_channels: 32
+recon_loss_weight: 1.0
+
+# Unused in cnn mode, kept for config schema compatibility
+vae_repo: "stabilityai/sd-vae-ft-mse"
+vjepa_repo: "facebook/vjepa2-vitl-fpc64-256"

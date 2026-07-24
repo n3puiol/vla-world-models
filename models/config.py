@@ -16,11 +16,15 @@ class PredictorConfig:
     ignore_image_keys: list = dataclasses.field(default_factory=list)
     secondary_image_keys: list = dataclasses.field(default_factory=list)
 
-    # Encoder type: "vae", "smolvla", or "xvla"
+    # Encoder type: "vae", "cnn", "smolvla", "xvla", or "pi05"
     encoder_type: str = "vae"
     vlm_model_name: str = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
     xvla_model_name: str = "lerobot/xvla-libero"
     pi05_model_name: str = "lerobot/pi05_libero_finetuned"
+
+    # CNN encoder config (trainable conv autoencoder; latent channels = image_channels)
+    cnn_base_channels: int = 32
+    recon_loss_weight: float = 1.0
 
     # VAE config
     vae_repo: str = "stabilityai/sd-vae-ft-mse"

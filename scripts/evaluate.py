@@ -359,9 +359,13 @@ def parse_args():
     parser.add_argument("--vae_repo", default="stabilityai/sd-vae-ft-mse")
     parser.add_argument("--vjepa_repo", default="facebook/vjepa2-vitl-fpc64-256")
     parser.add_argument("--encoder_type", default="vae",
-                        choices=["vae", "smolvla", "xvla", "pi05"])
+                        choices=["vae", "cnn", "smolvla", "xvla", "pi05"])
     parser.add_argument("--video_encoder_type", default="vjepa2",
                         choices=["vjepa2", "dinov3"])
+    parser.add_argument("--no_ema", action="store_true",
+                        help="Use raw weights even if the checkpoint contains EMA weights")
+    parser.add_argument("--video_backend", default=None,
+                        help="LeRobot video decode backend (e.g. pyav); default uses torchcodec")
     return parser.parse_args()
 
 
@@ -386,6 +390,9 @@ def load_model(args, device: torch.device) -> Predictor:
             video_encoder_type=model_cfg_dict.get("video_encoder_type", args.video_encoder_type),
             max_action_dim=model_cfg_dict.get("max_action_dim", 32),
             max_state_dim=model_cfg_dict.get("max_state_dim", 32),
+            image_channels=model_cfg_dict.get("image_channels", 4),
+            cnn_base_channels=model_cfg_dict.get("cnn_base_channels", 32),
+            use_video_conditioning=model_cfg_dict.get("use_video_conditioning", True),
         )
         print(f"    Reconstructed PredictorConfig from checkpoint metadata.")
     else:
@@ -411,6 +418,15 @@ def load_model(args, device: torch.device) -> Predictor:
     for k, v in state_dict.items():
         cleaned[k[len("_orig_mod."):] if k.startswith("_orig_mod.") else k] = v
 
+    # Prefer EMA weights when available (better sample quality)
+    if "ema_shadow" in checkpoint and not args.no_ema:
+        ema = {
+            (k[len("_orig_mod."):] if k.startswith("_orig_mod.") else k): v
+            for k, v in checkpoint["ema_shadow"].items()
+        }
+        cleaned.update(ema)
+        print(f"    Applied EMA weights ({len(ema)} tensors).")
+
     missing, unexpected = model.load_state_dict(cleaned, strict=False)
     if unexpected:
         raise RuntimeError(f"Unexpected keys in checkpoint: {unexpected}")
@@ -434,7 +450,10 @@ def load_sample(args, device: torch.device):
     )
     dataset = cast(
         LeRobotTransformed,
-        create_lerobot_dataset(data_config, args.horizon, args.horizon_skip),
+        create_lerobot_dataset(
+            data_config, args.horizon, args.horizon_skip,
+            video_backend=args.video_backend,
+        ),
     )
 
     if args.episode_idx is not None:

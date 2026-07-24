@@ -1,5 +1,6 @@
 import io
 import logging
+import os
 from pathlib import Path
 from typing import Dict, Optional
 import dataclasses
@@ -21,6 +22,31 @@ from data import create_data_loader, DataLoaderConfig, LeRobotDataConfig
 
 # Enable cuDNN benchmark for faster training with consistent input sizes
 torch.backends.cudnn.benchmark = True
+
+
+def _job_memory_gb() -> float:
+    """Current memory usage in GiB for OOM monitoring (job 29606630).
+
+    Prefers the cgroup usage, which covers the whole SLURM step (all ranks +
+    dataloader workers) and is the number that hit the --mem cap. Falls back to
+    this process's RSS. Returns 0.0 if nothing is readable so it never crashes
+    training.
+    """
+    for path in ("/sys/fs/cgroup/memory.current",  # cgroup v2
+                 "/sys/fs/cgroup/memory/memory.usage_in_bytes"):  # cgroup v1
+        try:
+            with open(path) as f:
+                return int(f.read()) / (1024 ** 3)
+        except (OSError, ValueError):
+            continue
+    try:
+        with open(f"/proc/{os.getpid()}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / (1024 ** 2)  # kB -> GiB
+    except OSError:
+        pass
+    return 0.0
 
 
 def init_logging():
@@ -239,11 +265,21 @@ class Trainer:
 
         unwrapped_model = self.accelerator.unwrap_model(self.model)
 
-        # Only save trainable parameters (excludes frozen VAE & V-JEPA weights)
+        # Only save trainable parameters (excludes frozen VAE & V-JEPA weights),
+        # plus buffers of trainable submodules (e.g. CNN encoder latent stats)
+        def _root_module(name: str) -> str:
+            parts = name.removeprefix("_orig_mod.").split('.')
+            return parts[0]
+
         trainable_names = {name for name, p in unwrapped_model.named_parameters() if p.requires_grad}
+        trainable_roots = {_root_module(name) for name in trainable_names}
+        buffer_names = {
+            name for name, _ in unwrapped_model.named_buffers()
+            if _root_module(name) in trainable_roots
+        }
         trainable_state_dict = {
             name: param for name, param in unwrapped_model.state_dict().items()
-            if name in trainable_names
+            if name in trainable_names or name in buffer_names
         }
 
         checkpoint = {
@@ -455,6 +491,10 @@ class Trainer:
             'grad_norm': grad_norm ** 0.5 if self.accelerator.sync_gradients else 0.0,
             'param_norm': param_norm ** 0.5 if self.accelerator.sync_gradients else 0.0,
         }
+        # Extra loss components (e.g. flow_loss/recon_loss in CNN encoder mode)
+        metrics.update({
+            k: v.detach().item() for k, v in loss_dict.items() if k != 'loss'
+        })
 
         return metrics
 
@@ -630,10 +670,11 @@ class Trainer:
                             k: sum(v) / len(v) for k, v in accumulated_metrics.items()
                         }
                         log_str = ", ".join(f"{k}={v:.4f}" for k, v in avg_metrics.items())
-                        pbar.write(f"Step {self.step}: {log_str}")
+                        mem_gb = _job_memory_gb()
+                        pbar.write(f"Step {self.step}: {log_str}, mem={mem_gb:.1f}GB")
 
                         if self.config.wandb_enabled:
-                            wandb.log(avg_metrics, step=self.step)
+                            wandb.log({**avg_metrics, "mem_gb": mem_gb}, step=self.step)
 
                         accumulated_metrics = {}
 
@@ -642,11 +683,11 @@ class Trainer:
                         avg_loss = sum(accumulated_metrics.get('loss', [metrics['loss']])) / max(len(accumulated_metrics.get('loss', [1])), 1)
                         self.save_checkpoint(self.step, loss=avg_loss)
 
-                    # Log predicted future images (main process only, VAE mode only)
+                    # Log predicted future images (main process only, decodable encoders only)
                     if (
                         self.is_main
                         and self.config.wandb_enabled
-                        and self.config.model_config.encoder_type == "vae"
+                        and self.config.model_config.encoder_type in ("vae", "cnn")
                         and self.step % self.config.eval_interval == 0
                         and self.step > 0
                     ):
@@ -725,6 +766,8 @@ def main(cfg: DictConfig) -> None:
         max_state_dim=cfg.model.get("max_state_dim", 32),
         secondary_image_keys=all_secondary_keys,
         encoder_type=cfg.model.get("encoder_type", "vae"),
+        cnn_base_channels=cfg.model.get("cnn_base_channels", 32),
+        recon_loss_weight=cfg.model.get("recon_loss_weight", 1.0),
         vlm_model_name=cfg.model.get("vlm_model_name", "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"),
         xvla_model_name=cfg.model.get("xvla_model_name", "lerobot/xvla-libero"),
         video_encoder_type=cfg.model.get("video_encoder_type", "vjepa2"),

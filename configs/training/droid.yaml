@@ -1,0 +1,22 @@
+# Training configuration for DROID 1.0.1 (large-scale real-world manipulation)
+defaults:
+  - default
+  - _self_
+
+batch_size: 32
+learning_rate: 1e-4
+min_lr: 1e-5
+num_train_steps: 100000
+warmup_steps: 500
+weight_decay: 1e-2
+adam_beta2: 0.95
+ema_decay: 0.999
+
+# DataLoader memory budget. Pinned memory is non-swappable, so disable it.
+# Job 29606630: 15 workers/proc x 3 procs, prefetch=4 → OOM at step ~600.
+# Job 29610498: 8 workers/proc x 3 procs, prefetch=2 → OOM at step ~900.
+# Halved again: 4 workers/proc x 3 procs, prefetch=1, pin_memory=false.
+num_workers: 4
+prefetch_factor: 1
+pin_memory: false
+persistent_workers: false

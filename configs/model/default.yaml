@@ -1,5 +1,5 @@
 # Model configuration
-hidden_size: 1024  # Must match VJEPA output dim (1024 for ViT-L)
+hidden_size: 1024  # Free choice: VJEPA features are projected to hidden_size in the DiT
 num_heads: 16
 num_layers: 24
 num_denoise_steps: 12

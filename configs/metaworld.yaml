@@ -1,6 +1,6 @@
 defaults:
   - model: default
-  - training: default
+  - training: metaworld
   - _self_
 
 # Multiple datasets (concatenated)

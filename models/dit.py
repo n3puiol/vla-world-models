@@ -141,6 +141,12 @@ class CrossAttention(nn.Module):
         self.out_proj = nn.Linear(hidden_size, hidden_size)
         self.dropout_p = dropout
 
+        # Per-head QK normalization: bounds attention logits so they cannot
+        # grow without limit over training (prevents late-training entropy
+        # collapse / loss explosion)
+        self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-6)
+        self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-6)
+
     def forward(
         self,
         q: torch.Tensor,
@@ -155,6 +161,9 @@ class CrossAttention(nn.Module):
         q = self.q_proj(q).reshape(b, n, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(kv).reshape(b, s, self.num_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(kv).reshape(b, s, self.num_heads, self.head_dim).transpose(1, 2)
+
+        q = self.q_norm(q)
+        k = self.k_norm(k)
 
         # Use efficient is_causal path when no mask or bias is provided
         use_causal_flag = is_causal and attn_bias is None and mask is None
