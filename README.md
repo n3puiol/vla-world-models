@@ -12,7 +12,24 @@ The model is trained and evaluated across several manipulation domains:
 DINO / VJEPA2 encoders, and future frames are generated with a diffusion
 transformer (DiT) over latents.
 
-![PushT: predicted future frames vs. ground truth. Given five history frames and an action sequence, the world model dreams the next frames the robot would observe.](assets/pusht_prediction_vs_groundtruth.png)
+### Predicted future frames vs. ground truth
+
+Given five history frames and an action sequence, the world model dreams the
+future frames the robot would observe. Each panel shows the shared history
+(context) followed by the predicted future (bottom row) against the ground-truth
+future (top row).
+
+**PushT**
+![PushT: predicted future frames vs. ground truth.](assets/pusht_prediction_vs_groundtruth.png)
+
+**Meta-World**
+![Meta-World: predicted future frames vs. ground truth.](assets/metaworld_prediction_vs_groundtruth.png)
+
+**LIBERO**
+![LIBERO: predicted future frames vs. ground truth.](assets/libero_prediction_vs_groundtruth.png)
+
+**DROID**
+![DROID: predicted future frames vs. ground truth.](assets/droid_prediction_vs_groundtruth.png)
 
 ## Repository layout
 
