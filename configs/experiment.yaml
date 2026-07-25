@@ -7,16 +7,15 @@ defaults:
 datasets:
   - repo_id: cadene/droid_1.0.1_v30
     sequence_keys:
-      - action
-      - observation.images.exterior_1_left
-      - observation.images.wrist_left
+    - action
+    - observation.images.exterior_1_left
+    - observation.images.wrist_left
     image_key: observation.images.exterior_1_left
-    secondary_image_keys:
-      - observation.images.wrist_left
 
 # Horizon settings
 horizon: 30
 horizon_skip: 5
+disable_secondary_images: true
 
 # Experiment settings
 description: ""

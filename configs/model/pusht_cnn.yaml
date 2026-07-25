@@ -1,0 +1,15 @@
+# Tiny model with trainable CNN autoencoder for fast PushT training
+hidden_size: 384
+num_heads: 6
+num_layers: 8
+num_denoise_steps: 12
+
+# Trainable CNN encoder (224x224 -> 14x14 latent grid)
+encoder_type: cnn
+image_channels: 8
+cnn_base_channels: 32
+recon_loss_weight: 1.0
+
+# Unused in cnn mode, kept for config schema compatibility
+vae_repo: "stabilityai/sd-vae-ft-mse"
+vjepa_repo: "facebook/vjepa2-vitl-fpc64-256"

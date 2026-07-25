@@ -1,0 +1,36 @@
+defaults:
+  - model: pusht_cnn
+  - training: pusht
+  - _self_
+
+# Multiple datasets (concatenated)
+datasets:
+  - repo_id: n3puiol/pusht_synthetic_10k_lerobotv3
+    sequence_keys:
+      - action
+      - observation.image
+    image_key: observation.image
+
+
+# Model overrides
+model:
+  use_video_conditioning: false
+
+# Horizon settings
+horizon: 15
+horizon_skip: 3
+disable_secondary_images: true
+
+# Experiment settings
+description: ""
+exp_name: predictor_pusht_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
+project_name: hallucinator
+checkpoint_dir: /scratch/checkpoints/s5649552/hallucinator
+
+# Hydra settings
+hydra:
+  run:
+    dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}
+  sweep:
+    dir: multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}
+    subdir: ${hydra.job.num}

@@ -1,0 +1,21 @@
+#!/bin/bash
+
+#SBATCH --time=10:00:00
+#SBATCH --cpus-per-task=16
+#SBATCH --ntasks=1
+#SBATCH --mem=256G
+#SBATCH --job-name=hal_pusht
+#SBATCH --output=slurm/outputs/%j_%x.out
+#SBATCH --gpus-per-node=rtx_pro_6000:1
+
+source "$HOME"/.bashrc
+module load Miniconda3/22.11.1-1
+conda activate hal
+
+# Navigate to project root
+cd "${SLURM_SUBMIT_DIR:-.}" || exit
+
+export TQDM_DISABLE=1
+
+accelerate launch --num_processes=1 --mixed_precision=bf16 scripts/train.py --config-name=pusht training.batch_size=32
+# accelerate launch --num_processes=1 --mixed_precision=bf16 scripts/train.py --config-name=pusht training.resume=true training.reset_step=false training.resume_checkpoint="./checkpoints/predictor_pusht_1024_48_2026-04-17/checkpoint_latest.pt"

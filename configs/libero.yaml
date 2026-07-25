@@ -1,26 +1,46 @@
 defaults:
   - model: default
-  - training: finetune
+  - training: libero
   - _self_
 
 # Multiple datasets (concatenated)
 datasets:
-  - repo_id: HuggingFaceVLA/libero
+  - repo_id: lerobot/libero_plus
     sequence_keys:
       - action
-      - observation.images.image
-      - observation.images.image2
-    image_key: observation.images.image
-    secondary_image_keys:
-      - observation.images.image2
+      - observation.images.front
+      # - observation.images.image2
+    image_key: observation.images.front
+    # secondary_image_keys:
+      # - observation.images.image2
+
+  # - repo_id: n3puiol/libero_cosmos_policy_lerobot
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.primary
+  #     - observation.images.wrist
+  #   image_key: observation.images.primary
+  #   secondary_image_keys:
+  #     - observation.images.wrist
+    
+  # - repo_id: n3puiol/libero_failures_lerobot
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.primary
+  #     - observation.images.wrist
+  #   image_key: observation.images.primary
+  #   secondary_image_keys:
+  #     - observation.images.wrist
+    
 
 # Horizon settings
-horizon: 30
-horizon_skip: 5
+horizon: 15
+horizon_skip: 3
+disable_secondary_images: true
 
 # Experiment settings
 description: ""
-exp_name: predictor_libero_finetune_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
+exp_name: predictor_libero_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
 project_name: hallucinator
 
 # Hydra settings

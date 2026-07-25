@@ -1,0 +1,10 @@
+encoder_type: smolvla
+vlm_model_name: "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
+image_channels: 960   # SmolVLM connector output dim (overridden dynamically by Predictor)
+video_channels: 1024  # VJEPA2 still used
+hidden_size: 960      # Match connector output to minimize projection overhead
+num_heads: 16
+num_layers: 12
+num_denoise_steps: 10
+vae_repo: "stabilityai/sd-vae-ft-mse"     # Unused but kept for config compat
+vjepa_repo: "facebook/vjepa2-vitl-fpc64-256"  # Still used

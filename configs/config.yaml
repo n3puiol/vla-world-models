@@ -5,260 +5,248 @@ defaults:
 
 # Datasets (list of dataset configs)
 datasets:
-  - repo_id: cadene/droid_1.0.1_v30
+  - repo_id: aractingi/droid_1.0.1
     sequence_keys:
       - action
       - observation.images.exterior_1_left
       - observation.images.wrist_left
     image_key: observation.images.exterior_1_left
-    secondary_image_keys:
-      - observation.images.wrist_left
 
-  - repo_id: BrunoM42/fractal20220817_data_lerobot
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: BrunoM42/fractal20220817_data_lerobot
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
 
-  - repo_id: lerobot/taco_play
-    sequence_keys:
-      - action
-      - observation.images.rgb_static
-      - observation.images.rgb_gripper
-    image_key: observation.images.rgb_static
-    secondary_image_keys:
-      - observation.images.rgb_gripper
+  # - repo_id: lerobot/taco_play
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.rgb_static
+  #     - observation.images.rgb_gripper
+  #   image_key: observation.images.rgb_static
+  #   secondary_image_keys:
+  #     - observation.images.rgb_gripper
   
-  - repo_id: lerobot/stanford_kuka_multimodal_dataset
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: lerobot/stanford_kuka_multimodal_dataset
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
   
-  - repo_id: lerobot/jaco_play
-    sequence_keys:
-      - action
-      - observation.images.image
-      - observation.images.image_wrist
-    image_key: observation.images.image
-    secondary_image_keys:
-      - observation.images.image_wrist
+  # - repo_id: lerobot/jaco_play
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #     - observation.images.image_wrist
+  #   image_key: observation.images.image
+  #   secondary_image_keys:
+  #     - observation.images.image_wrist
   
-  - repo_id: lerobot/berkeley_rpt
-    sequence_keys:
-      - action
-      - observation.images.hand_image
-    image_key: observation.images.hand_image
+  # - repo_id: lerobot/toto
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
   
-  - repo_id: lerobot/toto
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: lerobot/stanford_robocook
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image_1
+  #     - observation.images.image_2
+  #   image_key: observation.images.image_1
+  #   secondary_image_keys:
+  #     - observation.images.image_2
   
-  - repo_id: lerobot/stanford_robocook
-    sequence_keys:
-      - action
-      - observation.images.image_1
-      - observation.images.image_2
-    image_key: observation.images.image_1
-    secondary_image_keys:
-      - observation.images.image_2
+  # - repo_id: lerobot/berkeley_mvp
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.hand_image
+  #   image_key: observation.images.hand_image
   
-  - repo_id: lerobot/berkeley_mvp
-    sequence_keys:
-      - action
-      - observation.images.hand_image
-    image_key: observation.images.hand_image
+  # - repo_id: lerobot/utaustin_mutex
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #     - observation.images.wrist_image
+  #   image_key: observation.images.image
+  #   secondary_image_keys:
+  #     - observation.images.wrist_image
   
-  - repo_id: lerobot/utaustin_mutex
-    sequence_keys:
-      - action
-      - observation.images.image
-      - observation.images.wrist_image
-    image_key: observation.images.image
-    secondary_image_keys:
-      - observation.images.wrist_image
+  # - repo_id: lerobot/stanford_hydra_dataset
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #     - observation.images.wrist_image
+  #   image_key: observation.images.image
+  #   secondary_image_keys:
+  #     - observation.images.wrist_image
   
-  - repo_id: lerobot/stanford_hydra_dataset
-    sequence_keys:
-      - action
-      - observation.images.image
-      - observation.images.wrist_image
-    image_key: observation.images.image
-    secondary_image_keys:
-      - observation.images.wrist_image
+  # - repo_id: lerobot/berkeley_autolab_ur5
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #     - observation.images.hand_image
+  #   image_key: observation.images.image
+  #   secondary_image_keys:
+  #     - observation.images.hand_image
   
-  - repo_id: lerobot/berkeley_autolab_ur5
-    sequence_keys:
-      - action
-      - observation.images.image
-      - observation.images.hand_image
-    image_key: observation.images.image
-    secondary_image_keys:
-      - observation.images.hand_image
+  # - repo_id: lerobot/austin_sailor_dataset
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #     - observation.images.wrist_image
+  #   image_key: observation.images.image
+  #   secondary_image_keys:
+  #     - observation.images.wrist_image
   
-  - repo_id: lerobot/austin_sailor_dataset
-    sequence_keys:
-      - action
-      - observation.images.image
-      - observation.images.wrist_image
-    image_key: observation.images.image
-    secondary_image_keys:
-      - observation.images.wrist_image
+  # - repo_id: lerobot/austin_sirius_dataset
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #     - observation.images.wrist_image
+  #   image_key: observation.images.image
+  #   secondary_image_keys:
+  #     - observation.images.wrist_image
   
-  - repo_id: lerobot/austin_sirius_dataset
-    sequence_keys:
-      - action
-      - observation.images.image
-      - observation.images.wrist_image
-    image_key: observation.images.image
-    secondary_image_keys:
-      - observation.images.wrist_image
+  # - repo_id: lerobot/nyu_door_opening_surprising_effectiveness
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
   
-  - repo_id: lerobot/nyu_door_opening_surprising_effectiveness
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: lerobot/kaist_nonprehensile
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
   
-  - repo_id: lerobot/kaist_nonprehensile
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: lerobot/berkeley_fanuc_manipulation
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #     - observation.images.wrist_image
+  #   image_key: observation.images.image
+  #   secondary_image_keys:
+  #     - observation.images.wrist_image
   
-  - repo_id: lerobot/berkeley_fanuc_manipulation
-    sequence_keys:
-      - action
-      - observation.images.image
-      - observation.images.wrist_image
-    image_key: observation.images.image
-    secondary_image_keys:
-      - observation.images.wrist_image
+  # - repo_id: lerobot/cmu_play_fusion
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
   
-  - repo_id: lerobot/cmu_play_fusion
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: lerobot/columbia_cairlab_pusht_real
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #     - observation.images.wrist_image
+  #   image_key: observation.images.image
+  #   secondary_image_keys:
+  #     - observation.images.wrist_image
   
-  - repo_id: lerobot/columbia_cairlab_pusht_real
-    sequence_keys:
-      - action
-      - observation.images.image
-      - observation.images.wrist_image
-    image_key: observation.images.image
-    secondary_image_keys:
-      - observation.images.wrist_image
+  # - repo_id: lerobot/utokyo_xarm_bimanual
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
   
-  - repo_id: lerobot/utokyo_xarm_bimanual
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: lerobot/ucsd_pick_and_place_dataset
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
   
-  - repo_id: lerobot/ucsd_pick_and_place_dataset
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: lerobot/nyu_franka_play_dataset
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #     - observation.images.image_additional_view
+  #   image_key: observation.images.image
+  #   secondary_image_keys:
+  #     - observation.images.image_additional_view
   
-  - repo_id: lerobot/nyu_franka_play_dataset
-    sequence_keys:
-      - action
-      - observation.images.image
-      - observation.images.image_additional_view
-    image_key: observation.images.image
-    secondary_image_keys:
-      - observation.images.image_additional_view
+  # - repo_id: lerobot/dlr_edan_shared_control
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
   
-  - repo_id: lerobot/dlr_edan_shared_control
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
-  
-  - repo_id: lerobot/dlr_sara_pour
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: lerobot/dlr_sara_pour
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
 
-  - repo_id: lerobot/dlr_sara_grid_clamp
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: lerobot/dlr_sara_grid_clamp
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
 
-  - repo_id: lerobot/ucsd_kitchen_dataset
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: lerobot/ucsd_kitchen_dataset
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
 
-  - repo_id: lerobot/austin_buds_dataset
-    sequence_keys:
-      - action
-      - observation.images.image
-      - observation.images.wrist_image
-    image_key: observation.images.image
-    secondary_image_keys:
-      - observation.images.wrist_image
+  # - repo_id: lerobot/austin_buds_dataset
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #     - observation.images.wrist_image
+  #   image_key: observation.images.image
+  #   secondary_image_keys:
+  #     - observation.images.wrist_image
 
-  - repo_id: lerobot/cmu_stretch
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: lerobot/cmu_stretch
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
 
-  - repo_id: lerobot/asu_table_top
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: lerobot/asu_table_top
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
 
-  - repo_id: lerobot/utokyo_pr2_opening_fridge
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: lerobot/utokyo_pr2_opening_fridge
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
 
-  - repo_id: lerobot/nyu_rot_dataset
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: lerobot/nyu_rot_dataset
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
 
-  - repo_id: lerobot/tokyo_u_lsmo
-    sequence_keys:
-      - action
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: lerobot/tokyo_u_lsmo
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.image
+  #   image_key: observation.images.image
 
-  - repo_id: n3puiol/viola_lerobot
-    sequence_keys:
-      - action
-      - observation.images.agentview_rgb
-      - observation.images.eye_in_hand_rgb
-    image_key: observation.images.agentview_rgb
-    secondary_image_keys:
-      - observation.images.eye_in_hand_rgb
-
-  # Video-only dataset (no actions) - used for video prediction pretraining
-  - repo_id: n3puiol/something_something_v2_lerobot
-    sequence_keys:
-      - observation.images.image
-    image_key: observation.images.image
+  # - repo_id: n3puiol/viola_lerobot
+  #   sequence_keys:
+  #     - action
+  #     - observation.images.agentview_rgb
+  #     - observation.images.eye_in_hand_rgb
+  #   image_key: observation.images.agentview_rgb
+  #   secondary_image_keys:
+  #     - observation.images.eye_in_hand_rgb
 
 # Horizon settings
-horizon: 30
-horizon_skip: 5
+horizon: 15
+horizon_skip: 3
+disable_secondary_images: true
 
 # Experiment settings
 description: ""
 exp_name: predictor_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
 project_name: hallucinator
+checkpoint_dir: /scratch/checkpoints/s5649552/hallucinator
 
 # Hydra settings
 hydra:

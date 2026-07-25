@@ -1,0 +1,35 @@
+defaults:
+  - model: default
+  - training: droid
+  - _self_
+
+# Multiple datasets (concatenated)
+datasets:
+  # v3.0-format DROID (matches installed lerobot CODEBASE_VERSION "v3.0").
+  # NOTE: aractingi/droid_1.0.1 is the older v2.x format and is NOT compatible.
+  - repo_id: lerobot/droid_1.0.1
+    sequence_keys:
+      - action
+      - observation.images.exterior_1_left
+      - observation.images.wrist_left
+    image_key: observation.images.exterior_1_left
+    # secondary_image_keys:
+    #   - observation.images.wrist_left
+
+# Horizon settings
+horizon: 15
+horizon_skip: 3
+disable_secondary_images: true
+
+# Experiment settings
+description: ""
+exp_name: predictor_droid_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
+project_name: hallucinator
+
+# Hydra settings
+hydra:
+  run:
+    dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}
+  sweep:
+    dir: multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}
+    subdir: ${hydra.job.num}

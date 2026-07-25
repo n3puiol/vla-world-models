@@ -1,5 +1,6 @@
 import io
 import logging
+import os
 from pathlib import Path
 from typing import Dict, Optional
 import dataclasses
@@ -21,6 +22,31 @@ from data import create_data_loader, DataLoaderConfig, LeRobotDataConfig
 
 # Enable cuDNN benchmark for faster training with consistent input sizes
 torch.backends.cudnn.benchmark = True
+
+
+def _job_memory_gb() -> float:
+    """Current memory usage in GiB for OOM monitoring (job 29606630).
+
+    Prefers the cgroup usage, which covers the whole SLURM step (all ranks +
+    dataloader workers) and is the number that hit the --mem cap. Falls back to
+    this process's RSS. Returns 0.0 if nothing is readable so it never crashes
+    training.
+    """
+    for path in ("/sys/fs/cgroup/memory.current",  # cgroup v2
+                 "/sys/fs/cgroup/memory/memory.usage_in_bytes"):  # cgroup v1
+        try:
+            with open(path) as f:
+                return int(f.read()) / (1024 ** 3)
+        except (OSError, ValueError):
+            continue
+    try:
+        with open(f"/proc/{os.getpid()}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / (1024 ** 2)  # kB -> GiB
+    except OSError:
+        pass
+    return 0.0
 
 
 def init_logging():
@@ -78,13 +104,16 @@ class TrainingConfig:
     log_interval: int = 100
     save_interval: int = 5000
     eval_interval: int = 1000
-    checkpoint_dir: str = "checkpoints"
+    checkpoint_dir: str = "/scratch/checkpoints/s5649552/HALlucinator"
     exp_name: str = "predictor"
     project_name: str = "predictor"
 
     # WandB
     wandb_enabled: bool = True
     log_sanity_check_images: bool = False
+
+    # Maximum number of checkpoints to keep (0 = keep all)
+    max_checkpoints: int = 0
 
     # Resume
     resume: bool = False
@@ -194,19 +223,19 @@ class Trainer:
             scheduler = None
 
         # Prepare with Accelerate (handles DDP wrapping, device placement, distributed sampler)
-        if scheduler is not None:
-            self.model, self.optimizer, self.train_loader, self.scheduler = \
-                self.accelerator.prepare(model, optimizer, train_loader, scheduler)
-        else:
-            self.model, self.optimizer, self.train_loader = \
-                self.accelerator.prepare(model, optimizer, train_loader)
-            self.scheduler = None
+        # NOTE: Do NOT pass scheduler to accelerator.prepare() — Accelerate's
+        # AcceleratedScheduler auto-steps on optimizer.step(), which conflicts with
+        # our manual warmup + scheduler.step() logic and breaks state restoration on resume.
+        self.model, self.optimizer, self.train_loader = \
+            self.accelerator.prepare(model, optimizer, train_loader)
+        self.scheduler = scheduler
 
-        # Re-apply channels_last to VAE conv weights for performance
+        # Re-apply channels_last to VAE conv weights for performance (VAE mode only)
         unwrapped = self.accelerator.unwrap_model(self.model)
-        unwrapped._image_encoder.vae = unwrapped._image_encoder.vae.to(
-            memory_format=torch.channels_last
-        )
+        if config.model_config.encoder_type == "vae":
+            unwrapped._image_encoder.vae = unwrapped._image_encoder.vae.to(
+                memory_format=torch.channels_last
+            )
 
         # Initialize EMA on the unwrapped model (before compile, so parameter names are clean)
         self.ema = EMA(unwrapped, decay=config.ema_decay) if config.ema_decay else None
@@ -235,10 +264,28 @@ class Trainer:
             return
 
         unwrapped_model = self.accelerator.unwrap_model(self.model)
+
+        # Only save trainable parameters (excludes frozen VAE & V-JEPA weights),
+        # plus buffers of trainable submodules (e.g. CNN encoder latent stats)
+        def _root_module(name: str) -> str:
+            parts = name.removeprefix("_orig_mod.").split('.')
+            return parts[0]
+
+        trainable_names = {name for name, p in unwrapped_model.named_parameters() if p.requires_grad}
+        trainable_roots = {_root_module(name) for name in trainable_names}
+        buffer_names = {
+            name for name, _ in unwrapped_model.named_buffers()
+            if _root_module(name) in trainable_roots
+        }
+        trainable_state_dict = {
+            name: param for name, param in unwrapped_model.state_dict().items()
+            if name in trainable_names or name in buffer_names
+        }
+
         checkpoint = {
             'step': step,
             'epoch': self.epoch,
-            'model_state_dict': unwrapped_model.state_dict(),
+            'model_state_dict': trainable_state_dict,
             'optimizer_state_dict': self.optimizer.state_dict(),
             'config': dataclasses.asdict(self.config),
             'best_loss': self.best_loss,
@@ -247,6 +294,10 @@ class Trainer:
 
         if self.scheduler is not None:
             checkpoint['scheduler_state_dict'] = self.scheduler.state_dict()
+
+        # Save GradScaler state for fp16 AMP (not needed for bf16 but harmless)
+        if hasattr(self.accelerator, 'scaler') and self.accelerator.scaler is not None:
+            checkpoint['scaler_state_dict'] = self.accelerator.scaler.state_dict()
 
         if self.ema is not None:
             checkpoint['ema_shadow'] = self.ema.shadow
@@ -285,6 +336,21 @@ class Trainer:
             latest_path.unlink()
         latest_path.symlink_to(checkpoint_path.name)
 
+        # Prune old checkpoints if max_checkpoints is set
+        if self.config.max_checkpoints > 0:
+            ckpts = sorted(
+                self.checkpoint_dir.glob("checkpoint_[0-9]*.pt"),
+                key=lambda p: p.stat().st_mtime,
+            )
+            # Never delete the best checkpoint
+            best_path = self.checkpoint_dir / f"checkpoint_{self.best_step}.pt" if self.best_step else None
+            while len(ckpts) > self.config.max_checkpoints:
+                oldest = ckpts.pop(0)
+                if best_path and oldest.resolve() == best_path.resolve():
+                    continue
+                oldest.unlink()
+                logging.info(f"Pruned old checkpoint: {oldest}")
+
     def load_checkpoint(self, checkpoint_path: str, reset_step: bool = False):
         """Load training checkpoint.
 
@@ -293,7 +359,7 @@ class Trainer:
             reset_step: If True, reset step/epoch counters and optimizer/scheduler state
                        (useful for fine-tuning on a different dataset).
         """
-        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        checkpoint = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
 
         # Clean state dict keys (handle torch.compile _orig_mod. prefix for backward compat)
         state_dict = checkpoint['model_state_dict']
@@ -306,10 +372,14 @@ class Trainer:
 
         unwrapped_model = self.accelerator.unwrap_model(self.model)
         # If model was torch.compiled, unwrap the OptimizedModule to get the original
-        if hasattr(unwrapped_model, "_orig_mod"):
-            unwrapped_model._orig_mod.load_state_dict(cleaned)
-        else:
-            unwrapped_model.load_state_dict(cleaned)
+        target = unwrapped_model._orig_mod if hasattr(unwrapped_model, "_orig_mod") else unwrapped_model
+        # Semi-strict loading: allow missing keys (frozen encoder weights are
+        # re-initialized from pretrained sources), but reject unexpected keys.
+        missing, unexpected = target.load_state_dict(cleaned, strict=False)
+        if unexpected:
+            raise RuntimeError(f"Unexpected keys in checkpoint: {unexpected}")
+        if self.is_main and missing:
+            logging.info(f"Keys not in checkpoint (using pretrained init): {len(missing)} keys")
 
         if reset_step:
             # For fine-tuning: only load model weights, reset everything else
@@ -331,6 +401,11 @@ class Trainer:
 
             if self.scheduler is not None and 'scheduler_state_dict' in checkpoint:
                 self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+
+            # Restore GradScaler state for fp16 AMP
+            if (hasattr(self.accelerator, 'scaler') and self.accelerator.scaler is not None
+                    and 'scaler_state_dict' in checkpoint):
+                self.accelerator.scaler.load_state_dict(checkpoint['scaler_state_dict'])
 
             if self.is_main:
                 logging.info(f"Loaded checkpoint from {checkpoint_path} (step {self.step})")
@@ -416,6 +491,10 @@ class Trainer:
             'grad_norm': grad_norm ** 0.5 if self.accelerator.sync_gradients else 0.0,
             'param_norm': param_norm ** 0.5 if self.accelerator.sync_gradients else 0.0,
         }
+        # Extra loss components (e.g. flow_loss/recon_loss in CNN encoder mode)
+        metrics.update({
+            k: v.detach().item() for k, v in loss_dict.items() if k != 'loss'
+        })
 
         return metrics
 
@@ -499,22 +578,32 @@ class Trainer:
                 )
                 wandb_id_file.write_text(wandb.run.id)
 
-                # Sanity check: log images from first batch
+                # Sanity check: log all timestep images from first sample
                 if self.config.log_sanity_check_images:
-                    first_batch = next(iter(self.train_loader))
+                    loader_it = iter(self.train_loader)
+                    # Advance until we find a batch whose first sample shows real temporal
+                    # variation (robot may not move for many frames at episode start).
+                    first_batch = None
+                    for _ in range(50):
+                        candidate = next(loader_it)
+                        frames = candidate['observation']['image'][0]  # [T, H, W, C]
+                        if frames.std() > 1e-2:
+                            first_batch = candidate
+                            break
+                    if first_batch is None:
+                        first_batch = candidate  # use last candidate if none passed threshold
+                        logging.warning("Sanity check: no batch with temporal variation found in 50 attempts")
                     obs = first_batch['observation']
-                    # Images are [B*T, H, W, C] in range [-1, 1]
-                    num_samples = min(5, obs['image'].shape[0])
-                    images_to_log = []
-                    for i in range(num_samples):
-                        # Concatenate all camera views horizontally
-                        views = [obs[key][i].numpy() for key in obs.keys()]
-                        concat_img = np.concatenate(views, axis=1)
-                        # Convert from [-1, 1] to [0, 255] uint8
-                        concat_img = ((concat_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
-                        images_to_log.append(wandb.Image(concat_img))
-                    wandb.log({"camera_views": images_to_log}, step=0)
-                    logging.info(f"Logged {num_samples} sanity check images to wandb")
+                    # Concatenate all T frames from sample 0 horizontally (same as eval ground truth logging)
+                    input_views = []
+                    for view_tensor in obs.values():
+                        for frame in view_tensor[0]:  # iterate over T frames [H, W, C]
+                            frame_img = frame.detach().cpu().numpy()
+                            frame_img = ((frame_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
+                            input_views.append(frame_img)
+                    concat_input = np.concatenate(input_views, axis=1)
+                    wandb.log({"sanity_check_frames": [wandb.Image(concat_input, caption="Sanity check: input frames")]}, step=0)
+                    logging.info(f"Logged sanity check frames to wandb")
             elif wandb_id_file.exists():
                 # Resume existing run
                 wandb_id = wandb_id_file.read_text().strip()
@@ -550,14 +639,14 @@ class Trainer:
         while self.step < self.config.num_train_steps:
             for batch in self.train_loader:
                 # Move batch to device
-                observation = {k: v.to(self.device) for k, v in batch["observation"].items()}
-                actions = batch["actions"].to(self.device) if batch["actions"] is not None else None
-                state = batch["state"].to(self.device) if batch["state"] is not None else None
-                action_mask = batch["action_mask"].to(self.device) if batch.get("action_mask") is not None else None
-                state_mask = batch["state_mask"].to(self.device) if batch.get("state_mask") is not None else None
+                observation = {k: v.to(self.device, non_blocking=True) for k, v in batch["observation"].items()}
+                actions = batch["actions"].to(self.device, non_blocking=True) if batch["actions"] is not None else None
+                state = batch["state"].to(self.device, non_blocking=True) if batch["state"] is not None else None
+                action_mask = batch["action_mask"].to(self.device, non_blocking=True) if batch.get("action_mask") is not None else None
+                state_mask = batch["state_mask"].to(self.device, non_blocking=True) if batch.get("state_mask") is not None else None
                 secondary_images = None
                 if batch.get("secondary_images") is not None:
-                    secondary_images = {k: v.to(self.device) for k, v in batch["secondary_images"].items()}
+                    secondary_images = {k: v.to(self.device, non_blocking=True) for k, v in batch["secondary_images"].items()}
 
                 # Accelerate accumulation context handles grad sync and loss scaling
                 with self.accelerator.accumulate(self.model):
@@ -581,10 +670,11 @@ class Trainer:
                             k: sum(v) / len(v) for k, v in accumulated_metrics.items()
                         }
                         log_str = ", ".join(f"{k}={v:.4f}" for k, v in avg_metrics.items())
-                        pbar.write(f"Step {self.step}: {log_str}")
+                        mem_gb = _job_memory_gb()
+                        pbar.write(f"Step {self.step}: {log_str}, mem={mem_gb:.1f}GB")
 
                         if self.config.wandb_enabled:
-                            wandb.log(avg_metrics, step=self.step)
+                            wandb.log({**avg_metrics, "mem_gb": mem_gb}, step=self.step)
 
                         accumulated_metrics = {}
 
@@ -593,8 +683,14 @@ class Trainer:
                         avg_loss = sum(accumulated_metrics.get('loss', [metrics['loss']])) / max(len(accumulated_metrics.get('loss', [1])), 1)
                         self.save_checkpoint(self.step, loss=avg_loss)
 
-                    # Log predicted future images (main process only)
-                    if self.is_main and self.config.wandb_enabled and self.step % self.config.eval_interval == 0 and self.step > 0:
+                    # Log predicted future images (main process only, decodable encoders only)
+                    if (
+                        self.is_main
+                        and self.config.wandb_enabled
+                        and self.config.model_config.encoder_type in ("vae", "cnn")
+                        and self.step % self.config.eval_interval == 0
+                        and self.step > 0
+                    ):
                         self._log_predictions(observation, actions, state, self.step,
                                               action_mask=action_mask, state_mask=state_mask,
                                               secondary_images=secondary_images)
@@ -637,9 +733,15 @@ def main(cfg: DictConfig) -> None:
             state_key=ds_cfg.get('state_key', 'observation.state'),
             task_key=ds_cfg.get('task_key', 'task'),
             secondary_image_keys=list(ds_cfg.get('secondary_image_keys', [])),
+            streaming=ds_cfg.get('streaming', False),
         )
         data_configs.append(data_config)
         logging.info(f"Added dataset: {ds_cfg.repo_id}")
+
+    # Apply global override before collecting secondary keys
+    if cfg.get('disable_secondary_images', False):
+        for dc in data_configs:
+            dc.secondary_image_keys = []
 
     # Collect unique secondary image keys across all datasets
     all_secondary_keys = []
@@ -663,6 +765,14 @@ def main(cfg: DictConfig) -> None:
         max_action_dim=cfg.model.get("max_action_dim", 32),
         max_state_dim=cfg.model.get("max_state_dim", 32),
         secondary_image_keys=all_secondary_keys,
+        encoder_type=cfg.model.get("encoder_type", "vae"),
+        cnn_base_channels=cfg.model.get("cnn_base_channels", 32),
+        recon_loss_weight=cfg.model.get("recon_loss_weight", 1.0),
+        vlm_model_name=cfg.model.get("vlm_model_name", "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"),
+        xvla_model_name=cfg.model.get("xvla_model_name", "lerobot/xvla-libero"),
+        video_encoder_type=cfg.model.get("video_encoder_type", "vjepa2"),
+        dino_repo=cfg.model.get("dino_repo", "facebook/dinov3-vits16-pretrain-lvd1689m"),
+        use_video_conditioning=cfg.model.get("use_video_conditioning", True),
     )
 
     # Create training config from hydra config
@@ -697,6 +807,7 @@ def main(cfg: DictConfig) -> None:
         num_workers=cfg.training.num_workers,
         gradient_accumulation_steps=cfg.training.get('gradient_accumulation_steps', 1),
         use_compile=cfg.training.get('use_compile', True),
+        max_checkpoints=cfg.training.get('max_checkpoints', 3),
     )
 
     # DataLoader configuration
@@ -706,14 +817,20 @@ def main(cfg: DictConfig) -> None:
         shuffle=cfg.training.shuffle,
         pin_memory=cfg.training.pin_memory,
         drop_last=cfg.training.drop_last,
+        persistent_workers=cfg.training.get('persistent_workers', True),
+        prefetch_factor=cfg.training.get('prefetch_factor', 4),
     )
 
     # Create data loader (supports multiple datasets via ConcatDataset)
     train_loader = create_data_loader(data_configs, loader_config, horizon, horizon_skip)
-    logging.info(f"Created data loader with {len(train_loader.dataset)} samples from {len(data_configs)} dataset(s)")
+    logging.info(f"Created streaming data loader from {len(data_configs)} dataset(s)")
 
     # Create trainer (Accelerate is initialized inside)
     trainer = Trainer(config, train_loader)
+
+    effective_batch_size = config.batch_size * config.gradient_accumulation_steps * trainer.accelerator.num_processes
+    logging.info(f"Effective batch size: {effective_batch_size} "
+                 f"(batch_size={config.batch_size} × accum={config.gradient_accumulation_steps} × gpus={trainer.accelerator.num_processes})")
 
     # Resume if needed
     if config.resume and config.resume_checkpoint:

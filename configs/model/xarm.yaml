@@ -1,0 +1,10 @@
+hidden_size: 512
+num_heads: 8
+num_layers: 12
+num_denoise_steps: 10
+
+# VAE configuration
+vae_repo: "stabilityai/sd-vae-ft-mse"
+
+# VJEPA2 configuration
+vjepa_repo: "facebook/vjepa2-vitl-fpc64-256"

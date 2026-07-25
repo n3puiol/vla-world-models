@@ -3,26 +3,28 @@
 This script converts the EPIC-KITCHENS-100 dataset into the LeRobot format using the
 official LeRobot API (LeRobotDataset.create, add_frame, save_episode, finalize).
 
-Dataset structure expected:
+Dataset structure expected (HuggingFace cached format):
     data_dir/
-    ├── EPIC_100_train.csv
-    ├── EPIC_100_validation.csv
-    └── videos/
-        ├── train/
-        │   ├── P01/
-        │   │   ├── P01_01.MP4
-        │   │   └── ...
-        │   └── ...
-        └── test/
-            └── ...
+    ├── annotations/
+    │   ├── EPIC_100_train.csv
+    │   ├── EPIC_100_validation.csv
+    │   └── EPIC_100_test_timestamps.csv
+    ├── P01/
+    │   ├── videos/
+    │   │   ├── P01_101.MP4
+    │   │   └── ...
+    │   └── meta_data/
+    ├── P02/
+    │   └── ...
+    └── ...
 
-Download instructions:
-    1. Request access at: https://epic-kitchens.github.io/
-    2. Download annotations: https://github.com/epic-kitchens/epic-kitchens-100-annotations
-    3. Download videos using the official download scripts
+Not all annotation entries have corresponding video files — only those with video IDs
+matching the P##_1## pattern have physical videos. Missing videos are automatically skipped.
 
 Usage:
-    python epic_kitchens_to_lerobot.py --data_dir /path/to/epic-kitchens --repo_id user/epic_kitchens_lerobot
+    python epic_kitchens_to_lerobot.py \
+        --data_dir /path/to/hf/cache/datasets--awsaf49--epic_kitchens_100/snapshots/<hash> \
+        --repo_id user/epic_kitchens_lerobot
 """
 
 import argparse
@@ -51,7 +53,7 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetad
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 # EPIC-KITCHENS-100 constants
-EPIC_FPS = 60  # Native FPS (will be subsampled)
+EPIC_FPS = 50  # Native FPS (will be subsampled)
 TARGET_FPS = 12  # Output FPS (similar to SSv2)
 EPIC_ROBOT_TYPE = "unknown"
 EPIC_IMAGE_HEIGHT = 224
@@ -123,25 +125,26 @@ def load_annotations(annotations_path: Path, split: str = "train") -> list[Actio
     return segments
 
 
-def find_video_path(videos_dir: Path, video_id: str, split: str = "train") -> Path | None:
+def find_video_path(data_dir: Path, video_id: str, split: str = "train") -> Path | None:
     """Find the video file path for a given video_id.
 
+    Videos are organized as data_dir/{participant_id}/videos/{video_id}.MP4.
+    Only video IDs matching the P##_1## pattern have physical files;
+    annotations referencing other IDs will return None.
+
     Args:
-        videos_dir: Base videos directory
-        video_id: Video identifier (e.g., "P01_01")
-        split: Data split ("train" or "test")
+        data_dir: Root dataset directory
+        video_id: Video identifier from annotations (e.g., "P01_102")
+        split: Data split (unused, kept for API compatibility)
 
     Returns:
         Path to video file or None if not found
     """
     participant_id = video_id.split("_")[0]
 
-    # Try different possible paths and extensions
     possible_paths = [
-        videos_dir / split / participant_id / f"{video_id}.MP4",
-        videos_dir / split / participant_id / f"{video_id}.mp4",
-        videos_dir / participant_id / f"{video_id}.MP4",
-        videos_dir / participant_id / f"{video_id}.mp4",
+        data_dir / participant_id / "videos" / f"{video_id}.MP4",
+        data_dir / participant_id / "videos" / f"{video_id}.mp4",
     ]
 
     for path in possible_paths:
@@ -290,7 +293,7 @@ def port_epic_kitchens(
     """Convert EPIC-KITCHENS-100 dataset to LeRobot format.
 
     Args:
-        data_dir: Directory containing annotations and videos
+        data_dir: Root dataset directory (e.g., HF cache snapshot directory)
         repo_id: Repository identifier (e.g., user/epic_kitchens_lerobot)
         push_to_hub: Whether to upload to HuggingFace Hub
         split: Which split to convert ("train" or "validation")
@@ -302,18 +305,13 @@ def port_epic_kitchens(
     """
     # Validate paths
     annotations_dir = data_dir
-    videos_dir = data_dir / "videos"
-
     if not (annotations_dir / f"EPIC_100_{split}.csv").exists():
-        # Try alternative path
+        # Try alternative path (HuggingFace dataset structure)
         annotations_dir = data_dir / "annotations"
         if not (annotations_dir / f"EPIC_100_{split}.csv").exists():
             raise FileNotFoundError(
                 f"Could not find EPIC_100_{split}.csv in {data_dir} or {data_dir}/annotations"
             )
-
-    if not videos_dir.exists():
-        raise FileNotFoundError(f"Videos directory not found: {videos_dir}")
 
     # Load annotations
     segments = load_annotations(annotations_dir, split)
@@ -355,7 +353,7 @@ def port_epic_kitchens(
     for segment in tqdm(segments, desc="Converting episodes"):
         # Find video file
         if segment.video_id not in video_cache:
-            video_path = find_video_path(videos_dir, segment.video_id, split)
+            video_path = find_video_path(data_dir, segment.video_id, split)
             video_cache[segment.video_id] = video_path
 
         video_path = video_cache[segment.video_id]

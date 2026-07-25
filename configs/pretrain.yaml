@@ -1,0 +1,46 @@
+defaults:
+  - model: default
+  - training: default
+  - _self_
+
+# Video-only dataset (no actions) - used for video prediction pretraining
+datasets:
+  - repo_id: n3puiol/something_something_v2_lerobot
+    sequence_keys:
+      - observation.images.image
+    image_key: observation.images.image
+    
+  - repo_id: n3puiol/epic_kitchens_100_lerobot
+    sequence_keys:
+      - observation.images.image
+    image_key: observation.images.image
+
+  - repo_id: builddotai/Egocentric-100K
+    streaming: true
+    sequence_keys:
+      - observation.images.image
+    image_key: observation.images.image
+
+  - repo_id: n3puiol/ego_exo_lerobot
+    sequence_keys:
+      - observation.images.ego
+    image_key: observation.images.ego
+
+
+# Horizon settings
+horizon: 30
+horizon_skip: 5
+disable_secondary_images: true
+
+# Experiment settings
+description: ""
+exp_name: predictor_pretrain_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
+project_name: hallucinator
+
+# Hydra settings
+hydra:
+  run:
+    dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}
+  sweep:
+    dir: multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}
+    subdir: ${hydra.job.num}

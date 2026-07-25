@@ -16,11 +16,24 @@ class PredictorConfig:
     ignore_image_keys: list = dataclasses.field(default_factory=list)
     secondary_image_keys: list = dataclasses.field(default_factory=list)
 
+    # Encoder type: "vae", "cnn", "smolvla", "xvla", or "pi05"
+    encoder_type: str = "vae"
+    vlm_model_name: str = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
+    xvla_model_name: str = "lerobot/xvla-libero"
+    pi05_model_name: str = "lerobot/pi05_libero_finetuned"
+
+    # CNN encoder config (trainable conv autoencoder; latent channels = image_channels)
+    cnn_base_channels: int = 32
+    recon_loss_weight: float = 1.0
+
     # VAE config
     vae_repo: str = "stabilityai/sd-vae-ft-mse"
 
-    # VJEPA2 config
+    # Video encoder config
+    use_video_conditioning: bool = True  # False = VAE-only, no video encoder loaded
+    video_encoder_type: str = "vjepa2"  # "vjepa2" or "dinov3"
     vjepa_repo: str = "facebook/vjepa2-vitl-fpc64-256"
+    dino_repo: str = "facebook/dinov3-vits16-pretrain-lvd1689m"
     num_fusion_layers: int = 4  # Number of VAE-VJEPA cross-attention layers
 
     max_action_dim: int = 32

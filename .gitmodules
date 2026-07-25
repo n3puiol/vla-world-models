@@ -1,6 +1,0 @@
-[submodule "lerobot"]
-	path = lerobot
-	url = git@github.com:n3puiol/lerobot.git
-[submodule "vjepa2"]
-	path = vjepa2
-	url = git@github.com:n3puiol/vjepa2.git

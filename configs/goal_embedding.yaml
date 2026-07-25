@@ -1,0 +1,11 @@
+defaults:
+  - libero
+  - _self_
+
+# Script-specific overrides (override on CLI: mode=evaluate episode=2 episodes=[0,1,2] skip=5)
+mode: compute
+episode: 0        # single episode (used when episodes is null)
+episodes: null    # list of episodes, e.g. [0,1,2]; overrides episode when set
+skip: 5
+alpha: 0.5
+output_dir: reward_estimation_embeddings

@@ -20,3 +20,21 @@ checkpoints/
 
 exp
 samples
+slurm/scripts/epic_kitchens
+slurm/scripts/libero
+slurm/scripts/ego_exo
+embeddings
+eval_output*
+
+# OS / editor cruft
+.DS_Store
+
+# Scratch figure/gallery artifacts
+.scratch/
+
+# Locally-collected rollout videos (not versioned)
+videos/
+
+# Vendored dependencies (installed separately, see README)
+lerobot/
+vjepa2/

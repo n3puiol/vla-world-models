@@ -12,3 +12,4 @@ from .utils import (
     Observation,
     ObservationMapping,
 )
+from .egocentric import EgocentricStreamingDataset, create_egocentric_dataset
