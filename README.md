@@ -1,4 +1,4 @@
-# HALlucinator
+# Enhancing Vision-Language-Action Policies with Generative World Models for Action Planning and Refinement 
 
 A latent **world model** (video predictor) for robot manipulation, plus a
 **reward estimator** and a closed-loop **planning-and-refinement** loop. Given a
