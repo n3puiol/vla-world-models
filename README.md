@@ -170,6 +170,8 @@ and [usage](docs/usage.md).
 
 ## Citation
 
+The accompanying thesis is available [here](https://drive.google.com/file/d/1GPd9j3Z48e2N9xHHmYPcAeBT5MRorPF2/view?usp=sharing).
+
 If you use this code, please cite the accompanying thesis:
 
 ```bibtex
