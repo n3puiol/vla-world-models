@@ -167,3 +167,20 @@ sbatch slurm/scripts/train/libero.sh
 See [`docs/`](docs/) for more detail: [architecture](docs/architecture.md),
 [configuration](docs/configuration.md), [getting started](docs/getting-started.md),
 and [usage](docs/usage.md).
+
+## Citation
+
+If you use this code, please cite the accompanying thesis:
+
+```bibtex
+@mastersthesis{vanstappen2026vla,
+  author  = {Vanstappen, Louis},
+  title   = {Enhancing Vision-Language-Action Policies with Generative World Models for Action Planning and Refinement},
+  school  = {University of Groningen},
+  year    = {2026},
+  month   = jul,
+  type    = {Master's thesis},
+  address = {Groningen, The Netherlands},
+  note    = {Supervisors: Prof. Dr. Hamidreza Kasaei and Dr. Qing Li}
+}
+```
