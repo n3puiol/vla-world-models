@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="description"
+        content="A latent world model that lets a robot policy dream the consequences of its actions and refine them with gradients before executing.">
+  <meta name="keywords" content="world models, vision-language-action, robot manipulation, diffusion transformer, flow matching">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Enhancing VLA Policies with Generative World Models</title>
+
+  <meta property="og:title" content="Enhancing Vision-Language-Action Policies with Generative World Models">
+  <meta property="og:description" content="A latent world model that dreams the future a robot would see, scores it, and refines the action sequence before execution.">
+  <meta property="og:type" content="website">
+
+  <link href="https://fonts.googleapis.com/css?family=Google+Sans|Noto+Sans|Castoro"
+        rel="stylesheet">
+
+  <link rel="stylesheet" href="./static/css/bulma.min.css">
+  <link rel="stylesheet" href="./static/css/index.css">
+  <link rel="icon" href="./static/images/favicon.svg">
+</head>
+<body>
+
+
+<section class="hero">
+  <div class="hero-body">
+    <div class="container is-max-desktop">
+      <div class="columns is-centered">
+        <div class="column has-text-centered">
+          <h1 class="title is-1 publication-title">Enhancing Vision-Language-Action Policies with Generative World Models</h1>
+          <h2 class="subtitle is-4 publication-subtitle">Action Planning and Refinement in Latent Space</h2>
+
+          <div class="is-size-5 publication-authors">
+            <span class="author-block">Louis Vanstappen,</span>
+            <span class="author-block">Hamidreza Kasaei</span>
+          </div>
+
+          <div class="is-size-6 publication-authors">
+            <span class="author-block">Faculty of Science and Engineering, University of Groningen</span>
+          </div>
+
+          <div class="column has-text-centered">
+            <div class="publication-links">
+              <span class="link-block">
+                <span class="button is-normal is-rounded is-dark is-pending" aria-disabled="true">
+                  <span class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></svg></span>
+                  <span>Paper (coming soon)</span>
+                </span>
+              </span>
+              <span class="link-block">
+                <a href="https://github.com/n3puiol/vla-world-models"
+                   class="external-link button is-normal is-rounded is-dark">
+                  <span class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg></span>
+                  <span>Code</span>
+                </a>
+              </span>
+            </div>
+          </div>
+
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+
+<section class="hero teaser">
+  <div class="container is-max-widescreen">
+    <div class="hero-body">
+      <img src="./static/images/overall_architecture.png"
+           alt="System architecture: the VLM and action expert propose actions, the DiT latent world model predicts the resulting future, and the reward estimator either releases the plan for execution or sends gradients back to refine it.">
+      <h2 class="subtitle has-text-centered">
+        The VLA, a vision-language model plus an action expert, turns an observation and a task
+        into a sequence of actions. The latent world model predicts what those actions would lead
+        to, and the reward estimator scores the prediction: above threshold the plan is executed,
+        below it the actions are refined by gradients first.
+      </h2>
+    </div>
+  </div>
+</section>
+
+
+<section class="section">
+  <div class="container is-max-desktop">
+    <div class="columns is-centered has-text-centered">
+      <div class="column is-four-fifths">
+        <h2 class="title is-3">Abstract</h2>
+        <div class="content has-text-justified">
+          <p>
+            Vision-Language-Action models are strong manipulation policies, but they act without
+            ever asking what their actions will lead to. This work puts a world model in the loop: a
+            Diffusion Transformer trained with flow matching predicts the future frames a robot
+            would observe if it executed a proposed action sequence, a reward estimator scores that
+            imagined future against the goal, and when the score is too low, gradients are pushed
+            back through both models to <i>edit the actions themselves</i> before anything is executed.
+          </p>
+          <p>
+            On PushT the reward estimator tracks task progress with a mean Pearson correlation of
+            0.87, and counterfactual probes confirm the dreams are genuinely driven by the action
+            input rather than extrapolated from the observation history. In closed-loop evaluation
+            the refinement mechanism behaves as designed and moves task success in the right
+            direction (+2.7 pp, not statistically significant), identifying the accuracy of the
+            dreamed reward as the threshold that must be crossed for the gains to transfer to the
+            real environment.
+          </p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+
+<section class="hero is-light">
+  <div class="hero-body">
+    <div class="container is-max-desktop">
+      <h2 class="title is-3 has-text-centered">Think before acting</h2>
+      <div class="columns is-centered step-columns">
+        <div class="column has-text-centered">
+          <div class="step-number">1</div>
+          <h3 class="title is-5">Dream</h3>
+          <p>The policy proposes an action chunk. The world model rolls it forward in latent space
+             and produces the frames the robot would see.</p>
+        </div>
+        <div class="column has-text-centered">
+          <div class="step-number">2</div>
+          <h3 class="title is-5">Score</h3>
+          <p>A differentiable reward estimator measures how far the dreamed future has moved along
+             the line from the task's starting state to its goal.</p>
+        </div>
+        <div class="column has-text-centered">
+          <div class="step-number">3</div>
+          <h3 class="title is-5">Refine</h3>
+          <p>If the score is below threshold, gradients flow back through the dream and nudge the
+             actions upward, and only then does the robot execute.</p>
+        </div>
+      </div>
+
+      <div class="algorithm">
+        <p class="algorithm-title">Algorithm 1: Planning-and-Refinement Loop</p>
+        <div class="algorithm-body">
+          <p class="algo-head"><b>Require:</b> observation <i>o</i>, task <i>&tau;</i>, max iterations <i>K</i>,
+            reward threshold <i>&theta;</i>, step size <i>&eta;</i></p>
+          <p class="algo-head"><b>Ensure:</b> action sequence <i>a</i> to execute</p>
+          <ol class="algo-lines">
+            <li><i>a</i> &larr; Policy(<i>o</i>, <i>&tau;</i>) <span class="algo-comment">&#9655; Initial action sequence</span></li>
+            <li><b>for</b> <i>k</i> = 1 <b>to</b> <i>K</i> <b>do</b></li>
+            <li class="indent-1"><i>ẑ</i><sub>future</sub> &larr; WorldModel(<i>o</i>, <i>a</i>) <span class="algo-comment">&#9655; Predict future latents</span></li>
+            <li class="indent-1"><i>r</i> &larr; <i>R</i>(<i>ẑ</i><sub>future</sub>, <i>g</i>, <i>b</i>) <span class="algo-comment">&#9655; Estimate reward</span></li>
+            <li class="indent-1"><b>if</b> <i>r</i> &ge; <i>&theta;</i> <b>then break</b> <span class="algo-comment">&#9655; Predicted to succeed</span></li>
+            <li class="indent-1"><i>a</i> &larr; <i>a</i> + <i>&eta;</i>&nabla;<sub><i>a</i></sub><i>r</i> <span class="algo-comment">&#9655; Gradient-based refinement</span></li>
+            <li><b>end for</b></li>
+            <li><b>return</b> <i>a</i></li>
+          </ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+
+<section class="section">
+  <div class="container is-max-widescreen">
+    <h2 class="title is-3 has-text-centered">Inside the world model</h2>
+    <figure class="architecture">
+      <img src="./static/images/dit_architecture.png"
+           alt="Latent world model architecture: observations are encoded by a VAE and V-JEPA 2, fused by cross-attention, and used as context for a Diffusion Transformer that denoises future latents, which the VAE decoder turns back into images.">
+    </figure>
+    <div class="columns is-centered">
+      <div class="column is-three-quarters">
+        <div class="content has-text-justified">
+          <p>
+            A history of the last <i>n</i> observed frames is passed through two frozen encoders: a
+            VAE, which keeps pixel-level spatial detail, and V-JEPA 2, which captures motion and
+            semantics. Cross-attention fuses the two embeddings into a single history
+            representation. That fused embedding forms the context of a Diffusion Transformer,
+            alongside action tokens generated by the VLA and state tokens describing the current
+            robot state.
+          </p>
+          <p>
+            The DiT is a stack of blocks that iteratively denoise <i>x</i><sub>noisy</sub>. When
+            denoising finishes, flow matching turns the result into a latent representation of the
+            future, which the VAE decoder renders back into the frames shown below.
+          </p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+
+<section class="section">
+  <div class="container is-max-desktop">
+    <h2 class="title is-3 has-text-centered">Dreams across four domains</h2>
+    <p class="has-text-centered domain-intro">
+      Every clip is a real rollout (left) next to the world model's prediction (right),
+      conditioned on five history frames and the executed actions.
+    </p>
+
+    <div class="tabs is-centered is-toggle is-medium domain-tabs">
+      <ul>
+        <li class="is-active" data-tab="pusht"><a>PushT</a></li>
+        <li data-tab="metaworld"><a>Meta-World</a></li>
+        <li data-tab="libero"><a>LIBERO</a></li>
+        <li data-tab="droid"><a>DROID</a></li>
+      </ul>
+    </div>
+
+    <!-- PushT -->
+    <div class="tab-panel is-active" id="tab-pusht">
+      <p class="domain-caption">A 2D pushing benchmark used for fast iteration. The T-block's
+        translation and rotation follow the conditioning actions, and quality does not visibly
+        degrade across the horizon.</p>
+      <div class="columns is-multiline">
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/pusht__real-vs-worldmodel-dream__seed9000__ckpt768-best__2026-07-24.mp4"></video>
+          <p class="video-caption">seed 9000</p></div>
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/pusht__real-vs-worldmodel-dream__seed4242__ckpt768-best__2026-07-24.mp4"></video>
+          <p class="video-caption">seed 4242</p></div>
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/pusht__real-vs-worldmodel-dream__seed6767__ckpt768-best__2026-07-24.mp4"></video>
+          <p class="video-caption">seed 6767</p></div>
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/pusht__real-vs-worldmodel-dream__seed1234__ckpt768-best__2026-07-24.mp4"></video>
+          <p class="video-caption">seed 1234</p></div>
+      </div>
+      <figure class="strip">
+        <img src="./static/images/pusht_prediction_vs_groundtruth.png" alt="PushT: predicted future frames versus ground truth.">
+        <figcaption>Ground truth (top) and prediction (bottom) over the rollout horizon.</figcaption>
+      </figure>
+    </div>
+
+    <!-- Meta-World -->
+    <div class="tab-panel" id="tab-metaworld">
+      <p class="domain-caption">Fifty distinct manipulation tasks. The model captures the scene
+        layout and a plausible continuation of the gripper trajectory; fine detail such as exact
+        object pose is recovered approximately.</p>
+      <div class="columns is-multiline">
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/metaworld__real-vs-worldmodel-dream__assembly__seed0__ckpt-finetune1024__2026-07-24.mp4"></video>
+          <p class="video-caption">assembly · seed 0</p></div>
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/metaworld__real-vs-worldmodel-dream__assembly__seed67__ckpt-finetune1024__2026-07-24.mp4"></video>
+          <p class="video-caption">assembly · seed 67</p></div>
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/metaworld__real-vs-worldmodel-dream__basketball__seed0__ckpt-finetune1024__2026-07-24.mp4"></video>
+          <p class="video-caption">basketball · seed 0</p></div>
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/metaworld__real-vs-worldmodel-dream__pick-place__seed0__ckpt-finetune1024__2026-07-24.mp4"></video>
+          <p class="video-caption">pick-place · seed 0</p></div>
+      </div>
+      <figure class="strip">
+        <img src="./static/images/metaworld_prediction_vs_groundtruth.png" alt="Meta-World: predicted future frames versus ground truth.">
+        <figcaption>Ground truth (top) and prediction (bottom) over the rollout horizon.</figcaption>
+      </figure>
+    </div>
+
+    <!-- LIBERO -->
+    <div class="tab-panel" id="tab-libero">
+      <p class="domain-caption">Language-conditioned tabletop manipulation, finetuned from the
+        DROID checkpoint. Predictions stay coherent while the scene is largely static and blur as
+        the horizon grows.</p>
+      <div class="columns is-multiline">
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/libero__real-vs-worldmodel-dream__ep0__ckpt1024-from-droid__2026-07-24.mp4"></video>
+          <p class="video-caption">episode 0: "put the white mug on the left plate"</p></div>
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/libero__real-vs-worldmodel-dream__ep1__ckpt1024-from-droid__2026-07-24.mp4"></video>
+          <p class="video-caption">episode 1</p></div>
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/libero__real-vs-worldmodel-dream__ep2__ckpt1024-from-droid__2026-07-24.mp4"></video>
+          <p class="video-caption">episode 2</p></div>
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/libero__real-vs-worldmodel-dream__ep3__ckpt1024-from-droid__2026-07-24.mp4"></video>
+          <p class="video-caption">episode 3</p></div>
+      </div>
+      <figure class="strip">
+        <img src="./static/images/libero_prediction_vs_groundtruth.png" alt="LIBERO: predicted future frames versus ground truth.">
+        <figcaption>Ground truth (top) and prediction (bottom) over the rollout horizon.</figcaption>
+      </figure>
+    </div>
+
+    <!-- DROID -->
+    <div class="tab-panel" id="tab-droid">
+      <p class="domain-caption">Real robot data, the most visually diverse setting here. The
+        checkpoint shown reached only a third of its planned training steps, so predictions stay
+        plausible for the first steps and then drift.</p>
+      <div class="columns is-multiline">
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/droid__real-vs-worldmodel-dream__ep0__ckpt1024__2026-07-24.mp4"></video>
+          <p class="video-caption">episode 0</p></div>
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/droid__real-vs-worldmodel-dream__ep1__ckpt1024__2026-07-24.mp4"></video>
+          <p class="video-caption">episode 1</p></div>
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/droid__real-vs-worldmodel-dream__ep2__ckpt1024__2026-07-24.mp4"></video>
+          <p class="video-caption">episode 2</p></div>
+        <div class="column is-half"><video muted loop playsinline controls preload="metadata"
+          src="./static/videos/droid__real-vs-worldmodel-dream__ep3__ckpt1024__2026-07-24.mp4"></video>
+          <p class="video-caption">episode 3</p></div>
+      </div>
+      <figure class="strip">
+        <img src="./static/images/droid_prediction_vs_groundtruth.png" alt="DROID: predicted future frames versus ground truth.">
+        <figcaption>Ground truth (top) and prediction (bottom) over the rollout horizon.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+
+<section class="hero is-light">
+  <div class="hero-body">
+    <div class="container is-max-desktop">
+      <h2 class="title is-3 has-text-centered">Findings</h2>
+      <div class="columns is-centered finding-columns">
+        <div class="column has-text-centered">
+          <p class="finding-number">r = 0.87</p>
+          <p class="finding-label">The reward estimator tracks true task progress on PushT, from
+             frozen visual embeddings and no extra training.</p>
+        </div>
+        <div class="column has-text-centered">
+          <p class="finding-number">31&times;</p>
+          <p class="finding-label">Removing the action input pushes the dream this far past the
+             sampler's own noise floor. The model really is watching the actions.</p>
+        </div>
+        <div class="column has-text-centered">
+          <p class="finding-number">+2.7 pp</p>
+          <p class="finding-label">Closed-loop refinement over the baseline policy on 300 paired
+             episodes: the right direction, but not yet significant.</p>
+        </div>
+      </div>
+      <p class="has-text-centered finding-footnote">
+        The loop behaves as designed: refinements it accepts raise the dreamed reward from 0.46 to
+        0.51. Whether that belief survives contact with the environment depends on how accurate the
+        dreamed reward is, which is where the work goes next.
+      </p>
+    </div>
+  </div>
+</section>
+
+
+<section class="section" id="BibTeX">
+  <div class="container is-max-desktop content">
+    <h2 class="title">BibTeX</h2>
+    <pre><code>@mastersthesis{vanstappen2026vla,
+  author  = {Vanstappen, Louis},
+  title   = {Enhancing Vision-Language-Action Policies with Generative
+             World Models for Action Planning and Refinement},
+  school  = {University of Groningen},
+  year    = {2026},
+  month   = jul,
+  type    = {Master's thesis},
+  address = {Groningen, The Netherlands}
+}</code></pre>
+  </div>
+</section>
+
+
+<footer class="footer">
+  <div class="container">
+    <div class="content has-text-centered">
+      <a class="icon-link" href="https://github.com/n3puiol/vla-world-models" class="external-link">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>
+      </a>
+    </div>
+    <div class="columns is-centered">
+      <div class="column is-8">
+        <div class="content">
+          <center><p>
+            This website was adapted from the <a href="https://github.com/paper-website/paper-website.github.io">paper-website</a>
+            template, itself based on the <a href="https://nerfies.github.io">Nerfies</a> project page, and is licensed under a
+            <br><a rel="license" href="http://creativecommons.org/licenses/by-sa/4.0/">Creative
+            Commons Attribution-ShareAlike 4.0 International License</a>.
+          </p></center>
+        </div>
+      </div>
+    </div>
+  </div>
+</footer>
+
+<script src="./static/js/index.js"></script>
+</body>
+</html>

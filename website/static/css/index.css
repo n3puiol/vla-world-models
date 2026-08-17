@@ -1,0 +1,414 @@
+body {
+    font-family: 'Noto Sans', sans-serif;
+  }
+  
+  
+  .footer .icon-link {
+      font-size: 25px;
+      color: #000;
+  }
+  
+  .link-block a {
+      margin-top: 5px;
+      margin-bottom: 5px;
+  }
+  
+  .dnerf {
+    font-variant: small-caps;
+  }
+  
+  
+  .teaser .hero-body {
+    padding-top: 0;
+    padding-bottom: 3rem;
+  }
+  
+  .teaser {
+    font-family: 'Google Sans', sans-serif;
+  }
+  
+  
+  .publication-title {
+  }
+  
+  .publication-banner {
+    max-height: parent;
+  
+  }
+  
+  .publication-banner video {
+    position: relative;
+    left: auto;
+    top: auto;
+    transform: none;
+    object-fit: fit;
+  }
+  
+  .publication-header .hero-body {
+  }
+  
+  .publication-title {
+      font-family: 'Google Sans', sans-serif;
+  }
+  
+  .publication-authors {
+      font-family: 'Google Sans', sans-serif;
+  }
+  
+  .publication-venue {
+      color: #555;
+      width: fit-content;
+      font-weight: bold;
+  }
+  
+  .publication-awards {
+      color: #ff3860;
+      width: fit-content;
+      font-weight: bolder;
+  }
+  
+  .publication-authors {
+  }
+  
+  .publication-authors a {
+     color: hsl(204, 86%, 53%) !important;
+  }
+  
+  .publication-authors a:hover {
+      text-decoration: underline;
+  }
+  
+  .author-block {
+    display: inline-block;
+  }
+  
+  .publication-banner img {
+  }
+  
+  .publication-authors {
+    /*color: #4286f4;*/
+  }
+  
+  .publication-video {
+      position: relative;
+      width: 100%;
+      height: 0;
+      padding-bottom: 56.25%;
+  
+      overflow: hidden;
+      border-radius: 10px !important;
+  }
+  
+  .publication-video iframe {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+  }
+  
+  .publication-body img {
+  }
+  
+  .results-carousel {
+    overflow: hidden;
+  }
+  
+  .results-carousel .item {
+    margin: 5px;
+    overflow: hidden;
+    border: 1px solid #bbb;
+    border-radius: 10px;
+    padding: 0;
+    font-size: 0;
+  }
+  
+  .results-carousel video {
+    margin: 0;
+  }
+  
+  
+  .interpolation-panel {
+    background: #f5f5f5;
+    border-radius: 10px;
+  }
+  
+  .interpolation-panel .interpolation-image {
+    width: 100%;
+    border-radius: 5px;
+  }
+  
+  .interpolation-video-column {
+  }
+  
+  .interpolation-panel .slider {
+    margin: 0 !important;
+  }
+  
+  .interpolation-panel .slider {
+    margin: 0 !important;
+  }
+  
+  #interpolation-image-wrapper {
+    width: 100%;
+  }
+  #interpolation-image-wrapper img {
+    border-radius: 5px;
+  }
+
+/* ---------------------------------------------------------------------------
+   Project page styles
+   --------------------------------------------------------------------------- */
+
+.publication-title {
+  line-height: 1.15;
+}
+
+.publication-subtitle {
+  font-family: 'Google Sans', sans-serif;
+  color: #7a7a7a;
+  margin-top: 1rem !important;
+  margin-bottom: 1.5rem !important;
+}
+
+.publication-links {
+  margin-top: 1.5rem;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: stretch;
+  gap: 0.75rem;
+}
+
+/* The template gives only <a> buttons a vertical margin, which knocks the
+   plain-<span> button out of line; keep every button on the same baseline. */
+.publication-links .link-block {
+  display: inline-flex;
+}
+
+.publication-links .link-block a,
+.publication-links .link-block .button {
+  margin: 0;
+}
+
+.teaser video {
+  border-radius: 10px;
+  display: block;
+}
+
+.teaser .subtitle {
+  margin-top: 1.25rem;
+  font-size: 1rem;
+  color: #4a4a4a;
+}
+
+/* "Think before acting" steps */
+
+.step-columns .column {
+  padding: 1.5rem;
+}
+
+.step-number {
+  font-family: 'Google Sans', sans-serif;
+  font-size: 1rem;
+  font-weight: bold;
+  color: #fff;
+  background: #363636;
+  width: 2.25rem;
+  height: 2.25rem;
+  line-height: 2.25rem;
+  border-radius: 50%;
+  margin: 0 auto 1rem auto;
+}
+
+.step-columns p {
+  color: #4a4a4a;
+}
+
+/* Video gallery */
+
+.domain-intro {
+  color: #7a7a7a;
+  max-width: 46rem;
+  margin: 0 auto 2rem auto;
+}
+
+.domain-tabs {
+  margin-bottom: 2rem !important;
+}
+
+.domain-caption {
+  color: #4a4a4a;
+  max-width: 46rem;
+  margin: 0 auto 2rem auto;
+  text-align: center;
+}
+
+.tab-panel {
+  display: none;
+}
+
+.tab-panel.is-active {
+  display: block;
+}
+
+.tab-panel video {
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid #ededed;
+  display: block;
+}
+
+.video-caption {
+  font-size: 0.85rem;
+  color: #7a7a7a;
+  text-align: center;
+  margin-top: 0.5rem;
+}
+
+.strip {
+  margin-top: 2rem;
+}
+
+.strip img {
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid #ededed;
+}
+
+.strip figcaption {
+  font-size: 0.85rem;
+  color: #7a7a7a;
+  text-align: center;
+  margin-top: 0.75rem;
+}
+
+/* Findings */
+
+.finding-columns .column {
+  padding: 1.5rem;
+}
+
+.finding-number {
+  font-family: 'Google Sans', sans-serif;
+  font-size: 2.5rem;
+  font-weight: bold;
+  line-height: 1.1;
+  margin-bottom: 0.75rem;
+}
+
+.finding-label {
+  color: #4a4a4a;
+}
+
+.finding-footnote {
+  color: #7a7a7a;
+  max-width: 46rem;
+  margin: 1.5rem auto 0 auto;
+  font-size: 0.95rem;
+}
+
+/* Figures from the paper */
+
+.teaser img {
+  display: block;
+  width: 100%;
+}
+
+.architecture img {
+  display: block;
+  width: 100%;
+}
+
+.architecture {
+  margin-bottom: 2rem;
+}
+
+/* Algorithm 1 */
+
+.algorithm {
+  max-width: 40rem;
+  margin: 2.5rem auto 0 auto;
+  background: #fff;
+  border-radius: 8px;
+  border: 1px solid #e3e3e3;
+  padding: 1.25rem 1.5rem;
+}
+
+.algorithm-title {
+  font-family: 'Google Sans', sans-serif;
+  font-weight: bold;
+  padding-bottom: 0.6rem;
+  border-bottom: 1px solid #363636;
+  margin-bottom: 0.6rem;
+}
+
+.algorithm-body {
+  font-family: 'Menlo', 'Consolas', monospace;
+  font-size: 0.8rem;
+  line-height: 1.9;
+}
+
+.algo-head {
+  border-bottom: 1px solid #dbdbdb;
+  padding-bottom: 0.4rem;
+}
+
+.algo-head + .algo-head {
+  border-bottom: 1px solid #363636;
+  margin-top: 0.4rem;
+}
+
+.algo-lines {
+  list-style: decimal;
+  margin: 0.6rem 0 0 2rem;
+  padding: 0;
+}
+
+.algo-lines li {
+  padding-left: 0.35rem;
+}
+
+.algo-lines li.indent-1 {
+  padding-left: 1.85rem;
+}
+
+.algo-comment {
+  color: #9a9a9a;
+}
+
+@media screen and (max-width: 768px) {
+  .algorithm-body {
+    font-size: 0.7rem;
+  }
+  .algorithm {
+    padding: 1rem;
+  }
+}
+
+/* Inline SVG icons (replacing the template's Font Awesome dependency) */
+
+.button .icon svg {
+  width: 1.05em;
+  height: 1.05em;
+  fill: currentColor;
+}
+
+.footer .icon-link svg {
+  width: 25px;
+  height: 25px;
+  fill: #363636;
+  vertical-align: middle;
+}
+
+.footer .icon-link {
+  margin: 0 0.5rem;
+}
+
+/* "Coming soon" placeholder button */
+
+.button.is-pending {
+  cursor: default;
+  opacity: 0.55;
+  pointer-events: none;
+}

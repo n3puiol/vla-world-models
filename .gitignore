@@ -38,3 +38,5 @@ videos/
 # Vendored dependencies (installed separately, see README)
 lerobot/
 vjepa2/
+# Website rollout videos are versioned (exception to the videos/ rule above)
+!website/static/videos/
