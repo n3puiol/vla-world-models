@@ -18,7 +18,9 @@ from init state 0 (see init_states.py). Each task's episodes therefore set the
 init state explicitly and cycle through all of them
 (init_state_id = task_episode % n_init_states); the id is stored per frame in
 the `init_state_id` feature. Datasets built before this fix start every
-episode of a task from init state 0.
+episode of a task from init state 0. --init_state_offset k starts each task's
+cycle at init state k (the A100 pipeline uses 25, so the init states 0..24 of
+the final closed-loop evaluation stay out of every training set).
 """
 
 import argparse
@@ -39,18 +41,14 @@ av.logging.set_level(av.logging.PANIC)
 import cv2
 import numpy as np
 import torch
-from lerobot.configs.policies import PreTrainedConfig
-from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
-from tqdm import tqdm
-
-try:  # lerobot >= 0.5
-    from lerobot.envs.configs import LiberoEnvConfig
-except ImportError:  # lerobot 0.4.x
-    from lerobot.envs.configs import LiberoEnv as LiberoEnvConfig
 from episode_utils import check_success, get_task_description, make_preprocessors, run_episode_loop
 from init_states import init_state_for_episode, inner_libero_envs, n_init_states, set_vec_env_init_state
+from lerobot.configs.policies import PreTrainedConfig
+from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
+from lerobot.envs.configs import LiberoEnvConfig  # lerobot 0.7.1 (0.4.x called it LiberoEnv)
 from lerobot.envs.factory import make_env
 from lerobot.policies.factory import make_policy
+from tqdm import tqdm
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -324,6 +322,7 @@ def construct_dataset(
     max_steps: int | None = None,
     fps: int = FPS,
     push_to_hub: bool = False,
+    init_state_offset: int = 0,
 ):
     """Generate perturbed episodes and store as a LeRobot dataset.
 
@@ -337,6 +336,8 @@ def construct_dataset(
         max_steps: Max steps per episode (None = env default).
         fps: Frames per second for the dataset.
         push_to_hub: Whether to upload to HuggingFace Hub after conversion.
+        init_state_offset: Episode k of a task starts from init state
+            (init_state_offset + k) % n_init_states.
     """
     img_size = (image_size, image_size)
 
@@ -449,7 +450,7 @@ def construct_dataset(
             perturb_prob=perturb_prob,
             perturb_scale=perturb_scale,
             max_steps=max_steps,
-            task_episode=task_episode,
+            task_episode=init_state_offset + task_episode,
         )
 
         if episode is None:
@@ -573,6 +574,12 @@ def main():
         help=f"Frames per second for the dataset (default: {FPS})",
     )
     parser.add_argument(
+        "--init_state_offset",
+        type=int,
+        default=0,
+        help="First init state of each task's cycle (episode k uses (offset + k) %% n_init_states)",
+    )
+    parser.add_argument(
         "--push_to_hub",
         action="store_true",
         help="Upload to HuggingFace Hub after conversion",
@@ -592,6 +599,7 @@ def main():
         max_steps=args.max_steps,
         fps=args.fps,
         push_to_hub=args.push_to_hub,
+        init_state_offset=args.init_state_offset,
     )
 
 

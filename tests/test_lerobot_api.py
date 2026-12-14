@@ -19,9 +19,7 @@ REPO = Path(__file__).resolve().parent.parent
 
 # Imports known to be broken by the upgrade in files owned by another work track; each one is
 # reported in review/LEROBOT_UPGRADE.md. A listed import that resolves again is not an error.
-PENDING_ELSEWHERE = {
-    ("lerobot.envs.configs", "LiberoEnv"): "data/libero/vla/construct_perturbed_lerobot_dataset.py (LIBERO track)",
-}
+PENDING_ELSEWHERE: dict[tuple[str, str], str] = {}
 
 
 # ---------------------------------------------------------------------------
