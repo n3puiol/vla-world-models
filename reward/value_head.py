@@ -113,8 +113,11 @@ class ValueHeadConfig:
     num_tokens: N = s * s tokens per frame (196 or 784)
     token_patch: merge p x p neighbouring tokens into one (channels
         concatenated) before the projection; 2 turns a 28x28x4 grid into
-        14x14x16 and cuts the attention cost by 16x
+        14x14x16 (16x less attention), or the 14x14x8 CNN grid into 7x7x32
     task_dim: size of the task embedding (None: no task input, e.g. PushT)
+    n_members: output heads on the shared trunk. 1 is one ensemble member
+        per LatentValueHead; K > 1 is the shared-trunk ensemble
+        (ensemble.shared_trunk), K output MLPs on one encoder
     """
 
     latent_channels: int
@@ -126,6 +129,7 @@ class ValueHeadConfig:
     dropout: float = 0.0
     token_patch: int = 1
     task_dim: int | None = None
+    n_members: int = 1
 
     @property
     def grid(self) -> int:
@@ -140,6 +144,8 @@ class LatentValueHead(nn.Module):
 
     forward(frames [B, F, N, C], roles [F], task_emb [B, E] | None)
         -> {"value": [B], "success_logit": [B], "teacher_progress": [B]}
+    With cfg.n_members = M > 1 every output is [M, B] (one row per output
+    MLP of the shared trunk); member_outputs() gives [M, B] in both cases.
     """
 
     def __init__(self, cfg: ValueHeadConfig):
@@ -180,7 +186,16 @@ class LatentValueHead(nn.Module):
             self.film = None
             self.task_query = None
         self.pool = nn.MultiheadAttention(d, cfg.n_heads, dropout=cfg.dropout, batch_first=True)
-        self.out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.GELU(), nn.Linear(d, len(OUTPUTS)))
+        if cfg.n_members < 1:
+            raise ValueError(f"n_members must be >= 1, got {cfg.n_members}")
+        if cfg.n_members == 1:
+            self.out = self._out_mlp(d)
+        else:
+            self.out = nn.ModuleList([self._out_mlp(d) for _ in range(cfg.n_members)])
+
+    @staticmethod
+    def _out_mlp(d: int) -> nn.Sequential:
+        return nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.GELU(), nn.Linear(d, len(OUTPUTS)))
 
     @torch.no_grad()
     def set_normalization(self, mean: torch.Tensor, std: torch.Tensor) -> None:
@@ -225,8 +240,22 @@ class LatentValueHead(nn.Module):
         if self.task_query is not None:
             q = q + self.task_query(task_emb.float())
         pooled, _ = self.pool(q.unsqueeze(1), x, x, need_weights=False)
-        y = self.out(pooled.squeeze(1))
-        return {name: y[:, i] for i, name in enumerate(OUTPUTS)}
+        pooled = pooled.squeeze(1)
+        if self.cfg.n_members == 1:
+            y = self.out(pooled)
+            return {name: y[:, i] for i, name in enumerate(OUTPUTS)}
+        y = torch.stack([mlp(pooled) for mlp in self.out])  # [M, B, outputs]
+        return {name: y[..., i] for i, name in enumerate(OUTPUTS)}
+
+
+def member_outputs(
+    head: LatentValueHead, frames: torch.Tensor, roles: torch.Tensor, task_emb: torch.Tensor | None = None
+) -> dict[str, torch.Tensor]:
+    """Outputs of every ensemble member of one head: {name: [M, B]}."""
+    out = head(frames, roles, task_emb)
+    if head.cfg.n_members == 1:
+        return {k: v.unsqueeze(0) for k, v in out.items()}
+    return out
 
 
 def count_parameters(module: nn.Module) -> int:
@@ -281,7 +310,8 @@ def check_world_model(stored: dict[str, Any], actual: dict[str, Any]) -> None:
 class ValueHeadReward:
     """Ensemble of LatentValueHeads as a RewardModel.
 
-    score = mean - k * std of the chosen signal over the K heads.
+    score = mean - k * std of the chosen signal over the K members: K full
+    heads, or one shared-trunk head with K output MLPs (cfg.n_members = K).
 
     Args:
         heads: the ensemble members (same config)
@@ -355,8 +385,8 @@ class ValueHeadReward:
         idx = ctx.frame_indices if ctx.frame_indices is not None else self.frame_indices
         frames, roles = gather_inputs(dream_latents, ctx.current_latent, idx, self.include_last)
         task = self._task_embedding(ctx, frames.shape[0], frames.device)
-        outs = [head(frames, roles, task) for head in self.heads]
-        return {name: torch.stack([o[name] for o in outs]) for name in OUTPUTS}
+        outs = [member_outputs(head, frames, roles, task) for head in self.heads]
+        return {name: torch.cat([o[name] for o in outs]) for name in OUTPUTS}
 
     def score_with_uncertainty(
         self,

@@ -291,6 +291,7 @@ class ValueDataset(torch.utils.data.Dataset):
         codes, uniques = _factorize(self.df["anchor_id"].tolist())
         self.anchor = torch.tensor(codes, dtype=torch.long)
         self.anchor_names = uniques
+        self._groups: dict[int, np.ndarray] | None = None
         self.seeds = self.df["seed"].to_numpy()
 
         if text_embedder is not None:
@@ -336,13 +337,10 @@ class ValueDataset(torch.utils.data.Dataset):
         return {k: torch.stack([it[k] for it in items]) for k in items[0]}
 
     def anchor_groups(self) -> dict[int, np.ndarray]:
-        """Anchor code -> row indices."""
-        codes = self.anchor.numpy()
-        order = np.argsort(codes, kind="stable")
-        groups: dict[int, np.ndarray] = {}
-        for code in np.unique(codes):
-            groups[int(code)] = order[codes[order] == code]
-        return groups
+        """Anchor code -> row indices (computed once, in O(n log n))."""
+        if self._groups is None:
+            self._groups = group_rows(self.anchor.numpy())
+        return self._groups
 
     def latent_stats(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-channel mean and std over all stored frames (real and dreamed)."""
@@ -357,6 +355,17 @@ class ValueDataset(torch.utils.data.Dataset):
         mean = total / count
         var = (total_sq / count - mean * mean).clamp(min=0)
         return mean, var.sqrt().clamp(min=1e-6)
+
+
+def group_rows(codes: np.ndarray) -> dict[int, np.ndarray]:
+    """Group code -> row indices, in one sort (rows keep their order)."""
+    codes = np.asarray(codes)
+    if len(codes) == 0:
+        return {}
+    order = np.argsort(codes, kind="stable")
+    sorted_codes = codes[order]
+    starts = np.flatnonzero(np.r_[True, sorted_codes[1:] != sorted_codes[:-1]])
+    return {int(sorted_codes[a]): rows for a, rows in zip(starts, np.split(order, starts[1:]), strict=True)}
 
 
 def _factorize(values: list[str]) -> tuple[np.ndarray, list[str]]:
@@ -375,27 +384,43 @@ def split_by_seed(
 ) -> dict[str, np.ndarray]:
     """Row indices of train / val / test, splitting the unique seeds.
 
-    Deterministic given split_seed. Every split with a positive fraction gets
-    at least one seed when there are enough seeds.
+    Deterministic given split_seed. See split_counts for how many seeds each
+    split gets.
     """
-    if len(fractions) != 3 or abs(sum(fractions) - 1.0) > 1e-6:
-        raise ValueError(f"fractions must be 3 numbers summing to 1, got {fractions}")
     seeds = np.asarray(seeds)
     uniq = np.unique(seeds)
     perm = np.random.default_rng(split_seed).permutation(uniq)
-    n = len(perm)
-    n_val = int(round(fractions[1] * n))
-    n_test = int(round(fractions[2] * n))
-    if n >= 3:
-        n_val = max(n_val, 1 if fractions[1] > 0 else 0)
-        n_test = max(n_test, 1 if fractions[2] > 0 else 0)
-    n_train = n - n_val - n_test
+    n_train, n_val, _ = split_counts(len(perm), fractions)
     parts = {
         "train": set(perm[:n_train].tolist()),
         "val": set(perm[n_train:n_train + n_val].tolist()),
         "test": set(perm[n_train + n_val:].tolist()),
     }
     return {k: np.flatnonzero(np.isin(seeds, list(v))) for k, v in parts.items()}
+
+
+def split_counts(n: int, fractions: Sequence[float]) -> tuple[int, int, int]:
+    """Seeds per split: nonnegative, summing to n.
+
+    Largest-remainder rounding of fractions * n, then every split with a
+    positive fraction gets at least one seed when n allows it (taken from the
+    split with the most seeds).
+    """
+    fr = np.asarray(fractions, dtype=float)
+    if fr.shape != (3,) or (fr < 0).any() or abs(fr.sum() - 1.0) > 1e-6:
+        raise ValueError(f"fractions must be 3 nonnegative numbers summing to 1, got {tuple(fractions)}")
+    raw = fr * n
+    counts = np.floor(raw).astype(int)
+    for i in np.argsort(-(raw - counts), kind="stable")[: n - counts.sum()]:
+        counts[i] += 1
+    positive = np.flatnonzero(fr > 0)
+    if n >= len(positive):
+        for i in positive:
+            if counts[i] == 0:
+                counts[int(np.argmax(counts))] -= 1
+                counts[i] = 1
+    assert counts.sum() == n and (counts >= 0).all()
+    return int(counts[0]), int(counts[1]), int(counts[2])
 
 
 def bootstrap_anchors(anchors: Sequence[int], rng: np.random.Generator) -> list[int]:

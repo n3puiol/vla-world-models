@@ -27,7 +27,7 @@ model:
   n_heads: 4
   ff_mult: 4
   dropout: 0.1
-  token_patch: 1          # 14x14 grid: one token per latent cell
+  token_patch: 1          # 14x14 grid: one token per latent cell; 2 merges 2x2 cells (7x7 tokens)
 
 text:
   kind: none              # PushT has no language input
@@ -35,6 +35,7 @@ text:
 ensemble:
   size: 5
   bootstrap: true         # each member trains on a bootstrap resample of the train anchors
+  shared_trunk: false     # true: one trunk with `size` output MLPs, bootstrap via per-member loss weights
   k: 1.0                  # score = mean - k * std
   signal: value
 
@@ -55,6 +56,7 @@ optim:
 
 world_model:
   checkpoint: null        # load this Predictor and hash it, or
-  provenance_json: null   # a models.provenance record (default: provenance.json next to the tables)
+  provenance_json: null   # one models.provenance record for all tables (default: provenance.json next to each table)
+  fingerprint: null       # or an explicit {state_dict_sha256, weights} for all tables
   use_ema: null           # with checkpoint: null = EMA when present
-  allow_unverified: false
+  allow_unverified: false # accept tables without provenance (and save an unverified head if nothing is known)

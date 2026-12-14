@@ -13,17 +13,26 @@ import torch
 
 from reward.base import RewardContext, RewardModel, score_with_uncertainty
 from reward.text_embed import SentenceEmbedder, TaskIdEmbedder, make_text_embedder
-from reward.train_value_head import pairwise_rank_loss, train, within_anchor_spearman
+from reward.train_value_head import (
+    _resolve_world_model,
+    _selection_from_pred,
+    pairwise_rank_loss,
+    train,
+    value_head_loss,
+    within_anchor_spearman,
+)
 from reward.value_dataset import (
     AnchorBatchSampler,
     ValueDataset,
     ValueRow,
     bootstrap_anchors,
+    group_rows,
     load_latent,
     load_tables,
     normalize_table,
     rows_to_frame,
     split_by_seed,
+    split_counts,
     write_table,
 )
 from reward.value_head import (
@@ -36,6 +45,7 @@ from reward.value_head import (
     ValueHeadReward,
     count_parameters,
     gather_inputs,
+    member_outputs,
     scored_frame_indices,
 )
 
@@ -90,7 +100,8 @@ def test_scored_frame_indices_and_roles():
 
 @pytest.mark.parametrize(
     "n_tokens,channels,patch",
-    [(196, 8, 1), (784, 4, 1), (784, 4, 2)],  # CNN 14x14x8; SD-VAE 28x28x4 (with/without patch merge)
+    # CNN 14x14x8 (7x7 tokens with the merge); SD-VAE 28x28x4 (with/without the merge)
+    [(196, 8, 1), (196, 8, 2), (784, 4, 1), (784, 4, 2)],
 )
 def test_shapes_both_grids(n_tokens, channels, patch):
     heads = _heads(n_tokens, channels, k=2, token_patch=patch)
@@ -484,3 +495,193 @@ def test_drives_gradient_refinement_in_the_loop(tiny_predictor):
         assert stats.triggered and refined.shape == _chunk().shape and torch.isfinite(refined).all()
         if condition == "refine":
             assert stats.n_iters > 0
+
+
+# ---------------------------------------------------------------- review fixes
+
+
+def _wm_cfg(**wm):
+    from omegaconf import OmegaConf
+
+    base = {"checkpoint": None, "provenance_json": None, "use_ema": None, "allow_unverified": False}
+    return OmegaConf.create({"world_model": {**base, **wm}})
+
+
+def _table_with_sidecar(root, name, fingerprint):
+    import json
+
+    d = root / name
+    d.mkdir()
+    if fingerprint is not None:
+        (d / "provenance.json").write_text(json.dumps({"git": {}, "checkpoint": fingerprint}))
+    return str(d / "candidates.parquet")
+
+
+def test_world_model_resolution_checks_every_table(tmp_path, monkeypatch):
+    import models.checkpoint
+
+    wm_b = dict(WM, state_dict_sha256="b" * 64, path="b.pt")
+    a1 = _table_with_sidecar(tmp_path, "a1", WM)
+    a2 = _table_with_sidecar(tmp_path, "a2", WM)
+    b = _table_with_sidecar(tmp_path, "b", wm_b)
+    bare = _table_with_sidecar(tmp_path, "bare", None)
+
+    fp, rec = _resolve_world_model(_wm_cfg(), [a1, a2])
+    assert fp["state_dict_sha256"] == WM["state_dict_sha256"] and rec["checkpoint"] == WM
+    with pytest.raises(ProvenanceMismatch):
+        _resolve_world_model(_wm_cfg(), [a1, b])
+    with pytest.raises(ProvenanceMismatch):  # same hash, EMA vs raw
+        _resolve_world_model(_wm_cfg(), [a1, _table_with_sidecar(tmp_path, "raw", dict(WM, weights="raw"))])
+
+    # item 2: a table without a sidecar is not attributed to the other table's model
+    with pytest.raises(ValueError, match="no provenance.json"):
+        _resolve_world_model(_wm_cfg(), [a1, bare])
+    assert _resolve_world_model(_wm_cfg(allow_unverified=True), [a1, bare])[0]["state_dict_sha256"] == "a" * 64
+    shared = tmp_path / "shared.json"
+    shared.write_text('{"checkpoint": {"state_dict_sha256": "%s", "weights": "ema"}}' % ("a" * 64))
+    assert _resolve_world_model(_wm_cfg(provenance_json=str(shared)), [a1, bare])[0]["weights"] == "ema"
+    with pytest.raises(ProvenanceMismatch):  # the shared record must agree with the sidecars
+        _resolve_world_model(_wm_cfg(provenance_json=str(shared)), [b, bare])
+
+    # item 1: the selected checkpoint is compared with every table
+    infos = {"a.pt": dict(WM), "b.pt": wm_b}
+    monkeypatch.setattr(models.checkpoint, "load_predictor",
+                        lambda path, device="cpu", use_ema=None: types.SimpleNamespace(checkpoint_info=infos[path]))
+    fp, _ = _resolve_world_model(_wm_cfg(checkpoint="a.pt"), [a1, a2])
+    assert fp["state_dict_sha256"] == "a" * 64
+    with pytest.raises(ProvenanceMismatch, match="world_model.checkpoint"):
+        _resolve_world_model(_wm_cfg(checkpoint="b.pt"), [a1, a2])
+    with pytest.raises(ValueError, match="no provenance.json"):
+        _resolve_world_model(_wm_cfg(checkpoint="a.pt"), [bare])
+    assert _resolve_world_model(_wm_cfg(checkpoint="b.pt", allow_unverified=True), [bare])[0] == \
+        {k: wm_b[k] for k in ("state_dict_sha256", "weights", "path", "step")}
+    with pytest.raises(ValueError):
+        _resolve_world_model(_wm_cfg(), [])
+    assert _resolve_world_model(_wm_cfg(allow_unverified=True), []) == ({}, None)
+
+
+def test_selection_uses_the_configured_signal():
+    rows = _synthetic_rows(n_seeds=3, per_anchor=4)
+    for r in rows:
+        r.teacher_progress = 1.0 - r.G_out  # teacher labels disagree with the simulator
+    ds = ValueDataset(normalize_table(rows_to_frame(rows)), frame_indices=None, mode="real")
+    pred = ds.teacher.numpy().copy()  # a teacher_progress output that matches the teacher
+    assert _selection_from_pred(pred, ds, "teacher_progress") == pytest.approx(1.0)
+    assert _selection_from_pred(pred, ds, "value") == pytest.approx(-1.0)
+    # no anchor with varying labels: minus the regression MSE
+    single = ValueDataset(normalize_table(rows_to_frame(rows[:1])), frame_indices=None, mode="real")
+    assert _selection_from_pred(single.teacher.numpy() + 0.5, single, "teacher_progress") == pytest.approx(-0.25)
+
+
+def test_teacher_only_ablation_selects_on_teacher(tmp_path):
+    rows = _synthetic_rows()
+    for r in rows:
+        r.teacher_progress, r.G_out, r.G_short, r.success = r.G_out, -r.G_out, -r.G_short, 1 - r.success
+    cfg = _train_cfg(tmp_path, ensemble={"signal": "teacher_progress", "size": 1},
+                     loss={"w_value": 0.0, "w_success": 0.0, "lambda_rank": 0.0, "lambda_teach": 1.0})
+    res = train(cfg, df=rows_to_frame(rows))
+    hist = res["metrics"]["history"][0]
+    best = [h for h in hist if h.get("best")][-1]
+    assert best["val_selection"] == max(h["val_selection"] for h in hist) > 0.5
+    assert res["metrics"]["val_dream"]["selection"] > 0.5
+
+
+def test_split_counts_never_negative():
+    assert split_counts(3, (0.05, 0.05, 0.9)) == (1, 1, 1)
+    seeds = np.arange(3)
+    parts = split_by_seed(seeds, (0.05, 0.05, 0.9))
+    assert sorted(np.concatenate(list(parts.values())).tolist()) == [0, 1, 2]
+    assert all(len(v) == 1 for v in parts.values())
+    for n in range(0, 30):
+        for fr in [(0.05, 0.05, 0.9), (0.7, 0.15, 0.15), (1.0, 0.0, 0.0), (0.0, 0.5, 0.5), (0.34, 0.33, 0.33)]:
+            c = split_counts(n, fr)
+            assert sum(c) == n and min(c) >= 0
+            if n >= sum(f > 0 for f in fr):
+                assert all(ci >= 1 for ci, f in zip(c, fr, strict=True) if f > 0)
+            assert all(ci == 0 for ci, f in zip(c, fr, strict=True) if f == 0)
+    with pytest.raises(ValueError):
+        split_counts(5, (0.5, 0.6, -0.1))
+
+
+def test_group_rows_one_pass():
+    codes = np.random.default_rng(0).integers(0, 50, size=500)
+    groups = group_rows(codes)
+    for c in np.unique(codes):
+        assert np.array_equal(groups[int(c)], np.flatnonzero(codes == c))
+    import time
+
+    t0 = time.perf_counter()
+    groups = group_rows(np.arange(200_000))  # rollout rows: one anchor each
+    assert len(groups) == 200_000 and time.perf_counter() - t0 < 5.0
+
+
+def test_weighted_loss_matches_subset():
+    torch.manual_seed(0)
+    out = {k: torch.randn(6) for k in ("value", "success_logit", "teacher_progress")}
+    batch = {"value_y": torch.rand(6), "success": (torch.rand(6) > 0.5).float(), "teacher": torch.rand(6),
+             "rank_y": torch.rand(6), "anchor": torch.tensor([0, 0, 0, 1, 1, 1])}
+    from omegaconf import OmegaConf
+
+    loss_cfg = OmegaConf.create({"w_value": 1, "w_success": 1, "lambda_rank": 1, "rank_margin": 0.0,
+                                 "lambda_teach": 1})
+    w = torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    sub = {k: v[:3] for k, v in batch.items()}
+    a = value_head_loss(out, batch, loss_cfg, w)
+    b = value_head_loss({k: v[:3] for k, v in out.items()}, sub, loss_cfg)
+    assert all(torch.isclose(a[k], b[k]) for k in a)
+    # a count of 2 equals the rows duplicated
+    w2 = torch.tensor([2.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    dup = [0, 0, 1, 2, 3, 4, 5]
+    c = value_head_loss(out, batch, loss_cfg, w2)
+    d = value_head_loss({k: v[dup] for k, v in out.items()}, {k: v[dup] for k, v in batch.items()}, loss_cfg)
+    for k in ("value", "success", "teach"):
+        assert torch.isclose(c[k], d[k])
+
+
+def test_shared_trunk_members():
+    cfg = ValueHeadConfig(latent_channels=4, num_tokens=16, d_model=32, n_layers=1, n_heads=2, n_members=3)
+    head = LatentValueHead(cfg)
+    frames, roles = torch.randn(5, 2, 16, 4), torch.tensor([ROLE_CURRENT, ROLE_LAST])
+    assert head(frames, roles)["value"].shape == (3, 5)
+    assert member_outputs(_heads(16, 4, k=1)[0], frames, roles)["value"].shape == (1, 5)
+    reward = ValueHeadReward([head], world_model=WM)
+    dream = torch.randn(5, 3, 16, 4)
+    assert reward.ensemble_outputs(dream, RewardContext())["value"].shape == (3, 5)
+    mean, std = reward.score_with_uncertainty(dream, RewardContext())
+    assert mean.shape == (5,) and (std > 0).all()
+    # a shared trunk is much smaller than K copies
+    copies = sum(count_parameters(h) for h in _heads(16, 4, k=3))
+    assert count_parameters(head) < 0.6 * copies
+
+
+def test_shared_trunk_training_and_reload(tmp_path):
+    cfg = _train_cfg(tmp_path, ensemble={"size": 3, "shared_trunk": True})
+    res = train(cfg, df=rows_to_frame(_synthetic_rows()))
+    assert res["metrics"]["n_members"] == 3 and res["metrics"]["shared_trunk"]
+    assert res["metrics"]["val_dream"]["spearman_mean"] > 0.6
+    assert res["metrics"]["val_dream"]["ensemble_std"] > 0
+    reward = ValueHeadReward.load(res["checkpoint"], world_model=dict(WM))
+    assert len(reward.heads) == 1 and reward.config.n_members == 3
+    dream = torch.randn(2, 3, 16, 4)
+    assert torch.allclose(reward.score(dream, RewardContext()), res["reward"].score(dream, RewardContext()))
+
+
+def test_size_sweep_overrides_from_the_cli(tmp_path):
+    pytest.importorskip("hydra")
+    from hydra import compose, initialize_config_dir
+
+    overrides = ["model.d_model=64", "model.n_layers=1", "model.token_patch=2", "ensemble.shared_trunk=true"]
+    with initialize_config_dir(config_dir=str(CONFIG_DIR), version_base=None):
+        default = compose(config_name="pusht_head")
+        cfg = compose(config_name="pusht_head", overrides=overrides)
+    assert (default.model.d_model, default.model.n_layers, default.model.token_patch) == (128, 2, 1)
+    assert not default.ensemble.shared_trunk
+    assert (cfg.model.d_model, cfg.model.n_layers, cfg.model.token_patch) == (64, 1, 2)
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.merge(cfg, {"device": "cpu", "output_dir": str(tmp_path / "out"), "data": {"frame_indices": [1]},
+                                "ensemble": {"size": 2}, "optim": {"epochs": 1},
+                                "world_model": {"fingerprint": WM}})
+    res = train(cfg, df=rows_to_frame(_synthetic_rows(n_seeds=6, per_anchor=3)))
+    c = res["reward"].config
+    assert (c.d_model, c.n_layers, c.token_patch, c.n_members) == (64, 1, 2, 2)
