@@ -9,14 +9,18 @@ output_dir: outputs/value_head/pusht
 data:
   tables: []              # parquet files in the ValueRow schema (reward/value_dataset.py)
   latent_root: null       # base of relative latent paths (default: each table's directory)
-  # Dream frames scored besides the last one. Keep equal to the closed loop's
-  # reward_frame_indices; 3 = end of the executed window for future offsets
-  # [0, 3, 6, 9, 12] and n_exec = 8 (KnotLayout.end_of_executed_frame).
-  frame_indices: [3]
+  # Dream frames scored besides the last one; must equal the closed loop's
+  # reward_frame_indices for the world model. auto = the harness's meta.json
+  # next to the tables (2 for the v2 layout, future offsets [3, ..., 15] and
+  # n_exec = 8; 3 for the legacy one). An explicit list is checked against it.
+  frame_indices: auto
   include_last: true
   value_target: G_short   # coverage at the scored frame
   rank_target: G_out      # Monte Carlo final coverage / success after the branch
   p_dream: 0.5            # real vs dreamed latents, 50/50
+  # auto: a harness table's own split column (same seeds as the harness
+  # report, so its test anchors never reach training), else split by seed
+  split_source: auto
   split_fractions: [0.7, 0.15, 0.15]
   split_seed: 0
   storage_dtype: float32

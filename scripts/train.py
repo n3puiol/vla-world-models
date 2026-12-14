@@ -1,4 +1,5 @@
 import io
+import json
 import logging
 import os
 import random
@@ -373,6 +374,15 @@ class Trainer:
         if latest_path.exists() or latest_path.is_symlink():
             latest_path.unlink()
         latest_path.symlink_to(checkpoint_path.name)
+
+        # best.json names the checkpoint selected on the validation loss, so
+        # downstream jobs can find it without loading a checkpoint
+        if is_best:
+            best_json = self.checkpoint_dir / "best.json"
+            tmp = best_json.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps({"step": step, "val_loss": float(loss),
+                                       "checkpoint": checkpoint_path.name}, indent=2))
+            os.replace(tmp, best_json)
 
         # Prune old checkpoints if max_checkpoints is set
         if self.config.max_checkpoints > 0:

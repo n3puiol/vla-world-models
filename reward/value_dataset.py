@@ -120,11 +120,50 @@ def write_table(rows: Sequence[ValueRow], path: str | Path) -> None:
     df.to_parquet(path)
 
 
+HARNESS_SPLITS = ("train", "val", "test")
+
+
+def from_harness_table(df, table_dir: str | Path | None = None):
+    """Map a branching-harness candidates table onto the ValueRow columns.
+
+    scripts/branching_validation.py stores the latents of every anchor in one
+    .npz (`latent_file`, relative to the table) and gives each candidate its
+    position in it (`latent_index`): current_latent [N, C], real_latents
+    [n_cand, h, N, C] and, unless generated with --no_dreams, dream_latents
+    [n_cand, D, h, N, C]. Tables already in the ValueRow layout pass through.
+    """
+    if "current_latent" in df.columns or not {"latent_file", "latent_index"} <= set(df.columns):
+        return df
+    df = df.copy()
+    files = df["latent_file"].astype(str)
+    idx = df["latent_index"].astype(int).astype(str)
+    df["current_latent"] = files + ":current_latent"
+    df["real_latents"] = files + ":real_latents#" + idx
+    root = Path(table_dir) if table_dir is not None else Path(".")
+    has_dreams = {f: "dream_latents" in np.load(root / f).files for f in files.unique()}
+    df["dream_latents"] = [f"{f}:dream_latents#{i}" if has_dreams[f] else None for f, i in zip(files, idx, strict=True)]
+    if "task" in df.columns:
+        df["task"] = [t if isinstance(t, str) and t else None for t in df["task"]]
+    return df
+
+
+def table_split(df) -> np.ndarray | None:
+    """The table's own split labels when every row has one (harness tables), else None."""
+    if "split" not in df.columns:
+        return None
+    s = df["split"].to_numpy()
+    if not all(isinstance(x, str) and x in HARNESS_SPLITS for x in s):
+        return None
+    return s
+
+
 def normalize_table(df, table_dir: str | Path | None = None):
     """Check the columns, add missing optional ones, and record the table dir.
 
+    Harness tables are mapped onto the ValueRow columns first (from_harness_table).
     Path latents are made absolute against `table_dir`.
     """
+    df = from_harness_table(df, table_dir)
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
     if missing:
         raise ValueError(f"value table lacks columns {missing}")
@@ -154,6 +193,9 @@ def load_tables(paths: Sequence[str | Path], latent_root: str | Path | None = No
     for p in paths:
         p = Path(p)
         frames.append(normalize_table(pd.read_parquet(p), latent_root or p.parent))
+    if any("split" in f.columns for f in frames) and not all("split" in f.columns for f in frames):
+        # a table without its own split would be split by seed, the others by their labels
+        frames = [f.drop(columns="split", errors="ignore") for f in frames]
     if not frames:
         raise ValueError("no value tables given")
     return pd.concat(frames, ignore_index=True)
@@ -397,6 +439,34 @@ def split_by_seed(
         "test": set(perm[n_train + n_val:].tolist()),
     }
     return {k: np.flatnonzero(np.isin(seeds, list(v))) for k, v in parts.items()}
+
+
+def split_from_labels(labels: Sequence[str]) -> dict[str, np.ndarray]:
+    """Row indices of train / val / test from per-row split labels."""
+    labels = np.asarray(labels)
+    return {k: np.flatnonzero(labels == k) for k in HARNESS_SPLITS}
+
+
+def harness_frame_indices(tables: Sequence[str | Path]) -> list[int] | None:
+    """The reward_frame_indices recorded in meta.json next to harness tables.
+
+    None when no table has a meta.json. Raises if the tables disagree.
+    """
+    import json
+
+    found = {}
+    for t in tables:
+        meta = Path(t).parent / "meta.json"
+        if meta.exists():
+            rfi = json.loads(meta.read_text()).get("reward_frame_indices")
+            if rfi is not None:
+                found[str(t)] = [int(i) for i in rfi]
+    if not found:
+        return None
+    first = next(iter(found.values()))
+    if any(v != first for v in found.values()):
+        raise ValueError(f"tables were generated with different reward_frame_indices: {found}")
+    return first
 
 
 def split_counts(n: int, fractions: Sequence[float]) -> tuple[int, int, int]:

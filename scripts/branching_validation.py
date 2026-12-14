@@ -719,6 +719,8 @@ def generate(cfg: HarnessConfig, brancher: Brancher, policy: BatchPolicy, wm: Wo
             "provenance": provenance or {},
         }
         (out_dir / "meta.json").write_text(json.dumps(meta, indent=2, default=str))
+        # the value-head trainer's provenance sidecar (reward/train_value_head.py)
+        (out_dir / "provenance.json").write_text(json.dumps(meta["provenance"], indent=2, default=str))
         log(f"[anchors] {len(anchors)} anchors: {meta['anchors_per_phase']} {meta['anchors_per_split']}")
 
     if stage == "rollouts":

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Shared setup for the A100 pipeline (sourced by every job in slurm/a100/).
 # Every variable below can be overridden from the environment, e.g.
-#   CKPT=checkpoints/other.pt sbatch slurm/a100/03_harness_eval_baseline.sh
+#   WEIGHTS=raw sbatch slurm/a100/03_harness_eval_baseline.sh
 # Cluster-specific SBATCH options (partition, account, GPU syntax) are best
 # set once with sbatch's own input variables, e.g.
 #   export SBATCH_PARTITION=gpu SBATCH_ACCOUNT=myproject
@@ -25,29 +25,44 @@ export HF_HUB_DISABLE_TELEMETRY=1
 # (pi0.5 ~7.5 GB, Robometer-4B ~9 GB, datasets).
 export HF_HOME="${HF_HOME:-$PWD/.hf_cache}"
 
-# Experiment inputs (PushT, 384/32 world model, as in slurm/closed_loop_eval.sh)
-CKPT="${CKPT:-checkpoints/predictor_pusht_384_32_2026-06-11/checkpoint_50000.pt}"
-# raw = the weights the existing reward calibration (EMB) was computed with.
-# Keep raw everywhere unless you recalibrate with --weights auto.
-WEIGHTS="${WEIGHTS:-raw}"
-EMB="${EMB:-embeddings/pusht_env_384_32}"
-HARNESS="${HARNESS:-eval_output/branching/pusht_384_32}"
-HEADS="${HEADS:-outputs/value_head/pusht_384_32}"
-CLOSED="${CLOSED:-eval_output/closed_loop/value_head_384_32}"
-
 # SMOKE=1: a tiny end-to-end run (minutes, not hours) into separate *_smoke
 # directories, to catch cluster problems (driver, EGL, quotas, paths) before
 # the full submission. Its numbers mean nothing.
+SFX=""
 if [[ "${SMOKE:-0}" == 1 ]]; then
-    HARNESS="${HARNESS}_smoke"; HEADS="${HEADS}_smoke"; CLOSED="${CLOSED}_smoke"
+    SFX="_smoke"
     export NUM_EPISODES="${NUM_EPISODES:-6}" NUM_ANCHORS="${NUM_ANCHORS:-6}" PROBES="${PROBES:-1}"
     export CL_EPISODES="${CL_EPISODES:-3}"
     export HEAD_OVERRIDES="${HEAD_OVERRIDES:-ensemble.size=2}"
+    export CALIB_ARGS="${CALIB_ARGS:---episodes 6 --holdout 2 --goal_threshold 0.2}"
     echo "[a100] SMOKE run: $NUM_EPISODES episodes, $NUM_ANCHORS anchors, $CL_EPISODES closed-loop episodes"
 fi
+
+# World model: the PushT v2 model (configs/pusht_v2.yaml at the 384/8 size),
+# trained by 00b_train_world_model.sh. CKPT defaults to the checkpoint with the
+# best validation loss (best.json, written by scripts/train.py).
+WM_EXP="${WM_EXP:-predictor_pusht_v2_384}${SFX}"
+WM_DIR="${WM_DIR:-checkpoints/$WM_EXP}"
+if [[ -z "${CKPT:-}" ]]; then
+    if [[ -f "$WM_DIR/best.json" ]]; then
+        CKPT="$WM_DIR/$(sed -n 's/.*"checkpoint": *"\([^"]*\)".*/\1/p' "$WM_DIR/best.json")"
+    else
+        CKPT="$WM_DIR/checkpoint_latest.pt"
+    fi
+fi
+# EMA weights by default. Every stage (calibration, harness, value head,
+# closed loop) must use the same weights: a value head or a calibration
+# refuses to load against other weights.
+WEIGHTS="${WEIGHTS:-ema}"
+TAG="${TAG:-pusht_v2_384}${SFX}"
+EMB="${EMB:-embeddings/${TAG}}"                 # GlobalLatentReward calibration (02c)
+HARNESS="${HARNESS:-eval_output/branching/${TAG}}"
+HEADS="${HEADS:-outputs/value_head/${TAG}}"
+CLOSED="${CLOSED:-eval_output/closed_loop/value_head_${TAG}}"
 
 case "$WEIGHTS" in raw) USE_EMA=false ;; ema) USE_EMA=true ;; *) USE_EMA=null ;; esac
 
 mkdir -p slurm/outputs
 echo "[a100] $(hostname) job=${SLURM_JOB_ID:-local} task=${SLURM_ARRAY_TASK_ID:-} git=$(git rev-parse --short HEAD)"
+echo "[a100] CKPT=$CKPT WEIGHTS=$WEIGHTS"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>/dev/null || true

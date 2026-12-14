@@ -49,6 +49,8 @@ from reward.value_dataset import (
     load_tables,
     normalize_table,
     split_by_seed,
+    split_from_labels,
+    table_split,
 )
 from reward.value_head import (
     LatentValueHead,
@@ -337,7 +339,8 @@ def _resolve_world_model(cfg, tables: list[str]) -> tuple[dict[str, Any], dict[s
             and hashed here)
         world_model.provenance_json / world_model.fingerprint: one explicit
             record that covers every table
-        <table dir>/provenance.json: one sidecar per table
+        <table dir>/provenance.json: one sidecar per table (or the "provenance"
+            entry of a branching-harness meta.json)
 
     Every record present must name the same world model (state-dict hash and
     EMA/raw weights), and the checkpoint, when given, must match each of them;
@@ -356,9 +359,14 @@ def _resolve_world_model(cfg, tables: list[str]) -> tuple[dict[str, Any], dict[s
     per_table, missing = [], []
     for t in tables:
         side = Path(t).parent / "provenance.json"
+        meta = Path(t).parent / "meta.json"
         if side.exists():
             rec = _load_json(side)
             per_table.append((f"table {t} ({side})", world_model_fingerprint(rec), rec))
+        elif meta.exists() and isinstance(_load_json(meta).get("provenance"), dict):
+            # branching-harness tables record their provenance in meta.json
+            rec = _load_json(meta)["provenance"]
+            per_table.append((f"table {t} ({meta})", world_model_fingerprint(rec), rec))
         else:
             missing.append(str(t))
     if missing and not shared:
@@ -421,9 +429,21 @@ def train(cfg, df=None) -> dict[str, Any]:
     text_embedder = make_text_embedder(text_spec, device=device)
 
     d = cfg.data
-    splits = split_by_seed(df["seed"].to_numpy(), tuple(d.split_fractions), int(d.split_seed))
+    split_source = d.get("split_source", "auto")
+    labels = table_split(df) if split_source in ("auto", "table") else None
+    if split_source == "table" and labels is None:
+        raise SystemExit("data.split_source=table but the tables have no complete split column")
+    if labels is not None:
+        # harness tables carry their own seed split: reuse it, so the harness's
+        # test anchors never reach training
+        splits = split_from_labels(labels)
+        log.info("[value_head] splits from the tables' split column")
+    else:
+        splits = split_by_seed(df["seed"].to_numpy(), tuple(d.split_fractions), int(d.split_seed))
+    frame_indices = resolve_frame_indices(d.frame_indices, tables)
+    log.info("[value_head] scored dream frames %s (+ last: %s)", frame_indices, bool(d.include_last))
     common = {
-        "frame_indices": None if d.frame_indices is None else list(d.frame_indices),
+        "frame_indices": frame_indices,
         "include_last": bool(d.include_last),
         "value_target": d.value_target,
         "rank_target": d.rank_target,
@@ -504,6 +524,25 @@ def train(cfg, df=None) -> dict[str, Any]:
         json.dump(metrics, f, indent=2, default=float)
     log.info("[value_head] saved %s", ckpt)
     return {"checkpoint": str(ckpt), "metrics": metrics, "reward": reward}
+
+
+def resolve_frame_indices(spec, tables) -> list[int] | None:
+    """data.frame_indices: "auto" reads the harness meta.json next to the tables
+    (the closed loop's reward_frame_indices for that world model); an explicit
+    list must agree with it when it is known."""
+    from reward.value_dataset import harness_frame_indices
+
+    recorded = harness_frame_indices(tables) if tables else None
+    if spec == "auto":
+        if recorded is None:
+            raise SystemExit("data.frame_indices=auto needs meta.json next to the tables (a harness run); "
+                             "set data.frame_indices explicitly")
+        return recorded
+    explicit = None if spec is None else [int(i) for i in spec]
+    if recorded is not None and explicit != recorded:
+        raise SystemExit(f"data.frame_indices={explicit} but the harness scored {recorded} "
+                         "(its meta.json); use data.frame_indices=auto")
+    return explicit
 
 
 def main() -> None:
