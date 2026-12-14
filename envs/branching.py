@@ -347,15 +347,26 @@ class SimBrancher:
         _state(env) -> np.ndarray (physical state, for determinism checks)
         _dense(env) -> float
     and may override _restore(env, snapshot) (default: reset + replay of the
-    prefix + state check; LIBERO would restore the saved sim state instead).
+    prefix + state check; LIBERO restores the saved sim state instead).
+
+    Optional hooks (defaults keep the PushT behaviour):
+        env_key(seed) -> hashable: which env pool a seed's episode runs in
+            (LIBERO: the task, since one env holds one task's scene). Pools
+            are filled with _new_env_for(key).
+        _capture(env) -> dict: extra restorable state stored in
+            Snapshot.extra by snapshot() and by rollout()'s branch.
+        _task(seed) -> str | None: the instruction of a seed's episode.
+        _close_env(env): release an env evicted from the pool
+            (max_pooled_envs caps the number of envs kept across keys).
     """
 
     history_len: int = 16
     action_dim: int = 2
 
-    def __init__(self, history_len: int = 16):
+    def __init__(self, history_len: int = 16, max_pooled_envs: int | None = None):
         self.history_len = history_len
-        self._pool: list[Any] = []
+        self.max_pooled_envs = max_pooled_envs
+        self._pools: dict[Any, list[Any]] = {}
 
     # --- primitives -------------------------------------------------------
 
@@ -389,17 +400,74 @@ class SimBrancher:
             self._step(env, a, render=False)
         self._check_state(env, snap.state)
 
-    def _envs(self, n: int) -> list[Any]:
-        while len(self._pool) < n:
-            self._pool.append(self._new_env())
-        return self._pool[:n]
+    # --- optional hooks ---------------------------------------------------
+
+    def env_key(self, seed: int) -> Any:
+        return None
+
+    def _new_env_for(self, key: Any):
+        return self._new_env()
+
+    def _capture(self, env) -> dict[str, Any]:
+        return {}
+
+    def _task(self, seed: int) -> str | None:
+        return None
+
+    def _close_env(self, env) -> None:
+        close = getattr(env, "close", None)
+        if callable(close):
+            close()
+
+    # --- env pools --------------------------------------------------------
+
+    def _fill(self, n: int, key: Any) -> list[Any]:
+        pool = self._pools.pop(key, [])
+        self._pools[key] = pool  # most recently used key last
+        while len(pool) < n:
+            pool.append(self._new_env_for(key))
+        return pool[:n]
+
+    def _envs(self, n: int, key: Any = None) -> list[Any]:
+        envs = self._fill(n, key)
+        self._evict(keep={key})
+        return envs
+
+    def _envs_for(self, seeds: Sequence[int]) -> list[Any]:
+        """One env per seed, from each seed's own pool (distinct envs per row)."""
+        keys = [self.env_key(int(s)) for s in seeds]
+        need: dict[Any, int] = {}
+        for k in keys:
+            need[k] = need.get(k, 0) + 1
+        pools = {k: self._fill(n, k) for k, n in need.items()}
+        self._evict(keep=set(need))
+        used: dict[Any, int] = {}
+        out = []
+        for k in keys:
+            out.append(pools[k][used.get(k, 0)])
+            used[k] = used.get(k, 0) + 1
+        return out
+
+    def _evict(self, keep: set) -> None:
+        """Close envs of the least recently used keys beyond max_pooled_envs."""
+        if self.max_pooled_envs is None:
+            return
+        for k in list(self._pools):
+            if sum(len(p) for p in self._pools.values()) <= self.max_pooled_envs:
+                return
+            if k in keep:
+                continue
+            for env in self._pools.pop(k):
+                self._close_env(env)
 
     # --- Brancher ---------------------------------------------------------
 
     def snapshot(self, seed: int, prefix, live_state: np.ndarray | None = None,
                  task: str | None = None) -> Snapshot:
         prefix = _as_actions(prefix, self.action_dim)
-        env = self._envs(1)[0]
+        env = self._envs_for([seed])[0]
+        if task is None:
+            task = self._task(seed)
         obs = self._reset(env, seed)
         hist = [obs]
         dense, success = self._dense(env), False
@@ -417,11 +485,12 @@ class SimBrancher:
         state = self._state(env)
         self._check_state(env, live_state)
         return Snapshot(seed=int(seed), prefix=prefix, state=state, obs_history=hist,
-                        dense=float(dense), done=success, success=success, task=task)
+                        dense=float(dense), done=success, success=success, task=task,
+                        extra=self._capture(env))
 
     def rollout(self, snapshot: Snapshot, actions: np.ndarray, branch_after: int | None = None) -> Rollout:
         actions = np.asarray(actions, dtype=np.float64)
-        env = self._envs(1)[0]
+        env = self._envs_for([snapshot.seed])[0]
         self._restore(env, snapshot)
         hist = list(snapshot.obs_history)
         frames, dense = [], []
@@ -445,7 +514,7 @@ class SimBrancher:
                     state=self._state(env),
                     obs_history=hist[-self.history_len:],
                     dense=float(d), done=succ is not None, success=succ is not None,
-                    task=snapshot.task,
+                    task=snapshot.task, extra=self._capture(env),
                 )
         frame_shape = snapshot.obs["pixels"].shape
         return Rollout(
@@ -470,7 +539,7 @@ class SimBrancher:
         """
         b = len(snapshots)
         budgets = [int(max_steps)] * b if np.isscalar(max_steps) else [int(m) for m in max_steps]
-        envs = self._envs(b)
+        envs = self._envs_for([s.seed for s in snapshots])
         for env, s in zip(envs, snapshots, strict=True):
             self._restore(env, s)
 
