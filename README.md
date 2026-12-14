@@ -8,9 +8,11 @@ reward model scores those dreams so an action chunk can be refined before it is
 executed.
 
 The model is trained and evaluated across several manipulation domains:
-**PushT**, **Meta-World**, **LIBERO**, and **DROID**. Image conditioning uses
-DINO / VJEPA2 encoders, and future frames are generated with a diffusion
-transformer (DiT) over latents.
+**PushT**, **Meta-World**, **LIBERO**, and **DROID**. Frames are encoded into
+latents (SD-VAE, or a small trainable CNN autoencoder for PushT), optionally with
+V-JEPA 2 / DINOv3 video conditioning, and future latents are generated with a
+diffusion transformer (DiT). Every PushT model used in the closed loop uses the
+CNN encoder with `use_video_conditioning: false`.
 
 ### Predicted future frames vs. ground truth
 
@@ -64,6 +66,24 @@ git clone https://github.com/huggingface/lerobot.git lerobot
 `lerobot/` (and an optional `vjepa2/` encoder checkout) are git-ignored so they
 are never committed into this repo.
 
+`uv.lock` pins **lerobot 0.4.3**; check out that release so the closed loop's
+use of lerobot internals (`policy._queues`, `diffusion._prepare_global_conditioning`,
+`conditional_sample(..., generator=)`, the processor pipeline) matches:
+
+```bash
+git -C lerobot checkout v0.4.3
+```
+
+Every results, aggregate and calibration JSON records the lerobot version (and
+its commit when `./lerobot` is a git checkout) under `provenance`.
+
+Tests and lint (CPU only, no lerobot or model weights needed for the core tests):
+
+```bash
+uv run pytest
+uv run ruff check
+```
+
 ## Training
 
 Training is driven by Hydra. The default entrypoint is `scripts/train.py`:
@@ -88,6 +108,29 @@ uv run scripts/train.py --config-name=libero \
     training.resume=true \
     training.resume_checkpoint="path/to/checkpoint.pt"
 ```
+
+### PushT v2 (post-review training run)
+
+`configs/pusht_v2.yaml` (launcher `slurm/scripts/train/pusht_v2.sh`) turns on
+every fix from `review/REPO_REVIEW.md` that needs retraining:
+
+| Flag | v2 value | Legacy default | Review item |
+|------|----------|----------------|-------------|
+| `model.dim_aware_tokens` | `true` | `false` | 1.1: action/state tokens are no longer permutation invariant across dimensions |
+| `history_offsets` / `future_offsets` / `action_offsets` | `[-12..0]` / `[3..15]` / `[0..12]` | `[-15..-3]` / `[0..12]` / `[0..12]` | 1.6: the history ends at the current frame; each predicted frame follows its action |
+| `model.causal_action_conditioning` | `true` | `false` | 1.6: frame k is conditioned on actions 0..k only |
+| `norm_override` | `[0, 512]` box | per-dataset hub stats | 1.7: one normalization for every PushT dataset, stored in the checkpoint |
+| `training.val_fraction` | `0.05` | `0` | 2.8 / 1.10: episode-level held-out split, fixed-noise val loss, best checkpoint chosen on it |
+| `training.mask_padded_future` | `true` | `false` | 1.12: no loss on out-of-episode future frames |
+| `training.seed` | `0` | `0` (new) | 1.10: torch, numpy, random and the dataloader are seeded |
+| `training.keep_best_only` | `false` | legacy deleted the previous best | 1.10 |
+| `model.cnn_stats_mode` | `ema` | `freeze` | 1.13: CNN latent stats keep updating; their drift is logged |
+
+Old checkpoints carry their own saved config, and every new field defaults to the
+legacy behaviour, so they load and compute exactly as before. Resuming an old run
+with a flipped flag raises instead of silently changing the model. LIBERO,
+Meta-World and DROID configs turn on `dim_aware_tokens` for their next run (pass
+`model.dim_aware_tokens=false` to resume an old run).
 
 Ready-made SLURM launchers for each dataset live in
 [`slurm/scripts/train/`](slurm/scripts/train/) (e.g. `libero.sh`, `meta.sh`,
@@ -126,12 +169,56 @@ gracefully over the rollout horizon:
 
 ![PushT prediction metrics over the rollout horizon: latent-space MSE/cosine-sim/L1 and image-space MSE/PSNR/L1 across predicted timesteps.](assets/pusht_metrics_over_horizon.png)
 
+### Closed-loop planning and refinement (PushT)
+
+All world-model loaders share `models/checkpoint.py:load_predictor` (full saved
+config, strict key check, EMA weights when present). The reward anchors are only
+valid for the exact encoder weights they were computed with, so recalibrate for
+each checkpoint (and weight choice) before evaluating; `calibration.json` stores
+the checkpoint's state-dict hash and the evaluation refuses a mismatch.
+
 ```bash
-# Closed-loop planning-and-refinement (Algorithm 1) on PushT:
-# baseline vs refine vs best-of-N, on paired seeds
-python scripts/closed_loop_eval.py ...
-python scripts/analyze_closed_loop.py   # exact McNemar test on the results
+# 1. Reward anchors + calibration for the pinned checkpoint (written atomically)
+python scripts/recalibrate_reward_env.py \
+    --checkpoint checkpoints/<run>/checkpoint_<step>.pt \
+    --output_dir embeddings/<run>_step<step>
+
+# 2. Conditions on paired seeds (same seed_base for every condition)
+for c in baseline refine best_of_n null_refine resample policy_best_of_n oracle_best_of_n; do
+    python scripts/closed_loop_eval.py --condition $c \
+        --checkpoint checkpoints/<run>/checkpoint_<step>.pt \
+        --embeddings_dir embeddings/<run>_step<step> \
+        --seed_base 1000 --num_episodes 300 \
+        --output_dir eval_output/closed_loop/<run>/$c
+done
+# random_perturb: set --random_accept_prob to the refine run's accept_fraction
+# and --random_delta_file to the refine output dir (matched magnitudes)
+
+# 3. Paired analysis: one primary comparison, Holm on the rest
+python scripts/analyze_closed_loop.py eval_output/closed_loop/<run>/*/results.json \
+    --primary baseline refine --output_dir eval_output/closed_loop/<run>/analysis
 ```
+
+On the cluster, `CKPT_STEP=<step> bash slurm/submit_closed_loop_768.sh` submits
+the recalibration job and every condition with `--dependency=afterok`.
+
+Refinement defaults follow the review: only knots inside the executed window
+are optimized (`--optimize_window executed`), the dreamed frame at the end of the
+executed window is scored (`--reward_frame end_of_executed`), a normalized
+gradient step with best-iterate selection replaces Adam
+(`--optimizer sgd_normalized`), proposals are accepted on fresh noise draws
+(`--accept_noise_draws 4 --accept_se_mult 2`), and the trigger compares two
+dreamed frames (`--r_now_source dream0`). `--legacy_refinement` reproduces the
+pre-review loop, so older runs stay explainable. `--log_realized` replays the
+env to log realized versus predicted gains for accepted proposals.
+
+**Seed convention.** Tune every hyperparameter (theta, margins, cooldown,
+trust region, checkpoint) on seeds 5000-5199 (`--seed_base 5000
+--num_episodes 200`), freeze them, and run the final evaluation once on seeds
+1000-1299 (`--seed_base 1000`). Reward calibration uses seeds 9300+ and the
+gates use 9100+ and 9200+, all disjoint. Report the number of configurations
+tried. Gate 6 (`scripts/closed_loop_gates.py --gate baseline_rate`) checks the
+baseline success rate against the policy's model card with an exact binomial CI.
 
 ### Qualitative rollout videos
 
@@ -151,10 +238,12 @@ supported instead:
 
 ```bash
 module load Miniconda3/22.11.1-1
-conda create -n hallucinator python=3.11
-conda activate hallucinator
-pip install -e .
+conda create -n hal python=3.11
+conda activate hal
+pip install -e . pytest ruff
 ```
+
+The SLURM launchers activate the environment named `hal`.
 
 Then submit jobs from the SLURM launchers, e.g.:
 

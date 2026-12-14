@@ -39,6 +39,11 @@ configs/
 | `vjepa_repo` | `facebook/vjepa2-vitl-fpc64-256` | HuggingFace VJEPA2 model |
 | `max_action_dim` | 32 | Max action dim (for variable-dim datasets) |
 | `max_state_dim` | 32 | Max state dim (for variable-dim datasets) |
+| `encoder_type` | `vae` | `vae`, `cnn` (trainable autoencoder, used for PushT), `smolvla`, `xvla`, `pi05` |
+| `use_video_conditioning` | true | V-JEPA 2 / DINOv3 conditioning; PushT configs set false |
+| `dim_aware_tokens` | false | Dimension embedding before the tokenizer nonlinearity (review 1.1; on in v2 configs) |
+| `causal_action_conditioning` | false | Frame k conditioned on actions 0..k only (review 1.6; on in `pusht_v2`) |
+| `cnn_stats_mode` | `freeze` | CNN latent stats: `freeze` after 2000 updates, or `ema` for the whole run (review 1.13) |
 
 ### Model Presets
 
@@ -76,7 +81,7 @@ num_layers: 6
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `ema_decay` | null | EMA decay rate (disabled by default to save VRAM) |
+| `ema_decay` | null | EMA decay rate. Null in `training/default.yaml`; every PushT training config sets `0.999`. Evaluation loads EMA weights when a checkpoint has them (`models/checkpoint.py`) |
 
 ### Logging & Checkpoints
 
@@ -88,6 +93,15 @@ num_layers: 6
 | `checkpoint_dir` | `checkpoints` | Checkpoint save directory |
 | `wandb_enabled` | true | Enable WandB logging |
 | `log_sanity_check_images` | false | Log input images at step 0 |
+| `seed` | 0 | Seeds torch, numpy, random and the dataloader (null = unseeded) |
+| `val_fraction` | 0.0 | Held-out episode fraction per dataset; > 0 enables the fixed-noise validation loss used for best-checkpoint selection |
+| `split_seed` | 0 | Seed of the episode split (stored in the checkpoint as `data_split`) |
+| `val_batches` | 20 | Validation batches per evaluation |
+| `keep_best_only` | false | Delete the previous best checkpoint when a new best is saved |
+| `augment` | true | Random image augmentation (training only; evaluation never augments) |
+| `mask_padded_future` | false | Mask the flow loss on padded (out-of-episode) future frames |
+| `find_unused_parameters` | true | DDP flag; must stay true for multi-GPU runs (null action/state tokens are unused when both are given) |
+| `grad_checkpointing` | true | DiT activation checkpointing during training |
 
 ### Optimizer Settings
 
@@ -155,10 +169,15 @@ datasets:
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `horizon` | 30 | Total sequence length (history + future) |
-| `horizon_skip` | 5 | Frame skip factor |
+| `horizon` | 15 | Total sequence length (history + future) |
+| `horizon_skip` | 3 | Frame skip factor |
+| `history_offsets` | null | History frame offsets; null = `range(-horizon, 0, skip)` |
+| `future_offsets` | null | Predicted frame offsets; null = `range(0, horizon, skip)` |
+| `action_offsets` | null | Action offsets; null = `range(0, horizon, skip)` |
 
-The effective history and future lengths are `horizon / horizon_skip` each (e.g., 30/5 = 6 frames each).
+A top-level (or per-dataset) `norm_override: {action: {min, max}, state: {min, max}}` replaces the dataset's normalization bounds; the stats actually used are stored in each checkpoint (`norm_stats`).
+
+The effective history and future lengths are `horizon / horizon_skip` each (e.g., 15/3 = 5 frames each). With the legacy (null) offsets the history is t-15..t-3 and the first predicted frame is the current frame t; `configs/pusht_v2.yaml` uses history t-12..t and predicted frames t+3..t+15.
 
 ## Usage Examples
 

@@ -1,6 +1,7 @@
 import io
 import logging
 import os
+import random
 from pathlib import Path
 from typing import Dict, Optional
 import dataclasses
@@ -19,6 +20,8 @@ from tqdm import tqdm
 from models.predictor import Predictor
 from models import PredictorConfig
 from data import create_data_loader, DataLoaderConfig, LeRobotDataConfig
+from data.loader import split_episodes
+from data.utils import norm_stat_to_dict
 
 # Enable cuDNN benchmark for faster training with consistent input sizes
 torch.backends.cudnn.benchmark = True
@@ -133,6 +136,21 @@ class TrainingConfig:
     # Workers
     num_workers: int = 4
 
+    # Added after the review (review/REPO_REVIEW.md 1.10, 1.12, 2.8, 4).
+    # Defaults keep the legacy training loop unless stated otherwise.
+    seed: int | None = 0  # seeds torch, numpy, random and the dataloader (None = unseeded)
+    val_fraction: float = 0.0  # held-out episode fraction per dataset (0 = legacy, no split)
+    split_seed: int = 0
+    val_batches: int = 20  # fixed validation batches evaluated every save_interval
+    keep_best_only: bool = False  # True: delete the previous best checkpoint (legacy behaviour)
+    augment: bool = True  # random image augmentation for training batches
+    mask_padded_future: bool = False  # mask the flow loss on padded (out-of-episode) future frames
+    # DDP find_unused_parameters. Kept True: besides secondary views, the
+    # _null_action/_null_state parameters are unused in every step of a dataset
+    # that always has actions and state, which DDP rejects when this is False.
+    find_unused_parameters: bool = True
+    grad_checkpointing: bool = True  # DiT activation checkpointing (disable for small models)
+
 
 class EMA:
     """Exponential Moving Average for model parameters."""
@@ -170,8 +188,20 @@ class EMA:
 
 
 class Trainer:
-    def __init__(self, config: TrainingConfig, train_loader: DataLoader):
+    def __init__(
+        self,
+        config: TrainingConfig,
+        train_loader: DataLoader,
+        val_loader: DataLoader | None = None,
+        norm_stats: dict | None = None,
+        data_split: dict | None = None,
+    ):
         self.config = config
+        self.val_loader = val_loader
+        # Normalization stats and episode split used for this run, stored in
+        # every checkpoint so evaluation reads them from there (review 1.7, 2.8)
+        self.norm_stats = norm_stats
+        self.data_split = data_split
 
         # Determine Accelerate mixed_precision setting
         if config.use_amp:
@@ -185,8 +215,9 @@ class Trainer:
 
         # Create Accelerator
         # Use find_unused_parameters=True because the model has data-dependent branches
-        # (secondary-view conditioning may be present for some batches and absent for others)
-        ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
+        # (secondary-view conditioning may be present for some batches and absent for
+        # others, and the null action/state tokens are unused whenever both are given)
+        ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=config.find_unused_parameters)
         self.accelerator = Accelerator(
             mixed_precision=mixed_precision,
             gradient_accumulation_steps=config.gradient_accumulation_steps,
@@ -198,6 +229,7 @@ class Trainer:
 
         # Initialize model on CPU (Accelerate handles device placement)
         model = Predictor(config.model_config)
+        model._diffusion_transformer.grad_checkpointing = config.grad_checkpointing
 
         # Initialize optimizer
         trainable_params = model.get_trainable_parameters()
@@ -251,6 +283,8 @@ class Trainer:
         self.epoch = 0
         self.best_loss = float('inf')
         self.best_step = None
+        self._losses_since_save: list[float] = []
+        self._prev_cnn_stats = None
 
         # Setup checkpoint directory (only on main process)
         self.checkpoint_dir = Path(config.checkpoint_dir) / config.exp_name
@@ -290,6 +324,9 @@ class Trainer:
             'config': dataclasses.asdict(self.config),
             'best_loss': self.best_loss,
             'best_step': self.best_step,
+            'norm_stats': self.norm_stats,
+            'data_split': self.data_split,
+            'selection_metric': 'val_loss' if self.val_loader is not None else 'train_loss',
         }
 
         if self.scheduler is not None:
@@ -305,8 +342,9 @@ class Trainer:
         # Check if this is the best checkpoint
         is_best = loss is not None and loss < self.best_loss
         if is_best:
-            # Delete previous best checkpoint if it exists
-            if self.best_step is not None:
+            # Delete the previous best only when asked to (keep_best_only); it may
+            # be referenced by an experiment
+            if self.best_step is not None and self.config.keep_best_only:
                 old_best_path = self.checkpoint_dir / f"checkpoint_{self.best_step}.pt"
                 if old_best_path.exists():
                     old_best_path.unlink()
@@ -360,6 +398,20 @@ class Trainer:
                        (useful for fine-tuning on a different dataset).
         """
         checkpoint = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
+
+        # The post-review flags change what the network computes without
+        # changing its state-dict keys; refuse to silently flip them on resume
+        saved_mc = (checkpoint.get('config') or {}).get('model_config') or {}
+        cur_mc = dataclasses.asdict(self.config.model_config)
+        legacy_defaults = dataclasses.asdict(PredictorConfig())
+        for key in ('dim_aware_tokens', 'causal_action_conditioning', 'history_offsets',
+                    'future_offsets', 'action_offsets'):
+            saved = saved_mc.get(key, legacy_defaults[key])
+            if saved != cur_mc[key] and not reset_step:
+                raise RuntimeError(
+                    f"Resuming {checkpoint_path} with {key}={cur_mc[key]!r}, but it was trained "
+                    f"with {key}={saved!r}. Override the config to match, or start a new run."
+                )
 
         # Clean state dict keys (handle torch.compile _orig_mod. prefix for backward compat)
         state_dict = checkpoint['model_state_dict']
@@ -428,6 +480,7 @@ class Trainer:
             action_mask: torch.Tensor = None,
             state_mask: torch.Tensor = None,
             secondary_images: Dict[str, torch.Tensor] | None = None,
+            future_is_pad: torch.Tensor | None = None,
     ) -> Dict[str, float]:
         """Single training step. Accelerate handles AMP and gradient sync."""
         self.model.train()
@@ -440,10 +493,13 @@ class Trainer:
 
         # Forward pass (Accelerate handles autocast)
         # Call via __call__ / forward() so DDP can intercept for gradient sync
+        extra = {}
+        if self.config.mask_padded_future and future_is_pad is not None:
+            extra["future_is_pad"] = future_is_pad
         loss_dict = self.model(
             observation, actions, state=state,
             action_mask=action_mask, state_mask=state_mask,
-            secondary_images=secondary_images,
+            secondary_images=secondary_images, **extra,
         )
 
         loss = loss_dict["loss"]
@@ -561,6 +617,60 @@ class Trainer:
 
         unwrapped.train()
 
+    @torch.no_grad()
+    def validate(self) -> float | None:
+        """Validation flow loss on the first `val_batches` held-out batches with
+        fixed noise and fixed flow-matching timesteps, so the number is
+        comparable across checkpoints (review 1.10)."""
+        if self.val_loader is None:
+            return None
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        was_training = unwrapped.training
+        unwrapped.eval()
+        t_min, t_max = Predictor._TIMESTEP_MIN, Predictor._TIMESTEP_MAX
+        total, count = 0.0, 0
+        for i, batch in enumerate(self.val_loader):
+            if i >= self.config.val_batches:
+                break
+            observation = {k: v.to(self.device) for k, v in batch["observation"].items()}
+            b = next(iter(observation.values())).shape[0]
+
+            def _dev(key, batch=batch):
+                return batch[key].to(self.device) if batch.get(key) is not None else None
+
+            gen = torch.Generator(device=self.device)
+            gen.manual_seed(10_000 + i)
+            timestep = torch.linspace(t_min, t_max, b, device=self.device)
+            with self.accelerator.autocast():
+                out = unwrapped(
+                    observation, _dev("actions"), state=_dev("state"),
+                    action_mask=_dev("action_mask"), state_mask=_dev("state_mask"),
+                    secondary_images=None if batch.get("secondary_images") is None else {
+                        k: v.to(self.device) for k, v in batch["secondary_images"].items()},
+                    future_is_pad=_dev("future_is_pad") if self.config.mask_padded_future else None,
+                    noise_generator=gen, timestep=timestep,
+                )
+            total += out.get("flow_loss", out["loss"]).float().item()
+            count += 1
+        unwrapped.train(was_training)
+        val = total / max(count, 1)
+        val = self.accelerator.reduce(torch.tensor(val, device=self.device), reduction="mean").item()
+        return val
+
+    def _cnn_stats_metrics(self) -> dict[str, float]:
+        """Norms of the CNN latent stats and their drift since the last log (review 1.13)."""
+        enc = self.accelerator.unwrap_model(self.model)._image_encoder
+        if not hasattr(enc, "latent_mean"):
+            return {}
+        mean, std = enc.latent_mean.detach().float(), enc.latent_std.detach().float()
+        out = {"cnn_latent_mean_norm": mean.norm().item(), "cnn_latent_std_mean": std.mean().item()}
+        if self._prev_cnn_stats is not None:
+            pm, ps = self._prev_cnn_stats
+            out["cnn_latent_mean_drift"] = (mean - pm).norm().item()
+            out["cnn_latent_std_drift"] = (std - ps).norm().item()
+        self._prev_cnn_stats = (mean.clone(), std.clone())
+        return out
+
     def train(self):
         """Main training loop."""
         if self.is_main:
@@ -647,6 +757,7 @@ class Trainer:
                 secondary_images = None
                 if batch.get("secondary_images") is not None:
                     secondary_images = {k: v.to(self.device, non_blocking=True) for k, v in batch["secondary_images"].items()}
+                future_is_pad = batch["future_is_pad"].to(self.device, non_blocking=True) if batch.get("future_is_pad") is not None else None
 
                 # Accelerate accumulation context handles grad sync and loss scaling
                 with self.accelerator.accumulate(self.model):
@@ -654,7 +765,9 @@ class Trainer:
                         observation, actions=actions, state=state,
                         action_mask=action_mask, state_mask=state_mask,
                         secondary_images=secondary_images,
+                        future_is_pad=future_is_pad,
                     )
+                self._losses_since_save.append(metrics['loss'])
 
                 # Accumulate metrics
                 for k, v in metrics.items():
@@ -672,16 +785,30 @@ class Trainer:
                         log_str = ", ".join(f"{k}={v:.4f}" for k, v in avg_metrics.items())
                         mem_gb = _job_memory_gb()
                         pbar.write(f"Step {self.step}: {log_str}, mem={mem_gb:.1f}GB")
+                        cnn_stats = self._cnn_stats_metrics()
 
                         if self.config.wandb_enabled:
-                            wandb.log({**avg_metrics, "mem_gb": mem_gb}, step=self.step)
+                            wandb.log({**avg_metrics, **cnn_stats, "mem_gb": mem_gb}, step=self.step)
 
                         accumulated_metrics = {}
 
                     # Checkpointing
                     if self.step % self.config.save_interval == 0 and self.step > 0:
-                        avg_loss = sum(accumulated_metrics.get('loss', [metrics['loss']])) / max(len(accumulated_metrics.get('loss', [1])), 1)
-                        self.save_checkpoint(self.step, loss=avg_loss)
+                        # Selection metric: fixed-noise validation loss when a
+                        # held-out split exists; otherwise the mean training loss
+                        # since the previous save (the legacy code used the last
+                        # mini-batch only, review 1.10)
+                        val_loss = self.validate()
+                        if val_loss is not None:
+                            sel_loss = val_loss
+                            if self.is_main:
+                                pbar.write(f"Step {self.step}: val_loss={val_loss:.4f}")
+                                if self.config.wandb_enabled:
+                                    wandb.log({"val_loss": val_loss}, step=self.step)
+                        else:
+                            sel_loss = sum(self._losses_since_save) / max(len(self._losses_since_save), 1)
+                        self._losses_since_save = []
+                        self.save_checkpoint(self.step, loss=sel_loss)
 
                     # Log predicted future images (main process only, decodable encoders only)
                     if (
@@ -721,6 +848,26 @@ def main(cfg: DictConfig) -> None:
 
     horizon = cfg.horizon
     horizon_skip = cfg.horizon_skip
+
+    seed = cfg.training.get('seed', 0)
+    if seed is not None:
+        from accelerate.utils import set_seed
+
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        set_seed(seed)
+
+    # Frame/action offsets (None = legacy layout derived from horizon/horizon_skip)
+    def _offs(key):
+        v = cfg.get(key, None)
+        return list(v) if v is not None else None
+
+    offsets = {
+        "history": _offs("history_offsets"),
+        "future": _offs("future_offsets"),
+        "action": _offs("action_offsets"),
+    }
 
     # Create data configurations from hydra config (supports multiple datasets)
     data_configs = []
@@ -773,6 +920,12 @@ def main(cfg: DictConfig) -> None:
         video_encoder_type=cfg.model.get("video_encoder_type", "vjepa2"),
         dino_repo=cfg.model.get("dino_repo", "facebook/dinov3-vits16-pretrain-lvd1689m"),
         use_video_conditioning=cfg.model.get("use_video_conditioning", True),
+        dim_aware_tokens=cfg.model.get("dim_aware_tokens", False),
+        causal_action_conditioning=cfg.model.get("causal_action_conditioning", False),
+        history_offsets=offsets["history"],
+        future_offsets=offsets["future"],
+        action_offsets=offsets["action"],
+        cnn_stats_mode=cfg.model.get("cnn_stats_mode", "freeze"),
     )
 
     # Create training config from hydra config
@@ -808,6 +961,15 @@ def main(cfg: DictConfig) -> None:
         gradient_accumulation_steps=cfg.training.get('gradient_accumulation_steps', 1),
         use_compile=cfg.training.get('use_compile', True),
         max_checkpoints=cfg.training.get('max_checkpoints', 3),
+        seed=seed,
+        val_fraction=cfg.training.get('val_fraction', 0.0),
+        split_seed=cfg.training.get('split_seed', 0),
+        val_batches=cfg.training.get('val_batches', 20),
+        keep_best_only=cfg.training.get('keep_best_only', False),
+        augment=cfg.training.get('augment', True),
+        mask_padded_future=cfg.training.get('mask_padded_future', False),
+        find_unused_parameters=cfg.training.get('find_unused_parameters', True),
+        grad_checkpointing=cfg.training.get('grad_checkpointing', True),
     )
 
     # DataLoader configuration
@@ -821,12 +983,74 @@ def main(cfg: DictConfig) -> None:
         prefetch_factor=cfg.training.get('prefetch_factor', 4),
     )
 
+    # Normalization overrides (review 1.7): a global `norm_override` applies to
+    # every dataset; a per-dataset `norm_override` wins
+    global_override = cfg.get('norm_override', None)
+    norm_overrides = {}
+    for ds_cfg in cfg.datasets:
+        ov = ds_cfg.get('norm_override', None) or global_override
+        if ov is not None:
+            norm_overrides[ds_cfg.repo_id] = OmegaConf.to_container(ov, resolve=True)
+
+    # Episode-level train/val split (review 2.8)
+    data_split = None
+    train_episodes = None
+    if config.val_fraction > 0:
+        from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
+
+        data_split, train_episodes = {}, {}
+        for dc in data_configs:
+            total = LeRobotDatasetMetadata(dc.repo_id).total_episodes
+            train_eps, val_eps = split_episodes(total, config.val_fraction, config.split_seed)
+            data_split[dc.repo_id] = {"train": train_eps, "val": val_eps,
+                                      "val_fraction": config.val_fraction, "seed": config.split_seed}
+            train_episodes[dc.repo_id] = train_eps
+            logging.info(f"{dc.repo_id}: {len(train_eps)} train / {len(val_eps)} val episodes")
+
     # Create data loader (supports multiple datasets via ConcatDataset)
-    train_loader = create_data_loader(data_configs, loader_config, horizon, horizon_skip)
+    train_loader = create_data_loader(
+        data_configs, loader_config, horizon, horizon_skip,
+        offsets=offsets, augment=config.augment, episodes=train_episodes,
+        norm_overrides=norm_overrides, seed=seed,
+    )
     logging.info(f"Created streaming data loader from {len(data_configs)} dataset(s)")
 
+    val_loader = None
+    if data_split is not None:
+        val_loader_config = dataclasses.replace(loader_config, shuffle=False, drop_last=False,
+                                                persistent_workers=False)
+        val_loader = create_data_loader(
+            data_configs, val_loader_config, horizon, horizon_skip,
+            offsets=offsets, augment=False,
+            episodes={k: v["val"] for k, v in data_split.items()},
+            norm_overrides=norm_overrides, seed=seed,
+        )
+
+    # Normalization stats actually used, per dataset (stored in checkpoints)
+    per_dataset = {}
+    for dc, ds in zip(data_configs, train_loader.dataset.datasets, strict=True):
+        ns = ds.norm_stats
+        per_dataset[dc.repo_id] = {
+            "action": norm_stat_to_dict(ns.actions) if ns else None,
+            "state": norm_stat_to_dict(ns.state) if ns else None,
+            "override": norm_overrides.get(dc.repo_id),
+        }
+    first = next(iter(per_dataset.values()))
+    shared = all(v["action"] == first["action"] and v["state"] == first["state"]
+                 for v in per_dataset.values())
+    norm_stats = {
+        "per_dataset": per_dataset,
+        # Top-level stats only when every dataset maps actions/state identically
+        "action": first["action"] if shared else None,
+        "state": first["state"] if shared else None,
+    }
+    if not shared:
+        logging.warning("Datasets use different action/state normalization; set norm_override "
+                        "to share one (review 1.7)")
+
     # Create trainer (Accelerate is initialized inside)
-    trainer = Trainer(config, train_loader)
+    trainer = Trainer(config, train_loader, val_loader=val_loader,
+                      norm_stats=norm_stats, data_split=data_split)
 
     effective_batch_size = config.batch_size * config.gradient_accumulation_steps * trainer.accelerator.num_processes
     logging.info(f"Effective batch size: {effective_batch_size} "

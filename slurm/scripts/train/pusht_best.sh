@@ -21,7 +21,9 @@ export TQDM_DISABLE=1
 # CNN encoder, synthetic-10k + real lerobot/pusht). 200k steps, resumable.
 #
 # exp_name is pinned (date-free) so chained resume jobs share one checkpoint dir
-# and one wandb run. checkpoint_dir is /scratch/checkpoints/s5649552/hallucinator.
+# and one wandb run. Checkpoints go to training.checkpoint_dir (see
+# configs/training/default.yaml); the old top-level checkpoint_dir key was never
+# read and has been removed.
 EXP=predictor_pusht_768_best
 CKPT_DIR=/scratch/s5649552/HALlucinator/checkpoints/${EXP}
 

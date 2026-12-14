@@ -18,9 +18,14 @@ from torch.utils.checkpoint import checkpoint
 # =============================================================================
 
 
+def _per_token(p: torch.Tensor) -> torch.Tensor:
+    """Broadcast a modulation parameter over tokens: [B, D] -> [B, 1, D]; [B, T, D] stays."""
+    return p if p.dim() == 3 else p[:, None, :]
+
+
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Apply AdaLN modulation: scale * x + shift"""
-    return x * (1.0 + scale[:, None, :]) + shift[:, None, :]
+    """Apply AdaLN modulation: scale * x + shift (per sequence or per token)"""
+    return x * (1.0 + _per_token(scale)) + _per_token(shift)
 
 
 def get_2d_sincos_pos_embed(
@@ -256,12 +261,14 @@ class DiTBlock(nn.Module):
         dropout: float = 0.0,
         use_action_bias: bool = True,
         use_video_conditioning: bool = True,
+        causal_action_conditioning: bool = False,
     ):
         super().__init__()
         self.hidden_size = hidden_size
         self.num_heads = num_heads
         self.use_action_bias = use_action_bias
         self.use_video_conditioning = use_video_conditioning
+        self.causal_action_conditioning = causal_action_conditioning
 
         # Layer norms
         self.norm_context = nn.LayerNorm(hidden_size, eps=1e-6)
@@ -316,7 +323,15 @@ class DiTBlock(nn.Module):
         else:
             cond = t_embedding.repeat_interleave(c, dim=0)
             actions_seq = actions[:, None, :, :].expand(b, c, t, n).reshape(b * c, t, n)
-            cond = cond + actions_seq.mean(dim=1)
+            if self.causal_action_conditioning:
+                # Per-frame conditioning: frame k sees the running mean of
+                # actions 0..k only ([B*C, T, N]); with the shifted layout
+                # (actions at 0..12, frames at 3..15) action k precedes frame k
+                counts = torch.arange(1, t + 1, device=actions.device, dtype=actions_seq.dtype)
+                cond = cond[:, None, :] + actions_seq.cumsum(dim=1) / counts[None, :, None]
+            else:
+                # Legacy: every frame sees the mean over all actions (non-causal)
+                cond = cond + actions_seq.mean(dim=1)
         return cond, actions_seq
 
     def _compute_action_attention_bias(
@@ -424,10 +439,10 @@ class DiTBlock(nn.Module):
         s_attn, sc_attn, g_attn, s_mlp, sc_mlp, g_mlp = self.mod_attn(cond)
         x_normed = modulate(self.norm_attn(x), s_attn, sc_attn)
         y_attn = self.self_attn(x_normed, attn_bias=attn_bias, is_causal=is_causal)
-        x = x + (1.0 + g_attn[:, None, :]) * y_attn
+        x = x + (1.0 + _per_token(g_attn)) * y_attn
 
         # 8. MLP with AdaLN modulation
-        x = x + (1.0 + g_mlp[:, None, :]) * self.mlp(modulate(self.norm_mlp(x), s_mlp, sc_mlp))
+        x = x + (1.0 + _per_token(g_mlp)) * self.mlp(modulate(self.norm_mlp(x), s_mlp, sc_mlp))
 
         # 9. Restore shape
         x = self._restore_shape(x, shape_info)
@@ -470,12 +485,16 @@ class DiffusionTransformer(nn.Module):
         history_fusion_layers: int = 2,
         num_secondary_views: int = 0,
         use_video_conditioning: bool = True,
+        causal_action_conditioning: bool = False,
     ):
         super().__init__()
         self.hidden_size = hidden_size
         self.n_layers = n_layers
         self.num_secondary_views = num_secondary_views
         self.use_video_conditioning = use_video_conditioning
+        # Activation checkpointing while training (runtime switch, not saved);
+        # turning it off trades memory for speed at small batch sizes
+        self.grad_checkpointing = True
 
         # Timestep embedding
         self.time_encoder = TimestepEmbedder(hidden_size)
@@ -509,6 +528,7 @@ class DiffusionTransformer(nn.Module):
                     dropout=dropout,
                     use_action_bias=use_action_bias,
                     use_video_conditioning=use_video_conditioning,
+                    causal_action_conditioning=causal_action_conditioning,
                 )
                 for _ in range(n_layers)
             ]
@@ -519,6 +539,9 @@ class DiffusionTransformer(nn.Module):
         self.final_linear = nn.Linear(hidden_size, image_channels)
         nn.init.zeros_(self.final_linear.weight)
         nn.init.zeros_(self.final_linear.bias)
+
+    def _ckpt(self) -> bool:
+        return self.training and getattr(self, "grad_checkpointing", True)
 
     def encode_context(
         self,
@@ -557,7 +580,7 @@ class DiffusionTransformer(nn.Module):
         if not has_secondary:
             x = primary_flat
             for blk in self.context_fusion:
-                x = checkpoint(blk, x, use_reentrant=False) if self.training else blk(x)
+                x = checkpoint(blk, x, use_reentrant=False) if self._ckpt() else blk(x)
             return x  # [B, T_hist*N, hidden_size]
 
         # Tag primary tokens with view index 0
@@ -579,7 +602,7 @@ class DiffusionTransformer(nn.Module):
         # Concatenate all views then run joint cross-view fusion
         x = torch.cat(all_seqs, dim=1)  # [B, T_hist*N + sum(T_sec_i*N), hidden_size]
         for blk in self.context_fusion:
-            x = checkpoint(blk, x, use_reentrant=False) if self.training else blk(x)
+            x = checkpoint(blk, x, use_reentrant=False) if self._ckpt() else blk(x)
         return x
 
     def encode_vjepa_context(self, video_history: torch.Tensor | None) -> torch.Tensor | None:
@@ -599,7 +622,7 @@ class DiffusionTransformer(nn.Module):
         vjepa_flat = vjepa_flat + vjepa_pos
 
         for fusion_block in self.vjepa_context_fusion:
-            if self.training:
+            if self._ckpt():
                 vjepa_flat = checkpoint(fusion_block, vjepa_flat, use_reentrant=False)
             else:
                 vjepa_flat = fusion_block(vjepa_flat)
@@ -661,7 +684,7 @@ class DiffusionTransformer(nn.Module):
         for i, block in enumerate(self.blocks):
             block_type = "spatial" if i % 2 == 0 else "temporal"
 
-            if self.training:
+            if self._ckpt():
                 x = checkpoint(
                     self._block_forward,
                     block,

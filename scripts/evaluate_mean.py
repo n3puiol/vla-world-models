@@ -28,9 +28,10 @@ import torch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from data.loader import LeRobotTransformed, create_lerobot_dataset
+from data.loader import LeRobotTransformed, create_lerobot_dataset, eval_dataset_kwargs
 from data.utils import LeRobotDataConfig, Observation
 from models import Predictor
+from models.provenance import provenance  # noqa: E402
 
 from scripts.evaluate import (
     _image_metrics,
@@ -70,6 +71,8 @@ def parse_args():
                         choices=["vae", "cnn", "smolvla", "xvla", "pi05"])
     parser.add_argument("--video_encoder_type", default="vjepa2",
                         choices=["vjepa2", "dinov3"])
+    parser.add_argument("--split", choices=["val", "all"], default="val",
+                        help="val: sample from the checkpoint's held-out episodes (when recorded)")
     parser.add_argument("--no_ema", action="store_true",
                         help="Use raw weights even if the checkpoint contains EMA weights")
     parser.add_argument("--video_backend", default=None,
@@ -77,7 +80,7 @@ def parse_args():
     return parser.parse_args()
 
 
-def build_dataset(args) -> LeRobotTransformed:
+def build_dataset(args, model: Predictor | None = None) -> LeRobotTransformed:
     data_config = LeRobotDataConfig(
         repo_id=args.repo_id,
         sequence_keys=[args.action_key, args.image_key],
@@ -86,11 +89,12 @@ def build_dataset(args) -> LeRobotTransformed:
         state_key=args.state_key,
         task_key=args.task_key,
     )
+    kwargs = eval_dataset_kwargs(model, args.repo_id, args.split) if model is not None else {"augment": False}
     return cast(
         LeRobotTransformed,
         create_lerobot_dataset(
             data_config, args.horizon, args.horizon_skip,
-            video_backend=args.video_backend,
+            video_backend=args.video_backend, **kwargs,
         ),
     )
 
@@ -178,7 +182,7 @@ def main():
     rng = random.Random(args.seed)
 
     model = load_model(args, device)
-    dataset = build_dataset(args)
+    dataset = build_dataset(args, model)
     N = len(dataset)
     if args.num_samples > N:
         print(f"[!] num_samples={args.num_samples} > dataset size {N}; clamping.")
@@ -249,6 +253,7 @@ def main():
             },
             "latent_metrics": lat_agg,
             "image_metrics": img_agg,
+            "provenance": provenance(model=model, args=args),
         }
         out_path = Path(args.output_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -56,9 +56,11 @@ from tqdm import tqdm
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from data.loader import create_lerobot_dataset
+from data.loader import create_lerobot_dataset, eval_dataset_kwargs
 from data.utils import LeRobotDataConfig, Observation
-from models import Predictor, PredictorConfig
+from models import Predictor
+from models.checkpoint import load_predictor
+from models.provenance import provenance  # noqa: E402
 from reward.goal_embedding import (
     compute_regularized_reward,
     encode_frame,
@@ -88,56 +90,19 @@ except ImportError:
 
 def load_model(checkpoint_path: str, device: torch.device,
                cli_args=None) -> Predictor:
+    """Shared loader (models/checkpoint.py).
+
+    The config is rebuilt from every saved field (the old hand-picked subset
+    dropped use_video_conditioning and image_channels, review 1.8) and the
+    key check is strict. EMA weights are used when present unless --no_ema.
+    """
     print(f"[model] Loading {checkpoint_path}")
-    ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
-
-    def _get(d, key, fallback):
-        return d.get(key, fallback) if d else fallback
-
-    if "config" in ckpt:
-        mc = ckpt["config"].get("model_config", {})
-    else:
-        mc = {}
-
-    def a(key, default):
-        """Prefer checkpoint config, then CLI arg, then hardcoded default."""
-        val = mc.get(key)
-        if val is not None:
-            return val
-        if cli_args is not None and hasattr(cli_args, key):
-            return getattr(cli_args, key)
-        return default
-
-    config = PredictorConfig(
-        hidden_size=a("hidden_size", 1024),
-        num_heads=a("num_heads", 16),
-        num_layers=a("num_layers", 24),
-        horizon=a("horizon", 15),
-        horizon_skip=a("horizon_skip", 3),
-        num_denoise_steps=a("num_denoise_steps", 12),
-        vae_repo=a("vae_repo", "stabilityai/sd-vae-ft-mse"),
-        vjepa_repo=a("vjepa_repo", "facebook/vjepa2-vitl-fpc64-256"),
-        encoder_type=a("encoder_type", "vae"),
-        video_encoder_type=a("video_encoder_type", "vjepa2"),
-        max_action_dim=a("max_action_dim", 32),
-        max_state_dim=a("max_state_dim", 32),
-    )
-
-    model = Predictor(config).to(device)
-    model.eval()
-
-    state_dict = ckpt["model_state_dict"]
-    cleaned = {
-        (k[len("_orig_mod."):] if k.startswith("_orig_mod.") else k): v
-        for k, v in state_dict.items()
-    }
-    missing, unexpected = model.load_state_dict(cleaned, strict=False)
-    if unexpected:
-        raise RuntimeError(f"Unexpected keys in checkpoint: {unexpected}")
-    if missing:
-        print(f"    {len(missing)} keys not in checkpoint (pretrained init).")
+    use_ema = False if (cli_args is not None and getattr(cli_args, "no_ema", False)) else None
+    model = load_predictor(checkpoint_path, device, use_ema=use_ema)
+    config = model.config
     print(f"    encoder={config.encoder_type}  video={config.video_encoder_type}  "
-          f"h={config.hidden_size}  layers={config.num_layers}")
+          f"h={config.hidden_size}  layers={config.num_layers}  "
+          f"weights={model.checkpoint_info['weights']}")
     return model
 
 
@@ -146,7 +111,8 @@ def load_model(checkpoint_path: str, device: torch.device,
 # ---------------------------------------------------------------------------
 
 def build_dataset(repo_id: str, image_key: str, action_key: str,
-                  state_key: str, task_key: str, horizon: int, horizon_skip: int):
+                  state_key: str, task_key: str, horizon: int, horizon_skip: int,
+                  model: Predictor | None = None, split: str = "val"):
     data_config = LeRobotDataConfig(
         repo_id=repo_id,
         sequence_keys=[action_key, image_key],
@@ -155,7 +121,8 @@ def build_dataset(repo_id: str, image_key: str, action_key: str,
         state_key=state_key,
         task_key=task_key,
     )
-    return create_lerobot_dataset(data_config, horizon, horizon_skip), data_config
+    kwargs = eval_dataset_kwargs(model, repo_id, split) if model is not None else {"augment": False}
+    return create_lerobot_dataset(data_config, horizon, horizon_skip, **kwargs), data_config
 
 
 def obs_to_batch(obs: Observation, device: torch.device) -> dict:
@@ -173,7 +140,12 @@ def obs_to_batch(obs: Observation, device: torch.device) -> dict:
 
 
 def eval_indices(dataset_len: int, split_start: float, num_samples: int) -> list[int]:
-    """Return evenly-spaced indices from the held-out tail of the dataset."""
+    """Return evenly-spaced indices from the tail of the dataset starting at split_start.
+
+    With a recorded held-out split the dataset already contains only val
+    episodes and split_start is 0. Without one (older checkpoints) the tail
+    was trained on, so it is not a held-out set (review 2.8).
+    """
     start = int(dataset_len * split_start)
     pool = list(range(start, dataset_len))
     if num_samples >= len(pool):
@@ -791,8 +763,14 @@ def parse_args():
     # Eval settings
     p.add_argument("--num_eval_samples", type=int, default=100,
                    help="Number of samples from the held-out split to evaluate")
+    p.add_argument("--split", choices=["val", "tail"], default="val",
+                   help="val: the checkpoint's held-out episodes (falls back to tail when the "
+                        "checkpoint has no recorded split); tail: legacy --split_start tail")
     p.add_argument("--split_start", type=float, default=0.8,
-                   help="Fraction of dataset at which held-out split starts (default: last 20%%)")
+                   help="tail split: fraction of the dataset where the tail starts. Note: older "
+                        "checkpoints trained on 100%% of the data, so the tail is not held out")
+    p.add_argument("--no_ema", action="store_true",
+                   help="Use raw weights even if the checkpoint contains EMA weights")
     p.add_argument("--num_rollouts", type=int, default=5,
                    help="Stochastic rollouts per sample (for mean ± std and best-of-N)")
     p.add_argument("--denoise_steps", type=int, default=20)
@@ -829,13 +807,20 @@ def main():
 
     # ---- Dataset ----
     print(f"[data] Building dataset: {args.repo_id}")
+    has_split = bool((model.checkpoint_info.get("data_split") or {}).get(args.repo_id))
+    use_val = args.split == "val" and has_split
+    if args.split == "val" and not has_split:
+        print("[data] WARNING: checkpoint has no held-out split; using the --split_start tail, "
+              "which was part of the training data")
     dataset, data_config = build_dataset(
         args.repo_id, args.image_key, args.action_key,
-        args.state_key, args.task_key, args.horizon, args.horizon_skip,
+        args.state_key, args.task_key, model.config.horizon, model.config.horizon_skip,
+        model=model, split="val" if use_val else "all",
     )
     print(f"       {len(dataset)} samples total")
 
-    eval_idxs = eval_indices(len(dataset), args.split_start, args.num_eval_samples)
+    split_start = 0.0 if use_val else args.split_start
+    eval_idxs = eval_indices(len(dataset), split_start, args.num_eval_samples)
     ablation_idxs = eval_idxs[:args.ablation_num_samples]
     print(f"       Eval split: {len(eval_idxs)} samples (indices {eval_idxs[0]}–{eval_idxs[-1]})")
 
@@ -939,8 +924,10 @@ def main():
             "num_eval_samples": len(eval_idxs),
             "num_rollouts":     args.num_rollouts,
             "denoise_steps":    args.denoise_steps,
-            "split_start":      args.split_start,
+            "split":            "val_episodes" if use_val else f"tail_from_{args.split_start}",
+            "split_start":      split_start,
         },
+        "provenance":     provenance(model=model, args=args),
         "metrics":        agg_metrics,
         "fvd":            fvd_score,
         "goal_reward":    goal_reward_data,

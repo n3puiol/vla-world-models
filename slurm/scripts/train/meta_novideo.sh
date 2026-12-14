@@ -21,7 +21,7 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # Ablation of train_meta.sh: identical recipe (VAE encoder, batch 16/GPU x 2,
 # lr 1e-4, 100k steps) but with VJEPA2 video conditioning DISABLED. Tests whether
 # the video branch is the reason the video-conditioned MW checkpoint ignores
-# action content (see scripts/test_action_conditioning.py). With video off the
+# action content (see scripts/diag_action_conditioning.py). With video off the
 # only forward-looking signal is the action token. `description=_novideo` keeps
 # the checkpoint dir / wandb run separate from the baseline.
 accelerate launch --num_processes=2 --mixed_precision=bf16 scripts/train.py --config-name=metaworld \

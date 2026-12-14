@@ -15,13 +15,22 @@ on env rollouts the estimated reward comes out anti-correlated with coverage
 Frames come from baseline-policy rollouts (seeds disjoint from eval/pilot).
 Held-out episodes report the honest Pearson r.
 
+Every file is written atomically (temporary file + os.replace) and
+calibration.json is written last, so its presence means the directory is
+complete. calibration.json also stores provenance (checkpoint path, step,
+weights, state-dict SHA-256, git commit) so the anchors can be tied to the
+exact encoder weights they were computed with. Run it as its own job before
+the evaluation jobs (see slurm/closed_loop_eval_768.sh).
+
 Usage:
     python scripts/recalibrate_reward_env.py --episodes 50 --output_dir embeddings/pusht_env
 """
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -29,10 +38,31 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from models.provenance import provenance  # noqa: E402
 from reward.latent_reward import LatentReward  # noqa: E402
-from scripts.closed_loop_gates import make_env, rollout_policy_frames  # noqa: E402
-from scripts.closed_loop_eval import load_policy, load_predictor  # noqa: E402
+from scripts.closed_loop_eval import load_policy, load_predictor, make_env  # noqa: E402
+from scripts.closed_loop_gates import DEFAULT_CHECKPOINT, rollout_policy_frames  # noqa: E402
 from scripts.refinement import FrameBuffer  # noqa: E402
+
+
+def _atomic_write_bytes(path: Path, write_fn) -> None:
+    """Write via a temporary file in the same directory, then os.replace."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    os.close(fd)
+    try:
+        write_fn(tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def atomic_torch_save(obj, path: Path) -> None:
+    _atomic_write_bytes(path, lambda tmp: torch.save(obj, tmp))
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, lambda tmp: Path(tmp).write_text(text))
 
 
 def main():
@@ -43,14 +73,18 @@ def main():
     parser.add_argument("--goal_threshold", type=float, default=0.9)
     parser.add_argument("--frame_skip", type=int, default=3)
     parser.add_argument("--alpha", type=float, default=0.5)
-    parser.add_argument("--checkpoint", type=str,
-                        default="checkpoints/predictor_pusht_1024_48_2026-04-20/checkpoint_46000.pt")
+    parser.add_argument("--checkpoint", type=str, default=DEFAULT_CHECKPOINT)
+    parser.add_argument("--weights", choices=["auto", "ema", "raw"], default="auto",
+                        help="world-model weights; must match the closed-loop run that uses "
+                             "these anchors")
     parser.add_argument("--policy_id", type=str, default="lerobot/diffusion_pusht")
-    parser.add_argument("--output_dir", type=str, default="embeddings/pusht_env")
+    parser.add_argument("--output_dir", type=str, default="embeddings/pusht_env_384_32")
+    parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
-    device = torch.device("cuda")
-    predictor = load_predictor(args.checkpoint, device)
+    device = torch.device(args.device)
+    use_ema = {"auto": None, "ema": True, "raw": False}[args.weights]
+    predictor = load_predictor(args.checkpoint, device, use_ema=use_ema)
     encoder = predictor._image_encoder
     policy, pre, post = load_policy(args.policy_id, device)
     env = make_env()
@@ -93,15 +127,17 @@ def main():
 
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    torch.save(goal_emb, out / "goal_embedding.pt")
-    torch.save(baseline_emb, out / "baseline_embedding.pt")
 
-    # Raw rewards with the new anchors (write a stub calibration first so
-    # LatentReward can load; then refit and overwrite)
-    (out / "calibration.json").write_text(json.dumps(
-        {"est_min": 0.0, "est_max": 1.0, "gt_min": 0.0, "gt_max": 1.0,
-         "a": 1.0, "b": 0.0, "alpha": args.alpha}))
-    reward = LatentReward(out, device)
+    # Raw rewards with the new anchors. LatentReward needs a calibration file to
+    # load; an identity stub lives only in a private scratch directory, never in
+    # the output directory that evaluation jobs read.
+    with tempfile.TemporaryDirectory(prefix="recalib_") as scratch:
+        scratch = Path(scratch)
+        torch.save(goal_emb, scratch / "goal_embedding.pt")
+        torch.save(baseline_emb, scratch / "baseline_embedding.pt")
+        (scratch / "calibration.json").write_text(json.dumps(
+            {"est_min": 0.0, "est_max": 1.0, "a": 1.0, "b": 0.0, "alpha": args.alpha}))
+        reward = LatentReward(scratch, device)
 
     def raw_rewards(eps):
         r = [reward.raw(e["embeddings"].unsqueeze(1).to(device)).cpu().numpy() for e in eps]
@@ -114,12 +150,6 @@ def main():
     r_norm = (all_raw - est_min) / (est_max - est_min)
     a, b = np.polyfit(r_norm, all_cov, 1)
 
-    calib = {"est_min": est_min, "est_max": est_max,
-             "gt_min": float(all_cov.min()), "gt_max": float(all_cov.max()),
-             "a": float(a), "b": float(b), "alpha": args.alpha}
-    (out / "calibration.json").write_text(json.dumps(calib, indent=2))
-    print("calibration:", json.dumps(calib, indent=2))
-
     # Honest evaluation on held-out episodes
     ho_raw = np.concatenate(raw_rewards(holdout_eps))
     ho_cov = np.concatenate([e["coverage"] for e in holdout_eps])
@@ -127,6 +157,17 @@ def main():
     pearson = float(np.corrcoef(ho_cal, ho_cov)[0, 1])
     mae = float(np.abs(ho_cal - ho_cov).mean())
     fit_pearson = float(np.corrcoef(a * r_norm + b, all_cov)[0, 1])
+
+    calib = {"est_min": est_min, "est_max": est_max,
+             "gt_min": float(all_cov.min()), "gt_max": float(all_cov.max()),
+             "a": float(a), "b": float(b), "alpha": args.alpha,
+             "holdout_pearson": pearson, "holdout_mae": mae, "fit_pearson": fit_pearson}
+    # Anchors first, calibration.json last: its presence marks a complete directory
+    atomic_torch_save(goal_emb, out / "goal_embedding.pt")
+    atomic_torch_save(baseline_emb, out / "baseline_embedding.pt")
+    calib["provenance"] = provenance(model=predictor, args=args, embeddings_dir=out)
+    atomic_write_text(out / "calibration.json", json.dumps(calib, indent=2))
+    print("calibration:", json.dumps({k: v for k, v in calib.items() if k != "provenance"}, indent=2))
     print(f"fit split:     Pearson r = {fit_pearson:.3f} (n={len(all_cov)})")
     print(f"holdout split: Pearson r = {pearson:.3f}  MAE = {mae:.3f} (n={len(ho_cov)})")
     print(f"GATE {'PASSED' if pearson > 0.7 else 'FAILED'} (threshold 0.7)")

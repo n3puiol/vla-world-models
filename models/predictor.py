@@ -73,10 +73,12 @@ class Predictor(nn.Module):
         self._action_tokenizer = ScalarTokenizer(
             hidden_size=config.hidden_size,
             max_dim=config.max_action_dim,
+            dim_aware=config.dim_aware_tokens,
         )
         self._state_tokenizer = ScalarTokenizer(
             hidden_size=config.hidden_size,
             max_dim=config.max_state_dim,
+            dim_aware=config.dim_aware_tokens,
         )
 
         # Learned null tokens for missing modalities (zero-init = no-op at start)
@@ -92,6 +94,7 @@ class Predictor(nn.Module):
             n_layers=config.num_layers,
             num_secondary_views=len(config.secondary_image_keys),
             use_video_conditioning=config.use_video_conditioning,
+            causal_action_conditioning=config.causal_action_conditioning,
         )
 
     def _embed_actions(
@@ -193,6 +196,9 @@ class Predictor(nn.Module):
         action_mask: torch.Tensor = None,
         state_mask: torch.Tensor = None,
         secondary_images: Dict[str, torch.Tensor] | None = None,
+        future_is_pad: torch.Tensor | None = None,
+        noise_generator: torch.Generator | None = None,
+        timestep: torch.Tensor | None = None,
     ) -> Dict[str, torch.Tensor]:
         """
         Compute training loss for VAE latent prediction.
@@ -206,6 +212,11 @@ class Predictor(nn.Module):
             action_mask: Bool mask [B, T, action_dim], True=real
             state_mask: Bool mask [B, state_dim], True=real
             secondary_images: Optional dict of secondary camera views {key: [B, T_hist, H, W, C]}
+            future_is_pad: Optional bool [B, h], True = padded future frame; the
+                flow loss is averaged over real frames only (review 1.12)
+            noise_generator: Optional generator for the flow-matching noise
+                (fixed-noise validation loss)
+            timestep: Optional fixed flow-matching timesteps [B]
 
         Returns:
             Dict with 'loss' value
@@ -248,9 +259,16 @@ class Predictor(nn.Module):
             state_features = self._null_state.expand(b, 1, -1)
 
         # Flow matching training
-        image_noise = torch.randn_like(image_future)
+        if noise_generator is None:
+            image_noise = torch.randn_like(image_future)
+        else:
+            image_noise = torch.randn(
+                image_future.shape, generator=noise_generator,
+                device=image_future.device, dtype=image_future.dtype,
+            )
         t_min, t_max = self._TIMESTEP_MIN, self._TIMESTEP_MAX
-        timestep = torch.rand(b, device=image_future.device) * (t_max - t_min) + t_min
+        if timestep is None:
+            timestep = torch.rand(b, device=image_future.device) * (t_max - t_min) + t_min
 
         t_expanded = timestep[:, None, None, None]
         x_t_image = (1 - t_expanded) * image_noise + t_expanded * image_future
@@ -267,7 +285,12 @@ class Predictor(nn.Module):
             secondary_image_histories=secondary_features,
         )
 
-        flow_loss = F.mse_loss(v_image_pred, target_velocity_image)
+        if future_is_pad is None:
+            flow_loss = F.mse_loss(v_image_pred, target_velocity_image)
+        else:
+            per_frame = (v_image_pred.float() - target_velocity_image.float()).pow(2).mean(dim=(2, 3))
+            real = (~future_is_pad.bool()).to(per_frame.dtype)  # [B, h]
+            flow_loss = (per_frame * real).sum() / real.sum().clamp(min=1.0)
         if recon_loss is not None:
             return {
                 "loss": flow_loss + self._recon_loss_weight * recon_loss,

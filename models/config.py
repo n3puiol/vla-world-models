@@ -42,6 +42,70 @@ class PredictorConfig:
     max_token_len: int = 100
     horizon_skip: int = 3
 
+    # Flags added after the repository review (review/REPO_REVIEW.md). Every
+    # default reproduces the legacy behaviour so that checkpoints whose saved
+    # config lacks these keys load and compute exactly as before. The v2
+    # training configs (configs/pusht_v2.yaml) turn them on.
+
+    # 1.1: dimension embedding enters before the nonlinearity, MLP(x_i * w + E_i),
+    # so action/state tokens are no longer permutation invariant across dims
+    dim_aware_tokens: bool = False
+    # 1.6: frame k is conditioned on actions 0..k only (causal running mean)
+    # instead of the mean over the whole action sequence
+    causal_action_conditioning: bool = False
+    # 1.6: frame/action offsets in env steps. None = legacy layout derived from
+    # horizon/horizon_skip: history range(-horizon, 0, skip), future and
+    # actions range(0, horizon, skip). New layout: history (-12, ..., 0),
+    # future (3, ..., 15), actions (0, ..., 12).
+    history_offsets: list | None = None
+    future_offsets: list | None = None
+    action_offsets: list | None = None
+    # 1.13: CNN latent stats: "freeze" (legacy, frozen after 2000 updates) or
+    # "ema" (keep updating with the running EMA for the whole run)
+    cnn_stats_mode: str = "freeze"
+
     # Device configuration
     device: str = "cpu"  # Device placement handled by Accelerate (or caller)
     dtype: torch.dtype = torch.float32
+
+
+def _num_frames(config: PredictorConfig) -> int:
+    return config.horizon // config.horizon_skip
+
+
+def history_offsets(config: PredictorConfig) -> list[int]:
+    """Env-step offsets of the history frames (relative to the decision time t)."""
+    if config.history_offsets is not None:
+        offs = [int(o) for o in config.history_offsets]
+    else:
+        offs = list(range(-config.horizon, 0, config.horizon_skip))
+    _check_len("history_offsets", offs, config)
+    return offs
+
+
+def future_offsets(config: PredictorConfig) -> list[int]:
+    """Env-step offsets of the predicted frames."""
+    if config.future_offsets is not None:
+        offs = [int(o) for o in config.future_offsets]
+    else:
+        offs = list(range(0, config.horizon, config.horizon_skip))
+    _check_len("future_offsets", offs, config)
+    return offs
+
+
+def action_offsets(config: PredictorConfig) -> list[int]:
+    """Env-step offsets of the conditioning actions (the refinement knots)."""
+    if config.action_offsets is not None:
+        offs = [int(o) for o in config.action_offsets]
+    else:
+        offs = list(range(0, config.horizon, config.horizon_skip))
+    _check_len("action_offsets", offs, config)
+    return offs
+
+
+def _check_len(name: str, offs: list[int], config: PredictorConfig) -> None:
+    h = _num_frames(config)
+    if len(offs) != h:
+        raise ValueError(f"{name} has {len(offs)} entries; expected horizon // horizon_skip = {h}")
+    if offs != sorted(offs):
+        raise ValueError(f"{name} must be increasing: {offs}")

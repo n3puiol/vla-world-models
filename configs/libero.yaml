@@ -34,6 +34,13 @@ datasets:
     
 
 # Horizon settings
+# Next training run (review 1.1): dimension identity enters the action/state
+# tokenizer before its nonlinearity. Existing checkpoints keep their own saved
+# config; resuming one of them with this flag raises (scripts/train.py), so pass
+# model.dim_aware_tokens=false to continue an old run.
+model:
+  dim_aware_tokens: true
+
 horizon: 15
 horizon_skip: 3
 disable_secondary_images: true

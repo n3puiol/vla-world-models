@@ -33,9 +33,10 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from data.loader import LeRobotTransformed, create_lerobot_dataset
+from data.loader import LeRobotTransformed, create_lerobot_dataset, eval_dataset_kwargs
 from data.utils import LeRobotDataConfig, Observation
 from models import Predictor, PredictorConfig
+from models.checkpoint import load_predictor
 
 
 # ---------------------------------------------------------------------------
@@ -362,6 +363,8 @@ def parse_args():
                         choices=["vae", "cnn", "smolvla", "xvla", "pi05"])
     parser.add_argument("--video_encoder_type", default="vjepa2",
                         choices=["vjepa2", "dinov3"])
+    parser.add_argument("--split", choices=["val", "all"], default="val",
+                        help="val: sample from the checkpoint's held-out episodes (when recorded)")
     parser.add_argument("--no_ema", action="store_true",
                         help="Use raw weights even if the checkpoint contains EMA weights")
     parser.add_argument("--video_backend", default=None,
@@ -370,76 +373,36 @@ def parse_args():
 
 
 def load_model(args, device: torch.device) -> Predictor:
+    """Shared loader (models/checkpoint.py): full saved config, strict keys, EMA
+    unless --no_ema. CLI architecture args are only used for checkpoints that
+    have no saved model_config."""
     print(f"[*] Loading model from {args.checkpoint}")
-    checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
-
-    # Reconstruct config from checkpoint if available
-    if "config" in checkpoint:
-        saved = checkpoint["config"]
-        model_cfg_dict = saved.get("model_config", {})
-        config = PredictorConfig(
-            hidden_size=model_cfg_dict.get("hidden_size", args.hidden_size),
-            num_heads=model_cfg_dict.get("num_heads", args.num_heads),
-            num_layers=model_cfg_dict.get("num_layers", args.num_layers),
-            horizon=model_cfg_dict.get("horizon", args.horizon),
-            horizon_skip=model_cfg_dict.get("horizon_skip", args.horizon_skip),
-            num_denoise_steps=model_cfg_dict.get("num_denoise_steps", 12),
-            vae_repo=model_cfg_dict.get("vae_repo", args.vae_repo),
-            vjepa_repo=model_cfg_dict.get("vjepa_repo", args.vjepa_repo),
-            encoder_type=model_cfg_dict.get("encoder_type", args.encoder_type),
-            video_encoder_type=model_cfg_dict.get("video_encoder_type", args.video_encoder_type),
-            max_action_dim=model_cfg_dict.get("max_action_dim", 32),
-            max_state_dim=model_cfg_dict.get("max_state_dim", 32),
-            image_channels=model_cfg_dict.get("image_channels", 4),
-            cnn_base_channels=model_cfg_dict.get("cnn_base_channels", 32),
-            use_video_conditioning=model_cfg_dict.get("use_video_conditioning", True),
-        )
-        print(f"    Reconstructed PredictorConfig from checkpoint metadata.")
-    else:
-        config = PredictorConfig(
-            hidden_size=args.hidden_size,
-            num_heads=args.num_heads,
-            num_layers=args.num_layers,
-            horizon=args.horizon,
-            horizon_skip=args.horizon_skip,
-            vae_repo=args.vae_repo,
-            vjepa_repo=args.vjepa_repo,
-            encoder_type=args.encoder_type,
-            video_encoder_type=args.video_encoder_type,
-        )
-        print("    No config in checkpoint; using CLI defaults.")
-
-    model = Predictor(config).to(device)
-    model.eval()
-
-    state_dict = checkpoint["model_state_dict"]
-    # Strip _orig_mod. prefix from torch.compile checkpoints
-    cleaned = {}
-    for k, v in state_dict.items():
-        cleaned[k[len("_orig_mod."):] if k.startswith("_orig_mod.") else k] = v
-
-    # Prefer EMA weights when available (better sample quality)
-    if "ema_shadow" in checkpoint and not args.no_ema:
-        ema = {
-            (k[len("_orig_mod."):] if k.startswith("_orig_mod.") else k): v
-            for k, v in checkpoint["ema_shadow"].items()
-        }
-        cleaned.update(ema)
-        print(f"    Applied EMA weights ({len(ema)} tensors).")
-
-    missing, unexpected = model.load_state_dict(cleaned, strict=False)
-    if unexpected:
-        raise RuntimeError(f"Unexpected keys in checkpoint: {unexpected}")
-    if missing:
-        print(f"    {len(missing)} keys not in checkpoint (using pretrained init).")
-
-    print(f"    Model loaded. Encoder: {config.encoder_type}, "
+    fallback = PredictorConfig(
+        hidden_size=args.hidden_size,
+        num_heads=args.num_heads,
+        num_layers=args.num_layers,
+        horizon=args.horizon,
+        horizon_skip=args.horizon_skip,
+        vae_repo=args.vae_repo,
+        vjepa_repo=args.vjepa_repo,
+        encoder_type=args.encoder_type,
+        video_encoder_type=args.video_encoder_type,
+    )
+    model = load_predictor(
+        args.checkpoint, device, use_ema=False if args.no_ema else None, fallback_config=fallback
+    )
+    config = model.config
+    print(f"    Model loaded ({model.checkpoint_info['weights']} weights). Encoder: {config.encoder_type}, "
           f"video encoder: {config.video_encoder_type}")
     return model
 
 
-def load_sample(args, device: torch.device):
-    """Return a single batch dict with batch_size=1."""
+def load_sample(args, device: torch.device, model: Predictor | None = None):
+    """Return a single batch dict with batch_size=1.
+
+    With a model, offsets, normalization and the held-out split come from the
+    checkpoint and augmentation is off. --episode_idx indexes the full dataset.
+    """
     data_config = LeRobotDataConfig(
         repo_id=args.repo_id,
         sequence_keys=[args.action_key, args.image_key],
@@ -448,11 +411,15 @@ def load_sample(args, device: torch.device):
         state_key=args.state_key,
         task_key=args.task_key,
     )
+    kwargs = {"augment": False}
+    if model is not None:
+        split = "all" if args.episode_idx is not None else args.split
+        kwargs = eval_dataset_kwargs(model, args.repo_id, split=split)
     dataset = cast(
         LeRobotTransformed,
         create_lerobot_dataset(
             data_config, args.horizon, args.horizon_skip,
-            video_backend=args.video_backend,
+            video_backend=args.video_backend, **kwargs,
         ),
     )
 
@@ -553,7 +520,7 @@ def main():
     model = load_model(args, device)
 
     # ---- Load sample ----
-    batch = load_sample(args, device)
+    batch = load_sample(args, device, model)
 
     # ---- Run evaluation ----
     results = run_evaluation(model, batch, args)

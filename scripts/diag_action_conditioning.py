@@ -28,7 +28,7 @@ Two questions, two measurements:
 A qualitative decoded panel (GT vs correct vs random) is saved for sample 0.
 
 Usage:
-    python scripts/test_action_conditioning.py \
+    python scripts/diag_action_conditioning.py \
         --checkpoint checkpoints/predictor_metaworld_finetune_1024_16_2026-06-16/checkpoint_latest.pt \
         --num_samples 6 --denoise_steps 8 --output_dir eval_output/action_cond
 """

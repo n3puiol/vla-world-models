@@ -21,65 +21,28 @@ import numpy as np
 import torch
 from tqdm import trange
 
-from models import PredictorConfig
+from models.checkpoint import load_predictor as _load_predictor
 from models.predictor import Predictor
 
 
-def load_predictor(checkpoint_path: str, device: str = "cuda") -> Predictor:
+def load_predictor(checkpoint_path: str, device: str = "cuda", use_ema: bool | None = None) -> Predictor:
     """
-    Load the Predictor model from a checkpoint.
+    Load the Predictor model from a checkpoint via the shared loader
+    (models/checkpoint.py): full saved config, strict keys, EMA if present.
 
     Args:
         checkpoint_path: Path to the checkpoint file
         device: Device to load the model on
+        use_ema: True/False to force EMA/raw weights; None = EMA if present
 
     Returns:
         Loaded Predictor model
     """
     print(f"Loading checkpoint from {checkpoint_path}")
-    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
-
-    # Extract config from checkpoint
-    config_dict = checkpoint.get("config", {})
-    model_config_dict = config_dict.get("model_config", {})
-
-    # Remove non-serializable or deprecated fields
-    model_config_dict.pop("dtype", None)
-    model_config_dict.pop("use_scalar_tokenizer", None)
-
-    # Ensure new fields have defaults for old checkpoints
-    model_config_dict.setdefault("max_action_dim", 32)
-    model_config_dict.setdefault("max_state_dim", 32)
-
-    # Create config
-    config = PredictorConfig(**model_config_dict)
-    config.device = device
-
-    # Create model
-    model = Predictor(config)
-
-    # Load weights
-    state_dict = checkpoint["model_state_dict"]
-
-    # Handle compiled model state dict (remove _orig_mod. prefix)
-    new_state_dict = {}
-    for k, v in state_dict.items():
-        if k.startswith("_orig_mod."):
-            new_state_dict[k[len("_orig_mod.") :]] = v
-        else:
-            new_state_dict[k] = v
-
-    # strict=False: checkpoint only contains trainable params (frozen encoder weights
-    # are re-initialized from pretrained sources on model construction)
-    missing, unexpected = model.load_state_dict(new_state_dict, strict=False)
-    if unexpected:
-        raise RuntimeError(f"Unexpected keys in checkpoint: {unexpected}")
-    if missing:
-        print(f"Keys not in checkpoint (using pretrained init): {len(missing)} keys")
-    model.to(device)
-    model.eval()
-
-    print(f"Loaded model with config: horizon={config.horizon}, horizon_skip={config.horizon_skip}")
+    model = _load_predictor(checkpoint_path, device, use_ema=use_ema)
+    config = model.config
+    print(f"Loaded model with config: horizon={config.horizon}, horizon_skip={config.horizon_skip}, "
+          f"weights={model.checkpoint_info['weights']}")
     return model
 
 

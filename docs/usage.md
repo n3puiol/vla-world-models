@@ -181,8 +181,8 @@ For HPC clusters where uv may have issues:
 module load Miniconda3/22.11.1-1
 
 # Create conda environment
-conda create -n hallucinator python=3.11
-conda activate hallucinator
+conda create -n hal python=3.11
+conda activate hal
 pip install -e .
 
 # Run training

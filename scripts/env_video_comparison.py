@@ -31,6 +31,7 @@ from lerobot.envs.utils import preprocess_observation  # noqa: E402
 from lerobot.policies.utils import populate_queues  # noqa: E402
 from lerobot.utils.constants import OBS_IMAGES  # noqa: E402
 
+from models.config import action_offsets, future_offsets, history_offsets  # noqa: E402
 from scripts.closed_loop_eval import (  # noqa: E402
     build_mapper,
     generate_full_chunk,
@@ -39,8 +40,9 @@ from scripts.closed_loop_eval import (  # noqa: E402
 )
 from scripts.refinement import FrameBuffer  # noqa: E402
 
-HORIZON, SKIP = 15, 3
-HISTORY_OFFSETS = (-15, -12, -9, -6, -3)
+# Legacy layout, used only for the CLI default of --anchor_stride; the frame
+# and action offsets are read from the checkpoint config
+HORIZON = 15
 
 
 def parse_args():
@@ -53,6 +55,7 @@ def parse_args():
                    help="Env steps between dream anchors (15 = contiguous skip-3 timeline)")
     p.add_argument("--fps", type=int, default=3,
                    help="Video fps (skip-3 frames at 10 Hz control = 3.33 real-time)")
+    p.add_argument("--weights", choices=["auto", "ema", "raw"], default="auto")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--output_dir", default="eval_output/env_video")
     return p.parse_args()
@@ -108,13 +111,14 @@ def rollout(env, policy, preprocessor, postprocessor, seed, max_steps, device):
 def dream_anchors(model, mapper, frames, actions, states, anchors, args):
     """Batch-predict the future at every anchor; returns [B, 5, 224, 224, 3] uint8."""
     device = torch.device(args.device)
+    hist_offs, act_offs = history_offsets(model.config), action_offsets(model.config)
     hist_batch, act_batch, state_batch = [], [], []
     for t in anchors:
         hist = torch.stack(
-            [FrameBuffer.preprocess(frames[t + off]) for off in HISTORY_OFFSETS]
+            [FrameBuffer.preprocess(frames[max(0, t + off)]) for off in hist_offs]
         )  # [5, 224, 224, 3]
         hist_batch.append(hist)
-        a_env = torch.from_numpy(np.stack([actions[t + j] for j in range(0, HORIZON, SKIP)]))
+        a_env = torch.from_numpy(np.stack([actions[t + a] for a in act_offs]))
         act_batch.append(mapper.env_to_model_action(a_env.to(device)))
         state_batch.append(mapper.env_to_model_state(torch.from_numpy(states[t]).to(device)))
 
@@ -155,9 +159,13 @@ def main():
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    model = load_predictor(args.checkpoint, device)
+    use_ema = {"auto": None, "ema": True, "raw": False}[args.weights]
+    model = load_predictor(args.checkpoint, device, use_ema=use_ema)
     policy, preprocessor, postprocessor = load_policy("lerobot/diffusion_pusht", device)
-    mapper = build_mapper(device)
+    mapper = build_mapper(device, model)
+    hist_offs, fut_offs, act_offs = (
+        history_offsets(model.config), future_offsets(model.config), action_offsets(model.config)
+    )
 
     env = gym.make(
         "gym_pusht/PushT-v0",
@@ -175,9 +183,7 @@ def main():
           f"max coverage {max(coverages):.3f}")
 
     # Anchors need full history behind them and a full action window ahead
-    anchors = [
-        t for t in range(HORIZON, n_steps - (HORIZON - SKIP), args.anchor_stride)
-    ]
+    anchors = list(range(-hist_offs[0], n_steps - max(act_offs[-1], fut_offs[-1]), args.anchor_stride))
     if not anchors:
         raise RuntimeError(f"Episode too short ({n_steps} steps) for any dream anchor")
     print(f"[*] Dreaming {len(anchors)} anchors ({args.denoise_steps} denoise steps) …")
@@ -187,9 +193,9 @@ def main():
     video = []
     for i, t in enumerate(anchors):
         for j in range(preds.shape[1]):
-            tau = t + j * SKIP
+            tau = t + fut_offs[j]
             video.append(compose_frame(
-                to_224_uint8(frames[tau]), preds[i, j], tau, j * SKIP,
+                to_224_uint8(frames[tau]), preds[i, j], tau, fut_offs[j],
                 coverages[min(tau, len(coverages) - 1)],
             ))
 

@@ -61,13 +61,25 @@ class NormStats:
     actions: NormStat | None = None
 
     @classmethod
-    def from_dataset(cls, dataset, mapping: ObservationMapping) -> "NormStats | None":
+    def from_dataset(
+        cls, dataset, mapping: ObservationMapping, override: dict | None = None
+    ) -> "NormStats | None":
         """Create NormStats from LeRobotDataset metadata statistics.
 
         Only includes stats for features that exist in the dataset.
         Returns None if neither state nor action stats are available.
+
+        override: {"action"|"state": {"min": [...], "max": [...]}} replaces the
+        dataset's min/max (review 1.7). Observation._normalize composes to plain
+        min-max scaling, so min/max alone define the mapping; mean/std are kept
+        from the dataset only for completeness.
         """
-        stats = dataset.meta.stats
+        stats = {k: dict(v) for k, v in dataset.meta.stats.items()}
+        for kind, key in (("action", mapping.action), ("state", mapping.state)):
+            if override and override.get(kind) and key in stats:
+                for bound in ("min", "max"):
+                    if bound in override[kind]:
+                        stats[key][bound] = np.asarray(override[kind][bound], dtype=np.float64)
         state_stat = None
         if mapping.state in stats:
             state_stat = NormStat(
@@ -89,6 +101,14 @@ class NormStats:
         return cls(state=state_stat, actions=action_stat)
 
 
+def norm_stat_to_dict(stat: NormStat | None) -> dict | None:
+    """JSON/torch.save-friendly form of a NormStat (stored in checkpoints)."""
+    if stat is None:
+        return None
+    return {k: np.asarray(getattr(stat, k), dtype=np.float64).flatten().tolist()
+            for k in ("mean", "std", "min", "max")}
+
+
 @dataclasses.dataclass
 class Observation:
     image: torch.Tensor  # [t, h, w, c], float32, [-1, 1], 224x224 (batched: [b, t, h, w, c])
@@ -98,6 +118,7 @@ class Observation:
     action_mask: torch.Tensor | None = None  # [t, a], bool, True=real (batched: [b, t, a])
     state_mask: torch.Tensor | None = None  # [s], bool, True=real (batched: [b, s])
     secondary_images: dict[str, torch.Tensor] | None = None  # {view: [t_hist, h, w, c]}
+    future_is_pad: torch.Tensor | None = None  # [t_future], bool, True = padded (out of episode)
 
     @staticmethod
     def _process_image(image: torch.Tensor) -> torch.Tensor:
@@ -152,7 +173,13 @@ class Observation:
         return x.clamp(-1.0, 1.0)
 
     @classmethod
-    def from_dict(cls, data: dict, mapping: ObservationMapping, norm_stats: NormStats | None) -> "Observation":
+    def from_dict(
+        cls,
+        data: dict,
+        mapping: ObservationMapping,
+        norm_stats: NormStats | None,
+        num_future: int | None = None,
+    ) -> "Observation":
         # Process images: float32, [-1, 1], 224x224, [t, h, w, c] (batch added by DataLoader)
         image = cls._process_image(data[mapping.image])
 
@@ -179,6 +206,13 @@ class Observation:
             if sec:
                 secondary_images = sec
 
+        # LeRobot clamps out-of-episode indices and flags them in <key>_is_pad;
+        # keep the flags of the predicted frames so the loss can mask them
+        future_is_pad = None
+        pad_key = f"{mapping.image}_is_pad"
+        if num_future and pad_key in data:
+            future_is_pad = torch.as_tensor(data[pad_key], dtype=torch.bool)[-num_future:]
+
         return cls(
             image=image,
             action=action,
@@ -187,4 +221,5 @@ class Observation:
             action_mask=action_mask,
             state_mask=state_mask,
             secondary_images=secondary_images,
+            future_is_pad=future_is_pad,
         )

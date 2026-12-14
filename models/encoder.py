@@ -85,6 +85,11 @@ class CNNEncoder(nn.Module):
         super().__init__()
         base = config.cnn_base_channels
         latent_channels = config.image_channels
+        # "freeze" (legacy): stats stop updating after _STATS_FREEZE_UPDATES;
+        # "ema": keep updating for the whole run (review 1.13)
+        if config.cnn_stats_mode not in ("freeze", "ema"):
+            raise ValueError(f"unknown cnn_stats_mode {config.cnn_stats_mode!r}")
+        self._stats_mode = config.cnn_stats_mode
 
         self.register_buffer("latent_mean", torch.zeros(latent_channels))
         self.register_buffer("latent_std", torch.ones(latent_channels))
@@ -137,7 +142,7 @@ class CNNEncoder(nn.Module):
         if (
             self.training
             and torch.is_grad_enabled()
-            and self.latent_stats_updates < self._STATS_FREEZE_UPDATES
+            and (self._stats_mode == "ema" or self.latent_stats_updates < self._STATS_FREEZE_UPDATES)
         ):
             with torch.no_grad():
                 flat = latents.detach().float().reshape(-1, c_lat)

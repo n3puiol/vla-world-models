@@ -74,7 +74,7 @@ def build_dataset(args) -> LeRobotTransformed:
     """Replica of data.loader.create_lerobot_dataset with image augmentation OFF.
 
     Kept for scripts that sample real episodes from the dataset (e.g.
-    test_action_conditioning.py); the live-env video path below does not use it.
+    diag_action_conditioning.py); the live-env video path below does not use it.
     """
     data_config = LeRobotDataConfig(
         repo_id=args.repo_id,

@@ -87,10 +87,10 @@ class DiffusionTransformer(nn.Module):
         self.image_encoder = nn.Linear(image_channels, hidden_size)
         self.vjepa_encoder = nn.Linear(vjepa_channels, hidden_size)
 
-        # History fusion transformers
-        self.image_history_fusion = nn.ModuleList([...])
-        self.vjepa_context_fusion = nn.ModuleList([...])
-        self.secondary_image_fusion = nn.ModuleList([...])  # Multi-view
+        # History fusion transformers (primary and secondary views are
+        # fused jointly, tagged by a learned view embedding)
+        self.context_fusion = nn.ModuleList([...])
+        self.vjepa_context_fusion = nn.ModuleList([...])  # only with video conditioning
 
         # DiT blocks with alternating spatial/temporal attention
         self.blocks = nn.ModuleList([DiTBlock(...) for _ in range(n_layers)])
