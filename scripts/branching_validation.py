@@ -740,7 +740,14 @@ def score_anchor(reward: RewardModel, rows, z: dict[str, np.ndarray], frame_idx:
     rows = rows.sort_values("candidate_id")
     idx = rows["latent_index"].to_numpy()
     cur = _t(z["current_latent"], device)
-    ctx = RewardContext(current_latent=cur, frame_indices=list(frame_idx))
+    # Context for pixel judges: the instruction and the real uint8 prefix
+    # (episode first frame, then the real history up to t, oldest first)
+    prefix = None
+    if "first_frame" in z and "history_frames" in z:
+        prefix = torch.from_numpy(np.concatenate([z["first_frame"][None], z["history_frames"]]))
+    task = str(rows["task"].iloc[0]) if "task" in rows.columns else ""
+    ctx = RewardContext(task=task or None, current_latent=cur, prefix_frames=prefix,
+                        frame_indices=list(frame_idx))
     real = _t(z["real_latents"][idx], device)
     h = real.shape[1]
     r_real = score(reward, real, ctx, wm, frames=z["real_frames"][idx])

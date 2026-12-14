@@ -370,6 +370,27 @@ def test_harness_end_to_end(tiny_predictor, tmp_path):
     assert not any(m.startswith("[branch]") for m in logs[n_logs:])
 
     reward = GlobalLatentReward(_MeanCalibrated(), tiny_predictor)
+
+    # pixel judges get the real prefix and real future frames through the context
+    seen = {}
+
+    class _PixelJudge:
+        differentiable, needs_pixels = False, True
+
+        def score(self, dream_latents, ctx, dream_frames=None):
+            seen.setdefault("prefix", ctx.prefix_frames)
+            seen.setdefault("frames", dream_frames)
+            return dream_frames.float().mean(dim=(1, 2, 3, 4))
+
+        def encode_current(self, frame):
+            raise NotImplementedError
+
+    from scripts.branching_validation import load_latents, score_anchor
+
+    g = rows[rows["anchor_id"] == 0]
+    score_anchor(_PixelJudge(), g, load_latents(out, 0), [2], wm, "cpu")
+    assert seen["prefix"].dtype == torch.uint8 and seen["prefix"].shape[1:] == (96, 96, 3)
+    assert seen["frames"].shape == (len(g), 5, 96, 96, 3)
     for split in ("test", "all"):
         rep = evaluate(out, reward, "global_latent", wm, split=split, n_boot=50, n_subsets=3, sweep_ns=(2, 4, 8),
                        brancher=brancher, policy=policy, gradient_refine=True, K=2, probes=2, log=logs.append)
