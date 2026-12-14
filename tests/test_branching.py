@@ -83,6 +83,9 @@ def test_top1():
     assert t["regret_default"] == pytest.approx(0.6) and t["regret_random"] == pytest.approx(0.9 - g.mean())
     t = M.top1(np.zeros(4), g)  # all tied: expected value of the tied set
     assert t["regret"] == pytest.approx(t["regret_random"])
+    # tied selection: average the per-candidate credits (0.5 self-tie, 0 worse, 1 better)
+    t = M.top1(np.zeros(3), np.array([0.2, 0.1, 0.9]))
+    assert t["beats_default"] == pytest.approx(0.5)
 
 
 def test_auroc_and_noise_fraction():
@@ -246,6 +249,17 @@ def test_protocols_are_satisfied():
     assert isinstance(StubPolicy(), BatchPolicy)
 
 
+def test_snapshot_history_is_the_last_frames():
+    """The history ends at t and starts at t - history_len + 1 (the reset frame
+    only while t < history_len)."""
+    b = ToyBrancher(history_len=4)
+    prefix = np.random.default_rng(0).uniform(150, 350, size=(10, 2))
+    every = [b.snapshot(3, prefix[:k]).obs["pixels"] for k in range(11)]  # frame after k actions
+    np.testing.assert_array_equal(b.snapshot(3, prefix).frames, np.stack(every[7:11]))
+    np.testing.assert_array_equal(b.snapshot(3, prefix[:4]).frames, np.stack(every[1:5]))
+    np.testing.assert_array_equal(b.snapshot(3, prefix[:3]).frames, np.stack(every[0:4]))
+
+
 def test_snapshot_replay_is_checked():
     b = ToyBrancher(history_len=4)
     prefix = np.full((6, 2), 250.0)
@@ -321,7 +335,8 @@ def _world_model(tiny_predictor):
 
 def test_harness_end_to_end(tiny_predictor, tmp_path):
     cfg = HarnessConfig(seed_base=0, num_episodes=6, num_anchors=6, n_policy=3, n_perturb=2,
-                        continuations=2, noise_draws=2, max_steps=40, sweep_extra=4, episode_batch=3)
+                        continuations=2, noise_draws=2, max_steps=40, sweep_extra=4, episode_batch=3,
+                        denoise_steps=2)
     wm = _world_model(tiny_predictor)
     brancher, policy = ToyBrancher(history_len=16), StubPolicy()
     logs = []
@@ -368,11 +383,24 @@ def test_harness_end_to_end(tiny_predictor, tmp_path):
     n_logs = len(logs)
     generate(cfg, brancher, policy, wm, out, log=logs.append)
     assert not any(m.startswith("[branch]") for m in logs[n_logs:])
+    # ... but refuses to reuse anchors made with other settings or another policy
+    import dataclasses as dc
+
+    with pytest.raises(ValueError, match="noise_draws"):
+        generate(dc.replace(cfg, noise_draws=3), brancher, policy, wm, out, stage="branch", log=logs.append)
+    with pytest.raises(ValueError, match="policy_id"):
+        generate(cfg, brancher, policy, wm, out, stage="branch", fingerprint_extra={"policy_id": "other"},
+                 log=logs.append)
+    # evaluate refuses a world model with other dream settings
+    other = WorldModel(tiny_predictor, wm.mapper, wm.layout, denoise_steps=3, autocast_dtype=None)
+    with pytest.raises(ValueError, match="denoise_steps"):
+        evaluate(out, GlobalLatentReward(_MeanCalibrated(), tiny_predictor), "x", other, n_boot=10)
 
     reward = GlobalLatentReward(_MeanCalibrated(), tiny_predictor)
 
     # pixel judges get the real prefix and real future frames through the context
     seen = {}
+    calls = []
 
     class _PixelJudge:
         differentiable, needs_pixels = False, True
@@ -380,6 +408,7 @@ def test_harness_end_to_end(tiny_predictor, tmp_path):
         def score(self, dream_latents, ctx, dream_frames=None):
             seen.setdefault("prefix", ctx.prefix_frames)
             seen.setdefault("frames", dream_frames)
+            calls.append((ctx.prefix_frames, dream_frames))
             return dream_frames.float().mean(dim=(1, 2, 3, 4))
 
         def encode_current(self, frame):
@@ -391,6 +420,18 @@ def test_harness_end_to_end(tiny_predictor, tmp_path):
     score_anchor(_PixelJudge(), g, load_latents(out, 0), [2], wm, "cpu")
     assert seen["prefix"].dtype == torch.uint8 and seen["prefix"].shape[1:] == (96, 96, 3)
     assert seen["frames"].shape == (len(g), 5, 96, 96, 3)
+    # the reconstruction control gets the once-decoded real latents, not a second decode
+    z0 = load_latents(out, 0)
+    once = wm.dreamer.decode(torch.as_tensor(z0["real_latents"][g.sort_values("candidate_id")["latent_index"]]))
+    assert any(f is not None and f.shape == once.shape and torch.equal(f, once) for _, f in calls)
+    # T0 is restricted to the split's seeds and gives pixel rewards the real first / final frames
+    calls.clear()
+    rep_px = evaluate(out, _PixelJudge(), "pixel_judge", wm, split="test", n_boot=10, n_subsets=2,
+                      sweep_ns=(2,), log=logs.append)
+    test_seeds = rows[rows["split"] == "test"]["seed"].nunique()
+    assert rep_px["T0"]["success_auroc_final_frame"]["n_episodes"] == test_seeds
+    t0_calls = [(p, f) for p, f in calls if p is not None and p.shape[0] == 1]
+    assert len(t0_calls) == test_seeds and all(f.shape == (1, 5, 96, 96, 3) for _, f in t0_calls)
     for split in ("test", "all"):
         rep = evaluate(out, reward, "global_latent", wm, split=split, n_boot=50, n_subsets=3, sweep_ns=(2, 4, 8),
                        brancher=brancher, policy=policy, gradient_refine=True, K=2, probes=2, log=logs.append)
@@ -413,11 +454,16 @@ def test_sample_anchors_includes_failures_and_stratifies():
     cfg = HarnessConfig(num_anchors=9)
     eps = [{"seed": s, "success": s % 2 == 0, "length": 300 if s % 2 else 100,
             "chunk_steps": np.arange(0, 300 if s % 2 else 100, 8)} for s in range(6)]
-    anchors = sample_anchors(eps, cfg, np.random.default_rng(0))
+    anchors = sample_anchors(eps, cfg, np.random.default_rng(0), n_exec=8)
     assert len(anchors) == 9
     assert {a.phase for a in anchors} == {"early", "middle", "late"}
     assert any(not a.episode_success for a in anchors) and any(a.episode_success for a in anchors)
     assert all(a.t < a.episode_len for a in anchors)
+    # no anchor without a full executed window before the deadline (t = 296 of 300)
+    late = [{"seed": 7, "success": False, "length": 300, "chunk_steps": np.array([296])},
+            {"seed": 8, "success": False, "length": 300, "chunk_steps": np.array([288])}]
+    kept = sample_anchors(late, HarnessConfig(num_anchors=3), np.random.default_rng(0), n_exec=8)
+    assert [a.t for a in kept] == [288]
     assert [a.anchor_id for a in anchors] == list(range(9))
 
 

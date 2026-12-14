@@ -403,7 +403,10 @@ class SimBrancher:
         obs = self._reset(env, seed)
         hist = [obs]
         dense, success = self._dense(env), False
-        render_from = len(prefix) - (self.history_len - 1)
+        # Render the observations after the last history_len actions (steps
+        # t - history_len + 1 .. t); the reset frame stays only when the
+        # prefix is shorter than the history, so the oldest frame is t - history_len + 1
+        render_from = len(prefix) - self.history_len
         for i, a in enumerate(prefix):
             if success:
                 raise ValueError(f"prefix continues past the success at step {i} (seed {seed})")

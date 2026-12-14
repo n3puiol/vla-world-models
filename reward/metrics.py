@@ -115,19 +115,22 @@ def top1(scores, truth, default_index: int = 0) -> dict[str, float]:
     beats_default: 1 if the chosen candidate is truly better than the default,
         0.5 on a tie, 0 if worse
     gain_vs_default: truth(chosen) - truth(default)
-    Score ties at the max are broken by the mean truth of the tied set.
+    Score ties at the max are a uniform random pick among the tied set: every
+    value is the expectation over that pick (for beats_default, the mean of
+    the per-candidate win / tie credits, not a comparison of the mean truth).
     """
     s, g = np.asarray(scores, dtype=np.float64), np.asarray(truth, dtype=np.float64)
     best = g.max()
     tied = np.flatnonzero(s == s.max())
-    chosen = g[tied].mean()
+    chosen = g[tied]
     d = g[default_index]
+    credit = np.where(chosen > d, 1.0, np.where(chosen == d, 0.5, 0.0))
     return {
-        "regret": float(best - chosen),
+        "regret": float(best - chosen.mean()),
         "regret_default": float(best - d),
         "regret_random": float(best - g.mean()),
-        "beats_default": float(0.5 if chosen == d else float(chosen > d)),
-        "gain_vs_default": float(chosen - d),
+        "beats_default": float(credit.mean()),
+        "gain_vs_default": float(chosen.mean() - d),
     }
 
 

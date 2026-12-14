@@ -28,7 +28,7 @@ python scripts/branching_validation.py generate \
     --num_episodes 80 --num_anchors 200 --device cuda
 ```
 
-This runs 80 baseline episodes on seeds 9400 to 9479, samples 200 anchors (about 67 per phase), and branches every anchor. The run resumes: finished anchors are skipped. Sharded version (for example 4 SLURM array tasks after one rollout job):
+This runs 80 baseline episodes on seeds 9400 to 9479, samples 200 anchors (about 67 per phase), and branches every anchor. The run resumes: finished anchors are skipped. `meta.json` stores a generation fingerprint (harness config, knot layout, history offsets, scored frames, Euler steps, bf16 setting, world-model state-dict hash, policy id, dreams on or off); a resumed or `--stage branch` call with any other value refuses to run, so one dataset never mixes anchors from two checkpoints or settings. Sharded version (for example 4 SLURM array tasks after one rollout job):
 
 ```bash
 python scripts/branching_validation.py generate --out_dir eval_output/branching/pusht_384_32 --stage rollouts --device cuda
@@ -50,7 +50,7 @@ python scripts/branching_validation.py evaluate \
     --split test --gradient_refine --probes 20 --device cuda
 ```
 
-Output: `eval_output/branching/pusht_384_32/reports/global_latent.md` and `.json`. Without `--gradient_refine` and `--probes`, evaluation only reads the cache and needs no policy or simulator. `evaluate` refuses a checkpoint whose state-dict hash differs from the one recorded at generation (`--allow_checkpoint_mismatch` to override) and checks the reward calibration as `closed_loop_eval.py` does.
+Output: `eval_output/branching/pusht_384_32/reports/global_latent.md` and `.json`. Without `--gradient_refine` and `--probes`, evaluation only reads the cache and needs no policy or simulator. `evaluate` restores the dataset's Euler steps and scored frame (`--denoise_steps` / `--reward_frame` default to the recorded values, and a different explicit value is refused), refuses a world model whose layout, history, scored frames, Euler steps or state-dict hash differ from the recorded ones (`--allow_checkpoint_mismatch` relaxes only the hash), and checks the reward calibration as `closed_loop_eval.py` does.
 
 Every reported gate number uses the test anchors. `--split all` is for debugging only.
 
@@ -60,6 +60,7 @@ Every reported gate number uses the test anchors. `--split all` is for debugging
 
 - Seeds 9400 and up (the closed-loop convention reserves 9100+, 9200 and 9300+ for gates and calibration).
 - Decision points are the policy's replanning steps (multiples of `n_action_steps` = 8). Phase = `t / episode_length` in thirds.
+- Only decision points with a full executed window before the 300-step deadline qualify (`t + 8 <= 300`, which drops t = 296). The alternative, truncating the window at the deadline, would make `G_short` mean a different horizon for late anchors; excluding them keeps every label on the same footing, and `ground_truth` refuses such an anchor.
 - One decision per (episode, phase), then an equal number per phase, preferring episodes with the fewest anchors so far. Failed episodes are kept, so failures appear in proportion to the baseline failure rate (`meta.json` records the count).
 - Splits: 70 / 15 / 15 by episode seed (`split_by_seed`), so anchors of one episode never straddle splits.
 
@@ -94,10 +95,10 @@ All ranking metrics are computed inside each anchor on the 16 core candidates, t
 
 | Gate | What is reported |
 |---|---|
-| T0 | Success AUROC of the reward on the final frame of each baseline episode (context: its first frame); static-video check: R(static future) - R(current), R(real default future) - R(static), and how often a static video scores at least as high as the policy's real future |
+| T0 | Success AUROC of the reward on the final frame of each baseline episode of the evaluated split's seeds (context: its first frame; pixel rewards get the real first frame as the prefix and the real final frame); static-video check: R(static future) - R(current), R(real default future) - R(static), and how often a static video scores at least as high as the policy's real future |
 | Ceiling | Spearman(`G_short`, `G_out`) and Spearman(`G_short_h12`, `G_out`): how much a 12-step window can say about the outcome at all |
 | T1 (real futures) | Spearman and Kendall vs `G_out`, `G_short`, `G_short_h12`; pairwise accuracy vs `G_out` in true-gap bins [0, .02), [.02, .05), [.05, .1), [.1, .2), [.2, 1]; top-1 regret next to the default chunk's and a random candidate's, P(top-1 truly beats the default) |
-| T2 (dreams) | The T1 block for one noise draw (what the loop sees) and for the mean of the D draws; Spearman(R(dream), R(real)); noise-variance fraction; the {simulator, world model} x {true, R} table; R(re-encoded) - R(real) and R(dream) - R(real) |
+| T2 (dreams) | The T1 block for one noise draw (what the loop sees) and for the mean of the D draws; Spearman(R(dream), R(real)); noise-variance fraction; the {simulator, world model} x {true, R} table; R(re-encoded) - R(real) (the reconstruction control: re-encoded latents for latent rewards, the once-decoded real latents for pixel rewards) and R(dream) - R(real) |
 | T3 | Best-of-16 selected on draw 0, predicted gain re-scored on draws 1 to 3 (fresh noise) versus realized gain in `G_out` and `G_short` (slope, correlation, sign agreement); N sweep over {2, 4, 8, 16, 32} with predicted reward of the selected chunk, its true `G_out`, random-of-N and the oracle; with `--gradient_refine`, K = 5 normalized-gradient steps (`refinement.gradient_ascent`) from every test anchor, fresh-noise predicted gain versus realized gain from new simulator rollouts, and the fraction of refinements at the trust-region edge |
 | T4 | `reset_to_state` probes, each scored as a static future of itself: block on the goal (agent far), agent over the goal (block far), both away. Reports the reward per kind and P(agent over goal > both away), the hacking signature for a mean-pooled latent reward |
 
@@ -125,7 +126,7 @@ The `[branch]` log line prints seconds per anchor, so the first shard replaces t
 
 ## Status and checks
 
-- `pytest tests`: 75 tests pass (20 of them in `tests/test_branching.py`, including the real gym-pusht replay and probe test when `gym_pusht` is installed).
+- `pytest tests`: 76 tests pass (21 of them in `tests/test_branching.py`, including the real gym-pusht replay and probe test when `gym_pusht` is installed).
 - `ruff check` passes on the new files.
 - CPU smoke run of `generate` and `evaluate --gradient_refine --probes`: real gym-pusht, the real `lerobot/diffusion_pusht` config and processors through `LerobotBatchPolicy` (lerobot 0.4.3), but random policy weights (the weights were not in the local cache) and the tiny random predictor (no world-model checkpoint locally). Everything ran; the default chunk's replayed `G_short` matched the baseline episode's coverage exactly. The numbers are meaningless with random weights. On CPU with 5 policy denoising steps, an anchor took 8 to 50 s.
 - Not run: anything on GPU, and the real 384_32 checkpoint.

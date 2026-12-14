@@ -373,16 +373,21 @@ def load_episode(out_dir: Path, seed: int) -> dict[str, np.ndarray]:
 
 
 def sample_anchors(episodes: Sequence[dict[str, Any]], cfg: HarnessConfig,
-                   rng: np.random.Generator) -> list[Anchor]:
+                   rng: np.random.Generator, n_exec: int) -> list[Anchor]:
     """Phase-stratified anchors: one decision step per (episode, phase), then
     an equal number per phase. Failed episodes are kept, so anchors cover
-    both outcomes in proportion to the baseline success rate."""
+    both outcomes in proportion to the baseline success rate.
+
+    Only decision steps with a full executed window before the episode
+    deadline qualify (t + n_exec <= max_steps; with the PushT defaults this
+    drops t = 296 of 300), so G_short and any success inside the window always
+    happen within the episode."""
     pools: dict[str, list[tuple]] = {p: [] for p in PHASES}
     for ep in episodes:
         length = int(ep["length"])
         by_phase: dict[str, list[int]] = {p: [] for p in PHASES}
         for t in np.asarray(ep["chunk_steps"]).tolist():
-            if t < length:
+            if t < length and t + n_exec <= cfg.max_steps:
                 by_phase[phase_of(t, length)].append(int(t))
         for p, ts in by_phase.items():
             if ts:
@@ -482,6 +487,8 @@ def ground_truth(brancher: Brancher, policy: BatchPolicy, snap: Snapshot, chunks
 
     horizon = cfg.max_steps - snap.t  # steps left in the episode at the anchor
     budget = horizon - ne
+    if budget < 0:
+        raise ValueError(f"anchor t={snap.t} has no full executed window before max_steps={cfg.max_steps}")
     jobs = [(c, m) for c in range(len(chunks)) for m in range(cfg.continuations)
             if not rollouts[c].branch.done and budget > 0]
     trajs = []
@@ -613,9 +620,60 @@ def _write_rows(path: Path, recs: Sequence[BranchRecord]) -> None:
     pd.DataFrame([r.to_row() for r in recs]).to_parquet(path, index=False)
 
 
+# Config fields that only affect how the baseline rollouts are batched; once
+# anchors.parquet exists they cannot change any stored result
+_FINGERPRINT_IGNORE = {"episode_batch"}
+
+
+def _jsonable(x):
+    return json.loads(json.dumps(x, default=_json_default))
+
+
+def generation_fingerprint(cfg: HarnessConfig, wm: WorldModel, dream: bool, extra: dict | None = None) -> dict:
+    """Everything that changes what generate() stores: the harness config,
+    the knot layout and history offsets, the dream settings, the world-model
+    weights (state-dict hash) and the policy (`extra`)."""
+    info = getattr(wm.predictor, "checkpoint_info", None) or {}
+    return _jsonable({
+        "config": {k: v for k, v in dataclasses.asdict(cfg).items() if k not in _FINGERPRINT_IGNORE},
+        "layout": dataclasses.asdict(wm.layout),
+        "history_offsets": list(wm.history_offsets),
+        "reward_frame_indices": list(wm.reward_frame_indices),
+        "denoise_steps": wm.denoise_steps,
+        "autocast_dtype": str(wm.autocast_dtype),
+        "checkpoint_sha256": info.get("state_dict_sha256"),
+        "dream": bool(dream),
+        **(extra or {}),
+    })
+
+
+def _diff(saved: Any, now: Any, path: str = "") -> list[str]:
+    if isinstance(saved, dict) and isinstance(now, dict):
+        out = []
+        for k in sorted(set(saved) | set(now)):
+            out += _diff(saved.get(k, "<missing>"), now.get(k, "<missing>"), f"{path}.{k}" if path else k)
+        return out
+    return [] if saved == now else [f"{path}: saved {saved!r}, now {now!r}"]
+
+
+def check_fingerprint(out_dir: Path, fingerprint: dict) -> None:
+    """Refuse to reuse anchors or cached anchors made with different settings."""
+    meta_path = out_dir / "meta.json"
+    if not meta_path.exists():
+        raise ValueError(f"{out_dir / 'anchors.parquet'} exists but {meta_path} does not; use a new --out_dir")
+    saved = json.loads(meta_path.read_text()).get("fingerprint")
+    if saved is None:
+        raise ValueError(f"{meta_path} has no generation fingerprint (older harness); use a new --out_dir")
+    diffs = _diff(saved, fingerprint)
+    if diffs:
+        raise ValueError(f"{out_dir} was generated with different settings; use the same arguments, "
+                         f"checkpoint and policy, or a new --out_dir:\n  " + "\n  ".join(diffs))
+
+
 def generate(cfg: HarnessConfig, brancher: Brancher, policy: BatchPolicy, wm: WorldModel, out_dir: str | Path,
              stage: str = "all", shard_index: int = 0, num_shards: int = 1, dream: bool = True,
-             provenance: dict | None = None, log: Callable[[str], None] = print) -> Path:
+             provenance: dict | None = None, fingerprint_extra: dict | None = None,
+             log: Callable[[str], None] = print) -> Path:
     import pandas as pd
 
     out_dir = Path(out_dir)
@@ -624,12 +682,18 @@ def generate(cfg: HarnessConfig, brancher: Brancher, policy: BatchPolicy, wm: Wo
         raise ValueError(f"brancher.history_len={brancher.history_len} < world-model history {wm.history_len}")
     if (policy.chunk_start, policy.n_action_steps) != (wm.layout.chunk_start, wm.layout.n_exec):
         raise ValueError("policy chunk layout does not match the knot layout")
+    if cfg.denoise_steps != wm.denoise_steps or \
+            list(wm.reward_frame_indices) != wm.layout.reward_frame_indices(cfg.reward_frame):
+        raise ValueError("cfg.denoise_steps / cfg.reward_frame do not match the world model's Dreamer settings")
     anchors_path = out_dir / "anchors.parquet"
+    fingerprint = generation_fingerprint(cfg, wm, dream, fingerprint_extra)
+    if anchors_path.exists():
+        check_fingerprint(out_dir, fingerprint)
 
     if stage in ("all", "rollouts") and not anchors_path.exists():
         t0 = time.time()
         episodes = run_baseline(brancher, policy, cfg, out_dir, log)
-        anchors = sample_anchors(episodes, cfg, np.random.default_rng(cfg.rng_seed))
+        anchors = sample_anchors(episodes, cfg, np.random.default_rng(cfg.rng_seed), wm.layout.n_exec)
         pd.DataFrame([dataclasses.asdict(a) for a in anchors]).to_parquet(anchors_path, index=False)
         first = wm.encode_frames(np.stack([e["first_frame"] for e in episodes]))
         final = wm.encode_frames(np.stack([e["final_frame"] for e in episodes]))
@@ -639,6 +703,7 @@ def generate(cfg: HarnessConfig, brancher: Brancher, policy: BatchPolicy, wm: Wo
                  first_latents=first.cpu().numpy(), final_latents=final.cpu().numpy())
         meta = {
             "schema_version": SCHEMA_VERSION, "schema_note": SCHEMA_NOTE,
+            "fingerprint": fingerprint,
             "config": dataclasses.asdict(cfg),
             "layout": dataclasses.asdict(wm.layout),
             "history_offsets": list(wm.history_offsets),
@@ -757,7 +822,11 @@ def score_anchor(reward: RewardModel, rows, z: dict[str, np.ndarray], frame_idx:
         r_dream = np.stack([score(reward, _t(dl[:, d], device), ctx, wm) for d in range(dl.shape[1])], axis=1)
     r_reenc = None
     if "reenc_latents" in z:
-        r_reenc = score(reward, _t(z["reenc_latents"][idx], device), ctx, wm)
+        # Reconstruction control R(decode(encode(real))): a latent reward scores
+        # the re-encoded latents; a pixel reward scores the once-decoded real
+        # latents (decoding the re-encoded ones would decode twice)
+        once_decoded = wm.dreamer.decode(real) if reward.needs_pixels and wm is not None else None
+        r_reenc = score(reward, _t(z["reenc_latents"][idx], device), ctx, wm, frames=once_decoded)
     cur_frame = z["current_frame"][None, None]
     r_cur = float(score(reward, cur.view(1, 1, *cur.shape), ctx.with_frames([0]), wm, frames=cur_frame)[0])
     static = cur.view(1, 1, *cur.shape).expand(1, h, *cur.shape).contiguous()
@@ -956,19 +1025,34 @@ def table_2x2(anchors, probe_scores_real, probe_scores_dream, n_boot) -> dict[st
     }
 
 
-def t0_gate(out_dir: Path, reward: RewardModel, wm, frame_idx, h: int, anchors, n_boot, device) -> dict:
+def t0_gate(out_dir: Path, reward: RewardModel, wm, frame_idx, h: int, anchors, n_boot, device,
+            seeds: set[int] | None = None, tasks: dict[int, str] | None = None) -> dict:
+    """T0 on the baseline episodes of the evaluated split (`seeds`; None = all).
+
+    Each episode's final frame is scored as a static future, with its first
+    frame as context: as a latent for latent rewards, and as the real uint8
+    frames (first frame as the prefix) for pixel rewards.
+    """
     out: dict[str, Any] = {}
     p = out_dir / "episodes.npz"
     if p.exists():
         with np.load(p) as z:
-            first, final, succ = z["first_latents"], z["final_latents"], z["success"]
+            ep_seeds, first, final, succ = z["seed"], z["first_latents"], z["final_latents"], z["success"]
+        keep = np.array([seeds is None or int(s) in seeds for s in ep_seeds], dtype=bool)
         vals = []
-        for f0, f1 in zip(first, final, strict=True):
-            ctx = RewardContext(current_latent=_t(f0, device), frame_indices=list(frame_idx))
+        for s, f0, f1 in zip(ep_seeds[keep], first[keep], final[keep], strict=True):
+            prefix = frames = None
+            if reward.needs_pixels:
+                ep = load_episode(out_dir, int(s))
+                prefix = torch.from_numpy(ep["first_frame"][None])
+                frames = np.repeat(ep["final_frame"][None, None], h, axis=1)
+            task = (tasks or {}).get(int(s)) or None
+            ctx = RewardContext(task=task, current_latent=_t(f0, device), prefix_frames=prefix,
+                                frame_indices=list(frame_idx))
             lat = _t(f1, device).view(1, 1, *f1.shape).expand(1, h, *f1.shape).contiguous()
-            vals.append(float(score(reward, lat, ctx, None if not reward.needs_pixels else wm)[0]))
-        out["success_auroc_final_frame"] = {"auroc": M.auroc(vals, succ), "n_episodes": int(len(succ)),
-                                            "n_success": int(np.sum(succ))}
+            vals.append(float(score(reward, lat, ctx, wm, frames=frames)[0]))
+        out["success_auroc_final_frame"] = {"auroc": M.auroc(vals, succ[keep]), "n_episodes": int(keep.sum()),
+                                            "n_success": int(np.sum(succ[keep]))}
     static_gain = [a.R_static - a.R_cur for a in anchors]
     real_minus_static = [a.R_real[0] - a.R_static for a in anchors]
     out["static_video"] = {
@@ -1089,14 +1173,44 @@ def probe_gate(reward: RewardModel, wm: WorldModel, brancher, n_per_kind: int, n
 # ---------------------------------------------------------------------------
 
 
+def check_world_model(meta: dict, wm: WorldModel, check_weights: bool = True) -> None:
+    """The world model used to score must match the one the dataset was dreamed
+    with: knot layout, history, scored frames, Euler steps and weights."""
+    saved = meta.get("fingerprint") or {}
+    now = {
+        "layout": _jsonable(dataclasses.asdict(wm.layout)),
+        "history_offsets": list(wm.history_offsets),
+        "reward_frame_indices": list(wm.reward_frame_indices),
+        "denoise_steps": wm.denoise_steps,
+    }
+    ref = {
+        "layout": meta.get("layout"),
+        "history_offsets": meta.get("history_offsets"),
+        "reward_frame_indices": meta.get("reward_frame_indices"),
+        "denoise_steps": saved.get("denoise_steps", meta.get("config", {}).get("denoise_steps")),
+    }
+    have = (getattr(wm.predictor, "checkpoint_info", None) or {}).get("state_dict_sha256")
+    want = saved.get("checkpoint_sha256") or \
+        ((meta.get("provenance") or {}).get("checkpoint") or {}).get("state_dict_sha256")
+    if check_weights and have and want:
+        ref["checkpoint_sha256"], now["checkpoint_sha256"] = want, have
+    diffs = _diff(ref, now)
+    if diffs:
+        raise ValueError("the world model does not match the one the dataset was generated with:\n  "
+                         + "\n  ".join(diffs))
+
+
 def evaluate(out_dir: str | Path, reward: RewardModel, reward_name: str, wm: WorldModel | None,
              split: str = "test", n_boot: int = 2000, n_subsets: int = 20,
              sweep_ns: Sequence[int] = (2, 4, 8, 16, 32), brancher: Brancher | None = None,
              policy: BatchPolicy | None = None, gradient_refine: bool = False, K: int = 5, lr: float = 0.02,
-             probes: int = 0, device: str | torch.device = "cpu", log=print) -> dict[str, Any]:
+             probes: int = 0, device: str | torch.device = "cpu", allow_checkpoint_mismatch: bool = False,
+             log=print) -> dict[str, Any]:
     out_dir = Path(out_dir)
     meta = json.loads((out_dir / "meta.json").read_text())
     cfg = HarnessConfig(**{k: (tuple(v) if k == "split_fractions" else v) for k, v in meta["config"].items()})
+    if wm is not None:
+        check_world_model(meta, wm, check_weights=not allow_checkpoint_mismatch)
     frame_idx = list(meta["reward_frame_indices"])
     h = len(meta["layout"]["future_offsets"])
     rows = load_rows(out_dir)
@@ -1138,7 +1252,10 @@ def evaluate(out_dir: str | Path, reward: RewardModel, reward_name: str, wm: Wor
         "reward_frame_indices": frame_idx, "noise_draws": cfg.noise_draws, "continuations": cfg.continuations,
         "n_boot": n_boot,
     }
-    report["T0"] = t0_gate(out_dir, reward, wm, frame_idx, h, anchors, n_boot, dev)
+    split_seeds = None if split == "all" else {int(x) for x in eval_rows["seed"].unique()}
+    seed_tasks = {int(k): str(v) for k, v in eval_rows.groupby("seed")["task"].first().items()} \
+        if "task" in eval_rows.columns else None
+    report["T0"] = t0_gate(out_dir, reward, wm, frame_idx, h, anchors, n_boot, dev, split_seeds, seed_tasks)
     report["ceiling"] = {
         "spearman_G_short_G_out": _pool([M.spearman(a.G_short[_core(a)], a.G_out[_core(a)]) for a in anchors],
                                         n_boot),
@@ -1357,9 +1474,10 @@ def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--checkpoint", default="checkpoints/predictor_pusht_384_32_2026-06-11/checkpoint_50000.pt")
     p.add_argument("--weights", choices=["auto", "ema", "raw"], default="auto")
     p.add_argument("--policy_id", default="lerobot/diffusion_pusht")
-    p.add_argument("--denoise_steps", type=int, default=5)
-    p.add_argument("--reward_frame", default="end_of_executed",
-                   choices=["end_of_executed", "last", "mean_executed"])
+    p.add_argument("--denoise_steps", type=int, default=None,
+                   help="Euler steps of the dream (generate: default 5; evaluate: the dataset's value)")
+    p.add_argument("--reward_frame", default=None, choices=["end_of_executed", "last", "mean_executed"],
+                   help="scored dream frame (generate: default end_of_executed; evaluate: the dataset's value)")
     p.add_argument("--device", default="cuda")
 
 
@@ -1404,6 +1522,17 @@ def main() -> None:
     from envs.branching import PushTBrancher
     from scripts.closed_loop_eval import load_policy
 
+    # Dream settings: generate uses the defaults, evaluate restores the
+    # dataset's recorded values and refuses a different explicit value
+    saved_cfg = {} if args.command == "generate" else \
+        json.loads((out_dir / "meta.json").read_text())["config"]
+    for name in ("denoise_steps", "reward_frame"):
+        recorded = saved_cfg.get(name, getattr(HarnessConfig, name))
+        if getattr(args, name) is None:
+            setattr(args, name, recorded)
+        elif args.command == "evaluate" and getattr(args, name) != recorded:
+            raise SystemExit(f"--{name} {getattr(args, name)!r} differs from the dataset's {recorded!r}")
+
     need_sim = args.command == "generate" or args.gradient_refine or args.probes > 0
     policy = brancher = None
     if need_sim:
@@ -1430,23 +1559,15 @@ def main() -> None:
                           extra={"policy_id": args.policy_id,
                                  "policy_processors": getattr(policy.policy, "processor_source", None)})
         generate(cfg, brancher, policy, wm, out_dir, stage=args.stage, shard_index=args.shard_index,
-                 num_shards=args.num_shards, dream=not args.no_dreams, provenance=prov)
+                 num_shards=args.num_shards, dream=not args.no_dreams, provenance=prov,
+                 fingerprint_extra={"policy_id": args.policy_id})
         return
 
-    meta = json.loads((out_dir / "meta.json").read_text())
-    want = ((meta.get("provenance") or {}).get("checkpoint") or {}).get("state_dict_sha256")
-    have = (getattr(wm.predictor, "checkpoint_info", None) or {}).get("state_dict_sha256")
-    if want and have and want != have:
-        msg = (f"the dataset was dreamed with weights {want[:12]} but the loaded model has {have[:12]}; "
-               f"pass the generation checkpoint and --weights")
-        if not args.allow_checkpoint_mismatch:
-            raise SystemExit(msg)
-        print(f"[evaluate] WARNING: {msg}")
     reward = REWARD_BUILDERS[args.reward](args, wm, device)
     report = evaluate(out_dir, reward, args.reward, wm, split=args.split, n_boot=args.n_boot,
                       n_subsets=args.n_subsets, brancher=brancher, policy=policy,
                       gradient_refine=args.gradient_refine, K=args.K, lr=args.lr, probes=args.probes,
-                      device=device)
+                      device=device, allow_checkpoint_mismatch=args.allow_checkpoint_mismatch)
     print((out_dir / "reports" / f"{args.reward}.md").read_text())
     del report
 
