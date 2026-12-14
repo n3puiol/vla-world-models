@@ -8,7 +8,7 @@ nav_order: 2
 
 ## Prerequisites
 
-- Python 3.11+
+- Python 3.12+
 - [uv](https://github.com/astral-sh/uv) package manager
 - CUDA-compatible GPU (recommended: 24GB+ VRAM for full model)
 
@@ -21,7 +21,7 @@ git clone --recurse-submodules https://github.com/YOUR_USERNAME/HALlucinator.git
 cd HALlucinator
 ```
 
-The `--recurse-submodules` flag is important to fetch the LeRobot and VJEPA2 dependencies.
+lerobot 0.7.1 is installed from its git tag by `uv sync` (see the README, "`lerobot` dependency").
 
 ### Install Dependencies
 
@@ -31,7 +31,7 @@ Using uv (recommended):
 uv sync
 ```
 
-This installs all Python dependencies including PyTorch, diffusers, transformers, Accelerate, and Hydra.
+This installs all Python dependencies including PyTorch 2.10, lerobot 0.7.1, diffusers, transformers 5.x, Accelerate, and Hydra.
 
 ### HPC Cluster Setup (Habrok)
 
@@ -39,9 +39,12 @@ For HPC clusters where uv may have issues:
 
 ```bash
 module load Miniconda3/22.11.1-1
-conda create -n hal python=3.11
+conda create -n hal python=3.12
 conda activate hal
-pip install -e .
+# pip ignores [tool.uv]; install the exact lock (exported with uv elsewhere)
+uv export --frozen --no-dev --no-emit-project --no-hashes -o requirements.lock.txt
+pip install --no-deps -r requirements.lock.txt
+pip install --no-deps -e .
 ```
 
 ## Verify Installation

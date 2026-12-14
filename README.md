@@ -47,7 +47,8 @@ future (top row).
 
 ## Installation
 
-This project uses [`uv`](https://docs.astral.sh/uv/):
+This project uses [`uv`](https://docs.astral.sh/uv/) and Python 3.12
+(`.python-version`):
 
 ```bash
 uv sync
@@ -55,27 +56,27 @@ uv sync
 
 ### `lerobot` dependency
 
-The project depends on a local, editable checkout of `lerobot` at `./lerobot`
-(configured in `pyproject.toml` under `[tool.uv.sources]`). Clone it into the
-repo root before syncing:
+`pyproject.toml` installs **lerobot 0.7.1** from the `v0.7.1` git tag (under
+`[tool.uv.sources]`, commit pinned in `uv.lock`), with the extras the repo uses:
+`dataset`, `diffusion` and `pusht` (PushT closed loop), `libero` (the env; Linux
+only), `pi` (pi0 / pi0.5), `smolvla`, `xvla` (encoders) and `robometer` (reward
+judge). It brings transformers 5.22 and diffusers 0.39. No local checkout is
+needed; a clone at `./lerobot` (git-ignored) is only useful for reading the source:
 
 ```bash
-git clone https://github.com/huggingface/lerobot.git lerobot
+git clone --depth 1 --branch v0.7.1 https://github.com/huggingface/lerobot.git lerobot
 ```
 
-`lerobot/` (and an optional `vjepa2/` encoder checkout) are git-ignored so they
-are never committed into this repo.
+`[tool.uv]` also pins torch to 2.10 (the lowest torch that imports lerobot 0.7.1's
+policies; CUDA 12.8 wheels on Linux) with the matching TorchCodec 0.10, and
+excludes the `pygame` distribution in favour of `pygame-ce`. The closed loop uses
+lerobot internals (`policy._queues`, `diffusion._prepare_global_conditioning`,
+`conditional_sample(..., generator=)`, the processor pipeline);
+`tests/test_lerobot_api.py` checks each of them, and
+`review/LEROBOT_UPGRADE.md` maps the APIs that changed since 0.4.3.
 
-`uv.lock` pins **lerobot 0.4.3**; check out that release so the closed loop's
-use of lerobot internals (`policy._queues`, `diffusion._prepare_global_conditioning`,
-`conditional_sample(..., generator=)`, the processor pipeline) matches:
-
-```bash
-git -C lerobot checkout v0.4.3
-```
-
-Every results, aggregate and calibration JSON records the lerobot version (and
-its commit when `./lerobot` is a git checkout) under `provenance`.
+Every results, aggregate and calibration JSON records the lerobot version under
+`provenance`.
 
 Tests and lint (CPU only, no lerobot or model weights needed for the core tests):
 
@@ -238,9 +239,13 @@ supported instead:
 
 ```bash
 module load Miniconda3/22.11.1-1
-conda create -n hal python=3.11
+conda create -n hal python=3.12
 conda activate hal
-pip install -e . pytest ruff
+# pip ignores [tool.uv] (git tag source, torch pin, pygame exclusion): install the
+# exact lock instead, exported on a machine that has uv
+uv export --frozen --no-dev --no-emit-project --no-hashes -o requirements.lock.txt
+pip install --no-deps -r requirements.lock.txt
+pip install --no-deps -e . && pip install pytest ruff
 ```
 
 The SLURM launchers activate the environment named `hal`.

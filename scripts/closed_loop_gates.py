@@ -296,7 +296,7 @@ def gate_mapper(args, device):
 
     ns = (predictor.checkpoint_info.get("norm_stats") or {}).get("action")
     if ns is None:
-        from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
+        from lerobot.datasets import LeRobotDatasetMetadata
 
         ns = LeRobotDatasetMetadata(WM_DATASET).stats["action"]
     stat = _to_norm_stat(ns)

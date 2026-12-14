@@ -15,14 +15,13 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from tqdm import trange
-
-from lerobot.configs.policies import PreTrainedConfig
-from lerobot.envs.configs import LiberoEnv as LiberoEnvConfig
-from lerobot.envs.factory import make_env
-from lerobot.policies.factory import make_policy
-
 from episode_utils import check_success, get_task_description, make_preprocessors, preprocess_obs
+from lerobot.configs import PreTrainedConfig
+from lerobot.envs import make_env
+from lerobot.envs.configs import LiberoEnvConfig  # named LiberoEnv in lerobot 0.4.3
+from lerobot.policies import make_policy
+from lerobot.utils.constants import OBS_STATE
+from tqdm import trange
 
 
 def generate_episode(
@@ -82,7 +81,9 @@ def generate_episode(
         env_cfg=env_cfg,
     )
 
-    # robot_state must be captured from raw obs before preprocessing
+    # Raw (unnormalized) robot state, captured before preprocessing. lerobot 0.7.1 envs no longer
+    # expose the nested robot_state dict; they return the 8-D state (eef pos, eef axis-angle,
+    # gripper qpos) that the 0.4 LiberoProcessorStep built from it.
     all_robot_states = []
 
     print("Running episode...")
@@ -105,7 +106,7 @@ def generate_episode(
     progbar = trange(max_steps, desc="Running episode", leave=True)
 
     while not np.all(done) and step < max_steps:
-        all_robot_states.append(deepcopy(observation["robot_state"]))
+        all_robot_states.append(deepcopy(observation[OBS_STATE]))
 
         processed = preprocess_obs(observation, vec_env, env_preprocessor, preprocessor)
         all_processed_observations.append(deepcopy(processed))

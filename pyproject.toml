@@ -3,12 +3,13 @@ name = "hallucinator"
 version = "0.1.0"
 description = "HALlucinator project"
 readme = "README.md"
-requires-python = ">=3.11.0"
+requires-python = ">=3.12"
 dependencies = [
     "torch>=2.0.0",
     "torchvision>=0.15.0",
-    "diffusers>=0.21.0",
-    "transformers>=4.30.0",
+    # lerobot 0.7.1 pins diffusers (diffusion extra) and transformers (pi, smolvla, robometer extras)
+    "diffusers>=0.38.0,<0.40.0",
+    "transformers>=5.22.0,<5.23.0",
     "accelerate>=0.25.0",
     "wandb>=0.15.0",
     "tqdm>=4.65.0",
@@ -16,8 +17,14 @@ dependencies = [
     "pillow>=9.5.0",
     "hydra-core>=1.3.0",
     "omegaconf>=2.3.0",
-    # Pinned by uv.lock to 0.4.3 (editable ./lerobot checkout, see README)
-    "lerobot",
+    # Pinned to the v0.7.1 tag (git source below). Extras: diffusion + pusht (PushT closed loop),
+    # libero (env, Linux only), pi (pi0 / pi0.5), smolvla, xvla (encoders), robometer (reward judge)
+    "lerobot[dataset,diffusion,pusht,libero,pi,smolvla,xvla,robometer]",
+    # Frozen text encoder for the value head
+    "sentence-transformers>=5.0",
+    # Parquet I/O for teacher labels and scores (also pulled in by lerobot[dataset])
+    "pyarrow>=21.0.0",
+    "pandas>=2.2.3",
     "matplotlib>=3.10.8",
     # Closed-loop PushT pipeline and evaluation scripts
     "scipy>=1.11",
@@ -43,14 +50,35 @@ packages = ["models", "scripts", "data", "reward"]
 [tool.hatch.metadata]
 allow-direct-references = true
 
+[tool.uv]
+# gym-pusht still requests the pygame distribution; lerobot's pusht extra supplies pygame-ce, which
+# provides the same module. Installing both overwrites their shared files (same rule as lerobot's own
+# pyproject).
+exclude-dependencies = ["pygame"]
+# torch: lerobot 0.7.1 declares torch >= 2.7, but importing `lerobot.policies` compiles Praxis flex
+# attention with an inductor option that only torch >= 2.10 knows. 2.10 is the lowest torch that
+# imports, and its PyPI Linux wheel is still a CUDA 12 build. TorchCodec does not declare its torch
+# dependency; 0.10 is the release built for torch 2.10 (lerobot alone would pick 0.17 on Linux).
+constraint-dependencies = [
+    "torch>=2.10,<2.11",
+    "torchcodec>=0.10,<0.11",
+]
+# Platforms the lock covers: the x86_64 GPU cluster and Apple Silicon for development. Linux ARM64
+# is left out because lerobot requires TorchCodec >= 0.11 there (the first release with aarch64
+# wheels), which needs torch >= 2.11. Windows is not used.
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
 [tool.uv.sources]
-lerobot = { path = "./lerobot", editable = true }
+lerobot = { git = "https://github.com/huggingface/lerobot", tag = "v0.7.1" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py312"
 line-length = 110
 exclude = ["lerobot", "vjepa2"]
 
@@ -68,6 +96,6 @@ indent-style = "space"
 docstring-code-format = true
 
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.12"
 ignore_missing_imports = true
 exclude = ["lerobot", "vjepa2"]

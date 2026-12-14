@@ -181,9 +181,10 @@ For HPC clusters where uv may have issues:
 module load Miniconda3/22.11.1-1
 
 # Create conda environment
-conda create -n hal python=3.11
+conda create -n hal python=3.12
 conda activate hal
-pip install -e .
+pip install --no-deps -r requirements.lock.txt  # from `uv export`, see the README
+pip install --no-deps -e .
 
 # Run training
 python scripts/train.py model=small description=_my_experiment

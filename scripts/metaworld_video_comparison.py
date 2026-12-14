@@ -33,7 +33,7 @@ import imageio.v2 as imageio  # noqa: E402
 from PIL import Image, ImageDraw  # noqa: E402
 
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata  # noqa: E402
-from lerobot.datasets.transforms import ImageTransforms, ImageTransformsConfig  # noqa: E402
+from lerobot.transforms import ImageTransforms, ImageTransformsConfig  # noqa: E402
 
 from data.loader import LeRobotTransformed  # noqa: E402
 from data.utils import LeRobotDataConfig, NormStat, NormStats  # noqa: E402
@@ -151,6 +151,9 @@ def rollout(mw, seed: int, max_steps: int):
         img = mw._env.render()
         return np.flip(img, (0, 1)).copy() if flip else np.asarray(img).copy()
 
+    # lerobot 0.7.1 builds the MetaWorld env lazily (0.4.3 built it in __init__); this script
+    # drives mw._env directly, so create it first
+    mw._ensure_env()
     raw, _ = mw._env.reset(seed=seed)
     frames = [render()]
     states = [np.asarray(raw[:4], dtype=np.float32)]
@@ -240,7 +243,8 @@ def main():
     # MuJoCo offscreen rendering backend — must be set before importing metaworld.
     os.environ.setdefault("MUJOCO_GL", "egl")
     os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
-    from lerobot.envs.metaworld import MetaworldEnv, TASK_POLICY_MAPPING  # noqa: E402
+    # lerobot 0.7.1 has the env here, not in lerobot.envs.metaworld as in 0.4.3 (needs the metaworld package)
+    from lerobot.sim.integrations.metaworld import MetaworldEnv, TASK_POLICY_MAPPING  # noqa: E402
 
     if args.task not in TASK_POLICY_MAPPING:
         raise ValueError(

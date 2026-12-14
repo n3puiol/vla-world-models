@@ -118,7 +118,7 @@ def load_policy(policy_id: str, device: torch.device, allow_fallback: bool = Tru
             "lerobot/pusht stats with the ImageNet image override", policy_id, type(e).__name__, e,
         )
         print(f"[policy] WARNING: saved processors unavailable ({type(e).__name__}); using fallback")
-        from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
+        from lerobot.datasets import LeRobotDatasetMetadata
 
         stats = LeRobotDatasetMetadata("lerobot/pusht").stats
         stats["observation.image"]["mean"] = _IMAGENET_MEAN
@@ -178,7 +178,7 @@ def build_mapper(device: torch.device, predictor: Predictor | None = None) -> Ac
         print("[mapper] normalization stats from checkpoint")
         return ActionSpaceMapper(_to_norm_stat(ns["action"]), _to_norm_stat(ns["state"]), device)
 
-    from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
+    from lerobot.datasets import LeRobotDatasetMetadata
 
     stats = LeRobotDatasetMetadata(WM_DATASET).stats
     print(f"[mapper] normalization stats from {WM_DATASET} (legacy checkpoint)")
