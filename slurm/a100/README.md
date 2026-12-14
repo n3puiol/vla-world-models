@@ -6,7 +6,8 @@ These scripts run the hybrid-reward work on a SLURM cluster with A100 GPUs. They
 - the PushT branching harness;
 - the value-head size sweep;
 - the closed loop with the value head;
-- the first Robometer steps on LIBERO.
+- the first Robometer steps on LIBERO;
+- the LIBERO pipeline: world model, failure dataset, harness, Robometer gate T1, value head and closed loop with pi0.5.
 
 The background is in `review/REWARD_IMPL_PLAN.md`, and each part has its own notes:
 - `review/BRANCHING_HARNESS.md`
@@ -14,6 +15,7 @@ The background is in `review/REWARD_IMPL_PLAN.md`, and each part has its own not
 - `review/ROBOMETER_JUDGE.md`
 - `review/LEROBOT_UPGRADE.md`
 - `review/LIBERO_PREREQS.md`
+- `review/LIBERO_INTEGRATION.md`
 
 All times and sizes below are estimates until the first runs report real numbers.
 
@@ -27,13 +29,13 @@ All times and sizes below are estimates until the first runs report real numbers
 | Value-head training and size sweep | ready |
 | PushT closed loop with the value head | ready (thresholds need the tuning phase, see step 7) |
 | Robometer gate T0, teacher labels (LIBERO) | ready |
-| Robometer gate T1, LIBERO value head, LIBERO closed loop | **not yet** |
+| LIBERO v2 world model training | ready (section 9) |
+| LIBERO failure dataset regeneration (init-state fix) | ready (section 9) |
+| LIBERO branching harness, Robometer gate T1 | ready once the LIBERO world model exists (section 9) |
+| LIBERO value head (size sweep, selection, test gates) | ready once the harness has run (section 9) |
+| LIBERO closed loop with pi0.5 | ready once a head is selected; thresholds need the tuning phase (section 9) |
 
-The steps marked "not yet" need a LIBERO world model (the old checkpoint is gone, so it has to be retrained) and four small pieces of integration work:
-- the LIBERO brancher wired into `scripts/branching_validation.py`;
-- `video_features` passed from the closed-loop `Dreamer`;
-- the init-state fix in `data/libero/vla/generate_episode.py`;
-- the `LiberoEnv` to `LiberoEnvConfig` rename in `data/libero/vla/construct_perturbed_lerobot_dataset.py`.
+The LIBERO steps were checked on CPU with real LIBERO scenes, a stub policy in place of pi0.5 and a tiny random world model, never on a GPU or with the real checkpoints. Run `SMOKE=1` first (section 9).
 
 ## 0. One-time setup
 
@@ -262,7 +264,66 @@ IMAGE_FLIP=<none or 180> sbatch slurm/a100/11_teacher_labels.sh
 
 Before labelling, regenerate the LIBERO failure dataset if it was built before the init-state fix (PR #4). Otherwise every failure episode of a task starts from the same state.
 
-Robometer needs no world model, so these two steps can run at any time. Gate T1 (ranking on real branched LIBERO futures), the LIBERO value head and the LIBERO closed loop wait for a LIBERO world model and the integration work listed at the top.
+Robometer needs no world model, so these two steps can run at any time. Gate T1 (ranking on real branched LIBERO futures), the LIBERO value head and the LIBERO closed loop need the LIBERO world model and harness of section 9. Gate T1 then runs with `24_libero_robometer_t1.sh`, with the `IMAGE_FLIP` chosen here.
+
+To use a regenerated failure dataset (section 9, step 21), pass its repo id to both jobs:
+
+```bash
+FAILURE_REPO=local/libero_failures_v2 sbatch slurm/a100/10_robometer_t0.sh
+```
+
+## 9. LIBERO pipeline (world model, harness, value head, closed loop)
+
+All LIBERO jobs source `slurm/a100/common_libero.sh`, which sets the LIBERO names (`TAG=libero_v2`, world model `checkpoints/predictor_libero_v2/`, harness `eval_output/branching/libero_v2/`, heads `outputs/value_head/libero_v2/`) and then sources `common.sh`. The same overrides and `SMOKE=1` apply. LIBERO-specific variables:
+- `SUITE` (default `libero_10`);
+- `TASK_IDS` (default: every task);
+- `POLICY_ID` (default `lerobot/pi05_libero_finetuned`);
+- `N_EXEC`: pi0.5 actions executed per chunk (default 10);
+- `CAMERA`: render size (default 256, the input size pi0.5 declares).
+
+On first use, `common_libero.sh` writes `.libero/config.yaml` with the installed LIBERO's asset paths, so jobs never stop at LIBERO's interactive setup prompt.
+
+### Smoke run first
+
+```bash
+SMOKE=1 bash slurm/a100/submit_libero_pipeline.sh
+```
+
+This uses 2 tasks, episodes of at most 120 steps, a 200-step world model, one harness shard, 2 head sizes and 3 closed-loop conditions with 3 episodes each. It writes to `*_smoke` directories. Its numbers mean nothing. Check that every job finds LIBERO, renders with EGL, downloads pi0.5, SD-VAE and V-JEPA 2, and writes its outputs. Estimate: 2 to 4 hours of wall clock, mostly the downloads and the LIBERO env builds.
+
+### Before training: two checks on the data convention
+
+The harness and the closed loop feed the world model lerobot's LIBERO observation: the agentview image rotated by 180 degrees (the HuggingFaceVLA convention), and the 8-D state (eef position, eef axis-angle, gripper qpos). The world model has to be trained on frames and states in the same convention. Neither was checked against `lerobot/libero_plus`, because its data was not downloaded here.
+- **State:** both LIBERO entry points refuse a checkpoint whose stored normalization is not 7-D for actions and 8-D for the state.
+- **Images:** nothing checks the orientation automatically. After the smoke run, compare one frame of `observation.images.front` in `lerobot/libero_plus` with `first_frame` in any `eval_output/branching/libero_v2_smoke/latents/anchor_*.npz`. Both should be upright.
+
+### Full chain
+
+```bash
+IMAGE_FLIP=<none or 180 from gate T0> bash slurm/a100/submit_libero_pipeline.sh
+```
+
+This submits steps 20 and 22 to 28 below as a dependency chain. It skips the world model if `best.json` exists (`RETRAIN_WM=1` trains it again). It skips gate T1 if `IMAGE_FLIP` is unset. `REGEN_FAILURES=1` also submits step 21. Every step can be submitted on its own.
+
+| Step | Script | What it does | Estimate (GPU-hours) |
+|---|---|---|---|
+| 20 | `20_libero_train_world_model.sh` | Trains `configs/libero_v2.yaml`: libero.yaml's model and data, plus the review fixes that apply (dimension-aware tokens, causal action conditioning, history ending at t, the [-1, 1] action normalization stored in the checkpoint, an episode-level val split and `best.json`, no loss on padded frames). V-JEPA conditioning stays on. 100k steps at batch 32; resumable, so resubmit after a time-out. | 30 to 60 |
+| 21 | `21_libero_failure_dataset.sh` | Regenerates the failure dataset with the init-state fix. 400 perturbed xVLA episodes over the 4 suites, each task cycling through init states from 25, written to `$HF_HOME/lerobot/local/libero_failures_v2`. `PUSH=1` uploads it. | 2 to 6 |
+| 22 | `22_libero_harness_rollouts.sh` | 100 pi0.5 baseline episodes: seeds 9400+, 10 per task, init states 25 to 34. Picks 100 anchors, stratified by phase and split train / val / test within each task. | 0.5 to 1 |
+| 23 | `23_libero_harness_branch.sh` | Runs 16 candidates per anchor in the simulator, each continued 3 times by pi0.5 to the episode end, and 4 dream draws. 4 shards. Mostly CPU-bound simulation, with one LIBERO env per continuation. | 8 to 16 in total, 2 to 4 h of wall clock per shard |
+| 24 | `24_libero_robometer_t1.sh` | Robometer gate T1: within-anchor ranking of the real branched futures on the test anchors. | 1 to 2 |
+| 25 | `25_libero_head_sweep.sh` | 6 head sizes (`d_model` {32, 64, 128} x `n_layers` {1, 2}), `configs/reward/libero_head.yaml`, conditioned on the instruction. Each is scored on the validation anchors. | 0.5 to 1 each |
+| 26 | `26_libero_head_select.sh` | Picks the size on validation, then runs the test gate table with the gradient gate. T4 probes do not exist on LIBERO. | 1 to 3 |
+| 27 | `27_libero_closed_loop.sh` | 7 conditions as on PushT, 250 episodes each (10 tasks x 25 init states). `PHASE=tune` uses init states 25 to 49; `PHASE=final` uses 0 to 24, which no harness anchor and no head training row comes from. | 1 to 2 (baseline) to 5 to 15 (refine, best-of-N) per condition |
+| 28 | `28_libero_closed_loop_analyze.sh` | McNemar and Holm, as on PushT, plus the determinism check: `null_refine` must end every seed in the same MuJoCo state as `baseline` (`final_state_sha256`). CPU only. | 0 |
+
+All of these are estimates; none was measured. The full chain, with one tuning and one final closed-loop phase, comes to roughly 120 to 220 GPU-hours. Each job's log prints the step rate, seconds per anchor or seconds per episode, so the first shard of each step replaces the estimate.
+
+The closed-loop thresholds (`--theta`, `--accept_margin`, `--cooldown_chunks`) start from PushT-like defaults. Tune them with `PHASE=tune`, as in step 7, before the single `PHASE=final` run:
+
+```bash
+PHASE=tune CL_ARGS="--theta 0.6 --accept_margin 0.02" sbatch slurm/a100/27_libero_closed_loop.sh
+```
 
 ## Troubleshooting
 
@@ -272,4 +333,7 @@ Robometer needs no world model, so these two steps can run at any time. Gate T1 
 - **`... differs from the dataset's ...` from the harness:** `evaluate` restores the dataset's recorded Euler steps and scored frame; don't pass different ones.
 - **A resumed closed-loop run refuses to start:** the arguments changed since the episodes in that directory were written. Use a new `--output_dir`, or `--force_resume` if the change is intended.
 - **EGL errors in LIBERO jobs:** the node needs `libEGL`; try `MUJOCO_GL=osmesa` if EGL is unavailable (slower).
+- **A LIBERO job waits for input or fails on `config.yaml`:** LIBERO's interactive setup ran. Delete `.libero/` and rerun, so `common_libero.sh` writes the config again, or point `LIBERO_CONFIG_PATH` at a folder with a valid `config.yaml`.
+- **`... stores no action/state normalization` or `... 9-D state` from a LIBERO job:** the checkpoint is not a `configs/libero_v2.yaml` world model, or its dataset's state layout differs from lerobot's 8-D LIBERO state. See the data checks in section 9.
+- **`replay is not deterministic` in the LIBERO harness:** a replayed anchor did not reach the state recorded during the baseline episode. MuJoCo physics is deterministic on CPU, so this points to a changed LIBERO, robosuite or MuJoCo version between the two stages. Regenerate the harness from stage 22 in a fresh `HARNESS` directory.
 - **Hugging Face downloads fill the home quota:** set `HF_HOME` to a scratch or project filesystem before submitting.

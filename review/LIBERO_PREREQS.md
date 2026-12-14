@@ -18,7 +18,7 @@ Files:
 - VAE-only checkpoint with `video_features`: `ValueError` (nothing is silently ignored).
 - VAE-only checkpoint without `video_features`: the code path is unchanged; `tests/test_model.py` and `tests/test_legacy_equivalence.py` pass.
 
-`scripts/refinement.py` is not changed here. To use a LIBERO checkpoint in the closed loop, `Dreamer` needs to compute `encode_video_history(history_images)` next to `encode_history` and pass `video_features=` in `Dreamer.dream`. The features do not depend on actions, so they can be cached per decision.
+`scripts/refinement.py` is not changed here. To use a LIBERO checkpoint in the closed loop, `Dreamer` needs to compute `encode_video_history(history_images)` next to `encode_history` and pass `video_features=` in `Dreamer.dream`. The features do not depend on actions, so they can be cached per decision. Done in `feat/libero-integration`: `Dreamer.set_video_history()` (`review/LIBERO_INTEGRATION.md`, section 3).
 
 ## 2. `LiberoBrancher`
 
@@ -70,7 +70,7 @@ Confirmed from the lerobot source (cloned at the tags):
 
 Fix: `data/libero/vla/init_states.py` sets the id on the built env before its first reset. It sets `init_state_id` (0.7.x) or `_init_state_id` (0.4.x), and `episode_index`. It reaches the env through `.envs` (0.4.x `SyncVectorEnv`) or `._envs` (0.7.x `LocalVectorEnv`, built lazily without a reset). `construct_perturbed_lerobot_dataset.py` keeps a per-task episode counter, uses `init_state_id = task_episode % n_init_states`, logs it, and stores it per frame in a new `init_state_id` feature. The script also imports `LiberoEnvConfig` (>= 0.5) with a fallback to the 0.4.x name `LiberoEnv`; its other lerobot imports exist unchanged in v0.7.1.
 
-**Needed in files owned by the upgrade track:** `data/libero/vla/generate_episode.py` has the same bug (one `n_envs=1` env per call, so init state 0). Add an `--init_state_id` argument and call `init_states.set_vec_env_init_state(vec_env, k)` right after `make_env`. `episode_utils.py` needs no change for this.
+**Needed in files owned by the upgrade track:** `data/libero/vla/generate_episode.py` has the same bug (one `n_envs=1` env per call, so init state 0). Add an `--init_state_id` argument and call `init_states.set_vec_env_init_state(vec_env, k)` right after `make_env`. `episode_utils.py` needs no change for this. Done in `feat/libero-integration` (`review/LIBERO_INTEGRATION.md`, section 4).
 
 ## 4. Does the existing LIBERO failure dataset need regenerating?
 

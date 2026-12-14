@@ -39,3 +39,6 @@ lerobot/
 vjepa2/
 # Website rollout videos are versioned (exception to the videos/ rule above)
 !website/static/videos/
+
+# LIBERO asset paths written by slurm/a100/common_libero.sh
+.libero/
