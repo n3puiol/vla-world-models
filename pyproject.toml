@@ -61,7 +61,14 @@ exclude-dependencies = ["pygame"]
 # dependency; 0.10 is the release built for torch 2.10 (lerobot alone would pick 0.17 on Linux).
 constraint-dependencies = [
     "torch>=2.10,<2.11",
-    "torchcodec>=0.10,<0.11; sys_platform != 'linux' or platform_machine == 'x86_64' or platform_machine == 'AMD64'",
+    "torchcodec>=0.10,<0.11",
+]
+# Platforms the lock covers: the x86_64 GPU cluster and Apple Silicon for development. Linux ARM64
+# is left out because lerobot requires TorchCodec >= 0.11 there (the first release with aarch64
+# wheels), which needs torch >= 2.11. Windows is not used.
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 
 [tool.uv.sources]

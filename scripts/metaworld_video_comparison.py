@@ -151,6 +151,9 @@ def rollout(mw, seed: int, max_steps: int):
         img = mw._env.render()
         return np.flip(img, (0, 1)).copy() if flip else np.asarray(img).copy()
 
+    # lerobot 0.7.1 builds the MetaWorld env lazily (0.4.3 built it in __init__); this script
+    # drives mw._env directly, so create it first
+    mw._ensure_env()
     raw, _ = mw._env.reset(seed=seed)
     frames = [render()]
     states = [np.asarray(raw[:4], dtype=np.float32)]

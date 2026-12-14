@@ -255,36 +255,56 @@ def test_select_action_path():
     assert len(policy._queues["action"]) == policy.config.n_action_steps - 1
 
 
-def _cached(repo_id: str, filename: str) -> bool:
+def _cached_policy_snapshot(repo_id: str) -> Path | None:
+    """Local snapshot directory holding a policy's config, processor JSONs and every normalizer
+    `state_file` they reference, or None if any of them is not in the HF cache. Nothing is fetched."""
+    import json
+
     from huggingface_hub import try_to_load_from_cache
 
-    return isinstance(try_to_load_from_cache(repo_id, filename), str)
+    def cached(filename: str) -> Path | None:
+        path = try_to_load_from_cache(repo_id, filename)
+        return Path(path) if isinstance(path, str) else None
+
+    files = {name: cached(name) for name in ("config.json", "policy_preprocessor.json", "policy_postprocessor.json")}
+    if not all(files.values()):
+        return None
+    for name in ("policy_preprocessor.json", "policy_postprocessor.json"):
+        for step in json.loads(files[name].read_text()).get("steps", []):
+            if step.get("state_file") and cached(step["state_file"]) is None:
+                return None
+    snapshots = {path.parent for path in files.values()}
+    return snapshots.pop() if len(snapshots) == 1 else None
+
+
+_PUSHT_SNAPSHOT = _cached_policy_snapshot("lerobot/diffusion_pusht")
 
 
 @pytest.mark.skipif(
-    not all(
-        _cached("lerobot/diffusion_pusht", f)
-        for f in ("config.json", "policy_preprocessor.json", "policy_postprocessor.json")
-    ),
-    reason="lerobot/diffusion_pusht configs not in the local HF cache",
+    _PUSHT_SNAPSHOT is None,
+    reason="lerobot/diffusion_pusht config, processors or their state files not in the local HF cache",
 )
-def test_hub_diffusion_pusht_config_and_processors(monkeypatch):
-    """The published config and saved processors still load (weights are not needed)."""
-    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+def test_hub_diffusion_pusht_config_and_processors():
+    """The published config and saved processors still load (weights are not needed).
+
+    Loads from the cached snapshot directory, so no Hub request is made.
+    """
     from lerobot.configs import PreTrainedConfig
     from lerobot.policies.factory import make_pre_post_processors
 
-    cfg = PreTrainedConfig.from_pretrained("lerobot/diffusion_pusht")
+    cfg = PreTrainedConfig.from_pretrained(_PUSHT_SNAPSHOT)
     assert type(cfg).__name__ == "DiffusionConfig"
     assert (cfg.n_obs_steps, cfg.horizon, cfg.n_action_steps) == (2, 16, 8)
     cfg.device = "cpu"
     pre, post = make_pre_post_processors(
-        cfg, pretrained_path="lerobot/diffusion_pusht",
+        cfg, pretrained_path=_PUSHT_SNAPSHOT,
         preprocessor_overrides={"device_processor": {"device": "cpu"}},
     )
     names = [type(s).__name__ for s in pre.steps]
     assert "NormalizerProcessorStep" in names and "DeviceProcessorStep" in names
     assert "UnnormalizerProcessorStep" in [type(s).__name__ for s in post.steps]
+    norm = next(s for s in pre.steps if type(s).__name__ == "NormalizerProcessorStep")
+    assert any(k.startswith("observation.state") for k in norm.state_dict())  # state file loaded
 
 
 # ---------------------------------------------------------------------------

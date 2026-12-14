@@ -40,8 +40,10 @@ Branch `feat/lerobot-upgrade`. Implements Phase 0.3 of `REWARD_IMPL_PLAN.md`. Th
   - `exclude-dependencies = ["pygame"]`: gym-pusht still requests `pygame`, lerobot's `pusht`
     extra supplies `pygame-ce`, which provides the same module. lerobot's own pyproject has the
     same rule, but `[tool.uv]` settings of a dependency do not apply to this project.
-  - `constraint-dependencies`: `torch>=2.10,<2.11` and, on Linux x86_64, macOS and Windows,
-    `torchcodec>=0.10,<0.11`.
+  - `constraint-dependencies`: `torch>=2.10,<2.11` and `torchcodec>=0.10,<0.11`.
+  - `environments`: the lock covers Linux x86_64 (the A100 cluster) and macOS arm64 only. Linux
+    ARM64 is excluded because lerobot requires TorchCodec >= 0.11 there (first release with aarch64
+    wheels), which needs torch >= 2.11. Windows is not used.
 
 **Why torch moved.** lerobot 0.7.1 declares `torch>=2.7`, and the first lock kept torch 2.7.1.
 But importing `lerobot.policies` (which every policy import does) imports Praxis, whose
@@ -113,7 +115,7 @@ Every entry was checked against the v0.7.1 source and the v0.4.3 source (cloned 
 
 All on CPU (macOS arm64), no weights downloaded.
 
-- `uv lock` resolves with lerobot 0.7.1 on Python 3.12 (universal lock, 171 packages); `uv sync` installs it.
+- `uv lock` resolves with lerobot 0.7.1 on Python 3.12 (lock for Linux x86_64 and macOS arm64, 169 packages); `uv sync` installs it.
 - `uv run pytest tests`: 73 passed (55 existing, 18 new).
 - `uv run ruff check` on the touched files: no new findings (the remaining ones were there before; the new test file is clean).
 - `tests/test_lerobot_api.py`:
