@@ -1,6 +1,6 @@
 # Running the reward pipeline on an A100 cluster
 
-These scripts run the hybrid-reward work on a SLURM cluster with A100 GPUs. They cover:
+These scripts run the hybrid-reward work on A100 GPUs, either on a SLURM cluster or on a single server without SLURM (see "Running on one server" below). They cover:
 - the upgrade gate for the lerobot 0.7.1 stack;
 - training the PushT v2 world model;
 - the PushT branching harness;
@@ -34,6 +34,68 @@ The steps marked "not yet" need a LIBERO world model (the old checkpoint is gone
 - `video_features` passed from the closed-loop `Dreamer`;
 - the init-state fix in `data/libero/vla/generate_episode.py`;
 - the `LiberoEnv` to `LiberoEnvConfig` rename in `data/libero/vla/construct_perturbed_lerobot_dataset.py`.
+
+## Running on one server (no SLURM)
+
+`run_local.sh` runs the same stage scripts on one machine and spreads them over its GPUs, one job per GPU (`PER_GPU=2` doubles that). A job starts as soon as its inputs exist:
+- the upgrade gate runs on spare GPUs while the world model trains;
+- the 4 branch shards, 14 sweep tasks and 7 closed-loop conditions run four at a time on 4 GPUs;
+- the closed loop starts only if the upgrade gate passed.
+
+Every job writes `logs/local/<tag>/<job>.log` and an exit code next to it. The sections below explain what each stage does and what to check; only the commands differ.
+
+**Setup.** Clone the repo, check out the branch and install uv as in step 0 below (the `SBATCH_*` settings don't apply). Then:
+
+```bash
+bash slurm/a100/run_local.sh setup
+```
+
+**Smoke run** (well under an hour). Its numbers mean nothing; it only checks that every stage starts, uses the GPU and writes its outputs. Delete the `*_smoke` directories afterwards.
+
+```bash
+SMOKE=1 bash slurm/a100/run_local.sh pusht
+```
+
+**Full PushT pipeline** (upgrade gate, world model, harness, baseline, sweep, head selection, closed-loop tuning round). It takes a day or more, so run it inside tmux, or with `nohup ... &`:
+
+```bash
+tmux new -s pusht
+```
+
+```bash
+bash slurm/a100/run_local.sh pusht
+```
+
+Rough wall clock on 4 A100s, not measured yet:
+- world model 6 to 15 hours (one GPU; the upgrade gate runs next to it);
+- harness about 1 hour;
+- sweep 2 to 4 hours;
+- closed-loop tuning 4 to 12 hours.
+
+Running the same command again resumes: finished jobs are skipped (`FORCE=1` reruns them). Other settings:
+- `GPUS="0 1 2"` to leave a GPU free;
+- `SKIP_GATE=1` if the gate already passed;
+- `DRY_RUN=1` to print the schedule without running anything.
+
+**After it finishes,** check two things:
+- the head against the baseline: `reports/value_head_selected.md` against `reports/global_latent.md` (step 6);
+- the tuning round: `eval_output/closed_loop/value_head_pusht_v2_384/tune/analysis/`.
+
+Each further tuning round needs its own output directory, because a closed-loop run refuses to resume with changed arguments:
+
+```bash
+CLOSED=eval_output/closed_loop/tune_theta07 CL_ARGS="--theta 0.7 --accept_margin 0.02" bash slurm/a100/run_local.sh closed
+```
+
+The final evaluation, once, with the frozen values:
+
+```bash
+PHASE=final CL_ARGS="<the frozen values>" bash slurm/a100/run_local.sh closed
+```
+
+**Single stages:** pass their names to run them in that order: `setup gate wm harness baseline sweep select closed analyze robometer_t0 teacher_labels`. Robometer gate T0 needs no world model. To run it during the PushT pipeline, give each runner its own GPUs:
+- `GPUS="0 1 2"` for the PushT runner;
+- `GPUS=3 bash slurm/a100/run_local.sh robometer_t0` in a second terminal.
 
 ## 0. One-time setup
 
