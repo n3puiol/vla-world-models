@@ -40,5 +40,8 @@ vjepa2/
 # Website rollout videos are versioned (exception to the videos/ rule above)
 !website/static/videos/
 
+# A100 runner logs and the default Hugging Face cache of the A100 scripts
+logs/local/
+.hf_cache/
 # LIBERO asset paths written by slurm/a100/common_libero.sh
 .libero/
