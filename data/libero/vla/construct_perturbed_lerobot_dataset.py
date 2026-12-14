@@ -1,4 +1,5 @@
 #!/usr/bin/env python
+# ruff: noqa: E402  (the av logging env vars must be set before av and lerobot import)
 """Construct a perturbed LeRobot dataset from LIBERO VLA episodes.
 
 Generates episodes using the VLA policy with random perturbation parameters,
@@ -11,6 +12,13 @@ Usage:
         --policy_path lerobot/xvla-libero \
         --n_episodes 100 \
         --suites libero_10,libero_spatial,libero_object,libero_goal
+
+Init states: lerobot's LIBERO env with n_envs=1 starts every freshly built env
+from init state 0 (see init_states.py). Each task's episodes therefore set the
+init state explicitly and cycle through all of them
+(init_state_id = task_episode % n_init_states); the id is stored per frame in
+the `init_state_id` feature. Datasets built before this fix start every
+episode of a task from init state 0.
 """
 
 import argparse
@@ -31,15 +39,18 @@ av.logging.set_level(av.logging.PANIC)
 import cv2
 import numpy as np
 import torch
-from tqdm import tqdm
-
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
-from lerobot.envs.configs import LiberoEnv as LiberoEnvConfig
+from tqdm import tqdm
+
+try:  # lerobot >= 0.5
+    from lerobot.envs.configs import LiberoEnvConfig
+except ImportError:  # lerobot 0.4.x
+    from lerobot.envs.configs import LiberoEnv as LiberoEnvConfig
+from episode_utils import check_success, get_task_description, make_preprocessors, run_episode_loop
+from init_states import init_state_for_episode, inner_libero_envs, n_init_states, set_vec_env_init_state
 from lerobot.envs.factory import make_env
 from lerobot.policies.factory import make_policy
-
-from episode_utils import check_success, get_task_description, make_preprocessors, run_episode_loop
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -81,6 +92,12 @@ def get_features(image_height: int, image_width: int, state_dim: int) -> dict:
                 "axes": ["x", "y", "z", "roll", "pitch", "yaw", "gripper"],
             },
         },
+        # Index into the task's LIBERO init states (constant within an episode)
+        "init_state_id": {
+            "dtype": "int64",
+            "shape": (1,),
+            "names": None,
+        },
     }
 
 
@@ -98,7 +115,7 @@ def extract_frame_image(
     img = None
 
     # Try processed observation format (observation.images.*)
-    for key in obs.keys():
+    for key in obs:
         if key.startswith("observation.images."):
             img = obs[key]
             if isinstance(img, torch.Tensor):
@@ -224,17 +241,33 @@ def generate_single_episode(
     perturb_prob: float,
     perturb_scale: float,
     max_steps: int | None = None,
+    task_episode: int | None = None,
 ) -> dict | None:
     """Generate a single episode using the VLA policy.
 
+    Args:
+        task_episode: Index of this episode among the episodes of its task.
+            The episode starts from init state task_episode % n_init_states.
+            None keeps lerobot's default (init state 0).
+
     Returns:
-        Dict with observations, actions, task_description, success, n_steps. Or None on failure.
+        Dict with observations, actions, task_description, success, n_steps,
+        init_state_id, n_init_states. Or None on failure.
     """
     try:
         envs = make_env(cfg=env_cfg, n_envs=1, use_async_envs=False)
         vec_env = envs[suite][task_id]
     except Exception as e:
         logging.warning(f"Failed to create env for {suite}/task {task_id}: {e}")
+        return None
+
+    try:
+        n_states = n_init_states(inner_libero_envs(vec_env)[0])
+        init_state_id = 0 if task_episode is None else init_state_for_episode(task_episode, n_states)
+        set_vec_env_init_state(vec_env, init_state_id)
+    except Exception as e:
+        logging.warning(f"Failed to set the init state for {suite}/task {task_id}: {e}")
+        vec_env.close()
         return None
 
     try:
@@ -272,6 +305,8 @@ def generate_single_episode(
             "seed": seed,
             "perturb_prob": perturb_prob,
             "perturb_scale": perturb_scale,
+            "init_state_id": init_state_id,
+            "n_init_states": n_states,
         }
     except Exception as e:
         logging.warning(f"Error generating episode {suite}/task {task_id}: {e}")
@@ -314,6 +349,8 @@ def construct_dataset(
     logging.info(f"Suite/task pairs: {len(suite_task_pairs)} combinations")
 
     pair_cycle = itertools.cycle(suite_task_pairs)
+    # Per-task episode counter: episode k of a task starts from init state k % n_init_states
+    task_episode_counts = dict.fromkeys(suite_task_pairs, 0)
 
     # Load policy once
     logging.info(f"Loading policy from {policy_path}...")
@@ -384,6 +421,8 @@ def construct_dataset(
 
     for ep_idx in tqdm(range(n_episodes), desc="Generating episodes"):
         suite, task_id = next(pair_cycle)
+        task_episode = task_episode_counts[(suite, task_id)]
+        task_episode_counts[(suite, task_id)] += 1
 
         # Random perturbation parameters
         seed = random.randint(0, 10000)
@@ -391,7 +430,7 @@ def construct_dataset(
         perturb_scale = random.uniform(0, 0.3)
 
         logging.info(
-            f"Episode {ep_idx}: suite={suite}, task={task_id}, "
+            f"Episode {ep_idx}: suite={suite}, task={task_id}, task_episode={task_episode}, "
             f"seed={seed}, perturb_prob={perturb_prob:.3f}, perturb_scale={perturb_scale:.3f}"
         )
 
@@ -410,11 +449,16 @@ def construct_dataset(
             perturb_prob=perturb_prob,
             perturb_scale=perturb_scale,
             max_steps=max_steps,
+            task_episode=task_episode,
         )
 
         if episode is None:
             skipped_count += 1
             continue
+        logging.info(
+            f"Episode {ep_idx}: init_state_id={episode['init_state_id']} "
+            f"of {episode['n_init_states']}, success={episode['success']}"
+        )
 
         # Extract and store frames
         observations = episode["observations"]
@@ -435,6 +479,7 @@ def construct_dataset(
                 "observation.images.primary": img,
                 "observation.images.wrist": wrist_img if wrist_img is not None else np.zeros((*img_size, 3), dtype=np.uint8),
                 "action": np.array(actions[frame_idx], dtype=np.float32),
+                "init_state_id": np.array([episode["init_state_id"]], dtype=np.int64),
                 "task": task_description,
             }
 
@@ -456,7 +501,7 @@ def construct_dataset(
     lerobot_dataset.finalize()
 
     elapsed = time.time() - start_time
-    logging.info(f"Dataset construction complete!")
+    logging.info("Dataset construction complete!")
     logging.info(f"  Total episodes: {episode_count}")
     logging.info(f"  Skipped: {skipped_count}")
     logging.info(f"  Time elapsed: {elapsed:.1f}s")
