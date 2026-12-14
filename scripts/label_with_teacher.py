@@ -8,16 +8,18 @@ Phase 4.4 of review/REWARD_IMPL_PLAN.md. Two sources:
             same code path as `lerobot-score` (lerobot >= 0.7.1:
             make_reward_model -> make_frame_scorer -> score_dataset), which
             writes `<root>/scores/<score_name>.parquet`, then exports it.
-  frames    Real branched frames written by the branching harness, as .npz
-            files (see load_branch_file). Scored with the same per-frame rule
-            as lerobot's RobometerFrameScorer: each frame is predicted from
+  branching Real branched frames from the branching harness's generated
+            dataset (candidates.parquet + latents/anchor_*.npz; see
+            label_branching_dataset). Scored with the same per-frame rule as
+            lerobot's RobometerFrameScorer: each frame is predicted from
             `num_subsampled_frames` (4) frames spread over the prefix ending at
             it, and the prediction at the last of them is kept.
 
 Output (one parquet per source), read by the latent head's training code:
 
     episode_index int64, frame_index int64, progress float32,
-    success_probability float32   (+ source-specific id columns)
+    success_probability float32   (+ index for datasets; anchor_id,
+    candidate_id, future_index for branched frames)
 
 The parquet's schema metadata (key b"teacher_labels") and a sidecar
 `<out>.json` record the dataset id and resolved revision (commit sha), the
@@ -33,7 +35,7 @@ Examples (GPU, after the lerobot >= 0.7.1 upgrade):
         --out labels/robometer_libero_failures.parquet
     python scripts/label_with_teacher.py dataset --repo-id local/pi05_rollouts \
         --root data/rollouts/pi05_libero10 --out labels/robometer_pi05.parquet
-    python scripts/label_with_teacher.py frames --frames-dir outputs/branching/libero/frames \
+    python scripts/label_with_teacher.py branching --branching-dir outputs/branching/libero10 \
         --out labels/robometer_branches.parquet
 """
 
@@ -201,21 +203,6 @@ def label_dataset(args) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def load_branch_file(path: Path) -> dict:
-    """One branch: `frames` uint8 [T, H, W, 3] in time order (real prefix from
-    the episode start, then the executed branch), `task` str; optional
-    `anchor_id`, `candidate_id`, `frame_index` [T] (env step of each frame)."""
-    with np.load(path, allow_pickle=False) as z:
-        d = {k: z[k] for k in z.files}
-    if "frames" not in d or "task" not in d:
-        raise ValueError(f"{path}: needs arrays 'frames' and 'task'")
-    frames = d["frames"]
-    if frames.dtype != np.uint8 or frames.ndim != 4 or frames.shape[-1] != 3:
-        raise ValueError(f"{path}: frames must be uint8 [T, H, W, 3], got {frames.dtype} {frames.shape}")
-    d["task"] = str(d["task"])
-    return d
-
-
 def subsample_prefix_indices(num_frames: int, k: int) -> list[np.ndarray]:
     """lerobot RobometerFrameScorer rule: for frame i, k indices
     np.linspace(0, i, k) truncated to int (repeats allowed early on)."""
@@ -229,65 +216,88 @@ def score_frames_per_prefix(
     num_subsampled_frames: int = 4,
     batch_size: int = 32,
     image_flip: str = "none",
+    targets: Sequence[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Per-frame (progress, success_probability) [T] for one trajectory."""
+    """(progress, success_probability) at each target frame (default: every
+    frame) of one trajectory [T, H, W, 3] uint8, each predicted from the
+    prefix ending at it."""
     frames = flip_frames(frames, image_flip)
     idx = subsample_prefix_indices(frames.shape[0], num_subsampled_frames)
-    prog = np.empty(frames.shape[0], dtype=np.float32)
-    succ = np.empty(frames.shape[0], dtype=np.float32)
+    targets = list(range(frames.shape[0])) if targets is None else list(targets)
+    prog = np.empty(len(targets), dtype=np.float32)
+    succ = np.empty(len(targets), dtype=np.float32)
     with torch.no_grad():
-        for s in range(0, len(idx), batch_size):
-            e = min(s + batch_size, len(idx))
-            batch = torch.stack([frames[torch.from_numpy(idx[i])] for i in range(s, e)])
+        for s in range(0, len(targets), batch_size):
+            e = min(s + batch_size, len(targets))
+            batch = torch.stack([frames[torch.from_numpy(idx[targets[i]])] for i in range(s, e)])
             p, q = backend(batch, [task] * (e - s))
             prog[s:e] = p[:, -1].float().cpu().numpy()
             succ[s:e] = q[:, -1].float().cpu().numpy()
     return prog, succ
 
 
-def label_branch_files(
-    files: Sequence[Path],
+def label_branching_dataset(
+    branching_dir: Path,
     backend,
     num_subsampled_frames: int = 4,
     batch_size: int = 32,
     image_flip: str = "none",
+    split: str | None = None,
 ) -> pa.Table:
-    """Label table for branch files; episode_index is the file's position in
-    the sorted list, and the file name, anchor and candidate ids are kept."""
-    tables = []
-    for ep, path in enumerate(files):
-        d = load_branch_file(path)
-        frames = torch.from_numpy(d["frames"])
-        prog, succ = score_frames_per_prefix(frames, d["task"], backend, num_subsampled_frames,
-                                             batch_size, image_flip)
-        n = len(prog)
-        fidx = d["frame_index"].astype(np.int64) if "frame_index" in d else np.arange(n, dtype=np.int64)
-        tables.append(pa.table({
-            "episode_index": np.full(n, ep, dtype=np.int64),
-            "frame_index": fidx,
-            "progress": prog,
-            "success_probability": succ,
-            "source_file": [path.name] * n,
-            "anchor_id": np.full(n, int(d.get("anchor_id", -1)), dtype=np.int64),
-            "candidate_id": np.full(n, int(d.get("candidate_id", -1)), dtype=np.int64),
-        }))
+    """Teacher labels for the real future frames of every branched candidate.
+
+    Reads the branching harness's output (scripts/branching_validation.py
+    generate). Each candidate's trajectory is first_frame + history_frames
+    (ending at t) + real_frames[latent_index][1:]; the h future frames (dream
+    offsets, offset 0 = t) are the targets. episode_index numbers the
+    candidates in table order, frame_index is the position in that trajectory
+    and future_index the dream offset index.
+    """
+    from scripts.robometer_real_frame_gate import _npz_path, read_candidates
+
+    df = read_candidates(branching_dir)
+    if split is not None and "split" in df:
+        df = df[df["split"] == split]
+    df = df.sort_values(["anchor_id", "candidate_id"])
+    tables, ep = [], 0
+    for _, g in df.groupby("anchor_id", sort=True):
+        with np.load(_npz_path(branching_dir, str(g["latent_file"].iloc[0])), allow_pickle=False) as z:
+            prefix = np.concatenate([z["first_frame"][None], z["history_frames"]], axis=0)
+            real = z["real_frames"]
+        for row in g.itertuples(index=False):
+            future = real[int(row.latent_index)]
+            traj = torch.from_numpy(np.concatenate([prefix, future[1:]], axis=0))
+            n_p, h = len(prefix), len(future)
+            targets = list(range(n_p - 1, n_p - 1 + h))  # frame t (offset 0), then the future
+            prog, succ = score_frames_per_prefix(traj, str(row.task), backend, num_subsampled_frames,
+                                                 batch_size, image_flip, targets)
+            tables.append(pa.table({
+                "episode_index": np.full(h, ep, dtype=np.int64),
+                "frame_index": np.asarray(targets, dtype=np.int64),
+                "progress": prog,
+                "success_probability": succ,
+                "anchor_id": np.full(h, int(row.anchor_id), dtype=np.int64),
+                "candidate_id": np.full(h, int(row.candidate_id), dtype=np.int64),
+                "future_index": np.arange(h, dtype=np.int64),
+            }))
+            ep += 1
     if not tables:
-        raise ValueError("no branch files to label")
+        raise ValueError(f"no candidates to label in {branching_dir}")
     return pa.concat_tables(tables)
 
 
-def label_frames(args) -> Path:
-    files = sorted(Path(args.frames_dir).glob(args.pattern))
-    if not files:
-        raise SystemExit(f"no files matching {args.pattern} in {args.frames_dir}")
+def label_branching(args) -> Path:
     ckpt_rev = resolve_revision(args.checkpoint, args.checkpoint_revision, "model")
     backend = LerobotRobometerBackend(args.checkpoint, ckpt_rev, args.device)
-    table = label_branch_files(files, backend, args.num_subsampled_frames, args.batch_size,
-                               args.image_flip)
+    d = Path(args.branching_dir)
+    table = label_branching_dataset(d, backend, args.num_subsampled_frames, args.batch_size,
+                                    args.image_flip, None if args.split == "all" else args.split)
+    meta_path = d / "meta.json"
     meta = {
-        "source": "branch_frames",
-        "frames_dir": str(Path(args.frames_dir).resolve()),
-        "n_files": len(files),
+        "source": "branching_dataset",
+        "branching_dir": str(d.resolve()),
+        "branching_meta": json.loads(meta_path.read_text()) if meta_path.exists() else None,
+        "split": args.split,
         "checkpoint": {"id": args.checkpoint, "revision": ckpt_rev},
         "lerobot_version": backend.lerobot_version,
         "image_flip": args.image_flip,
@@ -325,13 +335,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     d.add_argument("--score-name", default=None)
     d.add_argument("--overwrite", action="store_true")
 
-    f = sub.add_parser("frames", help="label real branched frames (.npz) from the branching harness")
+    f = sub.add_parser("branching", help="label real branched frames from the branching harness")
     common(f)
-    f.add_argument("--frames-dir", required=True)
-    f.add_argument("--pattern", default="*.npz")
+    f.add_argument("--branching-dir", required=True,
+                   help="output dir of `scripts/branching_validation.py generate`")
+    f.add_argument("--split", default="all", help="anchor split to label ('all' for every split)")
 
     args = ap.parse_args(argv)
-    out = label_dataset(args) if args.source == "dataset" else label_frames(args)
+    out = label_dataset(args) if args.source == "dataset" else label_branching(args)
     print(f"[label] wrote {out} and {out.with_suffix('.json')}")
 
 

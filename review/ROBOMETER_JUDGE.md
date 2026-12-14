@@ -5,9 +5,9 @@ Date: 2026-12-14. Code for phases 4.2 to 4.4 of `review/REWARD_IMPL_PLAN.md`. No
 | File | Role |
 |---|---|
 | `reward/pixel_judge.py` | `RobometerJudge` (a `RewardModel`, best-of-N only), `LerobotRobometerBackend`, the `agreement()` veto helper |
-| `scripts/label_with_teacher.py` | Teacher labels for LeRobot datasets (through lerobot's scoring workflow) and for branched real frames (`.npz`) |
-| `scripts/robometer_real_frame_gate.py` | Gates T0 and T1 on real LIBERO frames; T1 drives a `Brancher` |
-| `tests/test_pixel_judge.py` | 14 CPU tests, no downloads |
+| `scripts/label_with_teacher.py` | Teacher labels for LeRobot datasets (through lerobot's scoring workflow) and for the real branched frames of the branching harness |
+| `scripts/robometer_real_frame_gate.py` | Gates T0 and T1 on real LIBERO frames; T1 reads the branching harness's generated dataset |
+| `tests/test_pixel_judge.py` | 15 CPU tests, no downloads |
 
 `reward/base.py` is unchanged.
 
@@ -101,17 +101,24 @@ It writes `t0_flip_{none,180}_summary.json` and per-episode `*_rows.jsonl` files
 
 The two datasets differ in camera, resolution and fps, so the AUROC also contains a domain difference. `--frame-size 224` (the default) evens out the resolution only. Repeat T0 on pi0.5 rollouts, where successes and failures come from one pipeline, once they exist as LeRobot datasets.
 
-**Gate T1** (needs a LIBERO `Brancher`, phase 4.1):
+**Gate T1** (needs a LIBERO branching dataset, phase 4.1). First generate the dataset with the branching harness (`feat/branching-harness`, `review/BRANCHING_HARNESS.md` there):
 
 ```bash
-python scripts/robometer_real_frame_gate.py t1 --brancher envs.branching:make_libero_brancher --brancher-kwargs '{"suite": "libero_10", "anchors_per_task": 10}' --image-flip none --mode progress_delta --out outputs/robometer_gate/t1
+python scripts/branching_validation.py generate --out_dir outputs/branching/libero10
 ```
 
-`--brancher` is `module:factory`; the factory name above is a placeholder until `envs/branching.py` exists. The gate expects this structural protocol:
+The flags for LIBERO are whatever that harness takes for its LIBERO `Brancher`. Then run the gate:
 
-- `anchors()` yields objects with `.anchor_id`, `.task` and `.prefix_frames` (uint8 `[P, H, W, 3]`), plus an optional `.default_index`;
-- `candidates(anchor)` returns the action chunks, with index 0 as the policy's default;
-- `branch(anchor, chunk)` returns `.frames` (uint8 `[k, H, W, 3]`, the real frames at the dream offsets, with frame 0 at t), `.g_out`, and an optional `.g_short`.
+```bash
+python scripts/robometer_real_frame_gate.py t1 --branching-dir outputs/branching/libero10 --split test --image-flip none --mode progress_delta --out outputs/robometer_gate/t1
+```
+
+What the gate reads from the dataset:
+
+- `candidates.parquet` (or `rows/anchor_*.parquet` of an unfinished run): `anchor_id, candidate_id, source, G_out, G_short, task, split, latent_file, latent_index`.
+- `latents/anchor_<id>.npz`: `first_frame`, `history_frames` (oldest first, ending at t) and `real_frames [Nc, h, H, W, 3]` (real futures at the dream offsets, offset 0 = t).
+- The judge prefix is `first_frame` plus `--n-history` (2) frames spread over `history_frames`, with the newest kept. Each candidate's future is `real_frames[latent_index]`.
+- By default only the core 16 candidates (`policy_default, policy, perturb, hold, reverse`) on `split == "test"` are scored. `--all-sources` adds the `policy_sweep` extras, and `--split all` uses every split. The policy default is the `policy_default` row.
 
 Pass (plan 4.3): `pass_spearman` (the CI lower bound of the within-anchor Spearman with `G_out` is above 0) and `pass_top1` (regret minus random-of-N regret has a CI below 0). If T1 fails, Robometer stays an episode-level detector and teacher, and the judge condition is dropped.
 
@@ -130,14 +137,14 @@ python scripts/label_with_teacher.py dataset --repo-id local/pi05_libero_rollout
 ```
 
 ```bash
-python scripts/label_with_teacher.py frames --frames-dir outputs/branching/libero/frames --out labels/robometer_branches.parquet
+python scripts/label_with_teacher.py branching --branching-dir outputs/branching/libero10 --split all --out labels/robometer_branches.parquet
 ```
 
 - Use the orientation chosen in T0 for `--image-flip`.
 - `--episodes 0 1 2 ...` limits a run, and rerunning the same command resumes an interrupted one (lerobot stages scores episode by episode).
-- Output columns: `episode_index, frame_index, progress, success_probability`. Datasets add `index`; branch frames add `source_file, anchor_id, candidate_id`.
+- Output columns: `episode_index, frame_index, progress, success_probability`. Datasets add `index`; branched frames add `anchor_id, candidate_id, future_index`.
 - The dataset and checkpoint revisions are resolved to commit shas before loading. They are recorded in the parquet schema metadata (`teacher_labels`) and in `<out>.json`, together with the lerobot version, image key, flip and lerobot's own score provenance.
-- Branch files are `.npz` with `frames` (uint8 `[T, H, W, 3]`, from the episode start to the end of the branch) and `task`, plus optional `anchor_id`, `candidate_id` and `frame_index`. The branching harness must write this format, or the loader must be adapted (see section 5).
+- Branched frames: each candidate's trajectory is `first_frame + history_frames + real_frames[latent_index][1:]`. The labelled frames are frame t and the future frames at the dream offsets (`future_index` 0 to h-1), each predicted from 4 frames spread over the trajectory up to it, as in lerobot's scorer. `episode_index` numbers the candidates. The harness's `meta.json` is copied into the label metadata.
 
 ## 4. Memory and latency (estimates, not measured)
 
@@ -151,7 +158,8 @@ All figures are **estimates** from the parameter count, the token counts and the
 | Judge, N = 16 | about 13 to 16 GB; roughly double the time; use `max_batch=8` on a 16 GB card |
 | LIBERO episode, about 50 decisions at N = 8 | about 0.5 to 2.5 min of judge time |
 | T0, 200 episodes x 3 forwards x 2 orientations | 10 to 30 min of GPU time, plus video decoding |
-| T1, 80 anchors x 16 candidates | a few minutes for the judge; the brancher's simulator continuations dominate |
+| T1, 80 anchors x 16 candidates | a few minutes for the judge (the simulator work happens earlier, in the harness's `generate`) |
+| Labels, branched frames (80 anchors x 16 candidates x 5 frames) | about 6,400 predictions, well under 1 GPU-hour |
 | Labels, `libero_plus` (2.24M frames, 4 frames per prediction, batch 32) | 10 to 25 GPU-hours, plus decoding every frame of every episode |
 | Labels, `libero_failures` (216k frames) | 1 to 3 GPU-hours |
 
@@ -159,6 +167,7 @@ The judge and the world model can share one GPU of at least 40 GB. On a 24 GB ca
 
 ## 5. Reconciliation with the other tracks
 
-- **`Brancher`**: `envs/branching.py` did not exist on any branch when this was written, so the gate defines the structural protocol above. When the branching track lands, adapt `collect_anchor()` or the track's object, whichever is smaller. The `.npz` branch-frame format for labelling needs the same agreement.
-- **Metrics**: `reward/metrics.py` did not exist either. `auroc`, `spearman`, `kendall` (tau-b), `bootstrap_ci` and `top1` are local to `scripts/robometer_real_frame_gate.py`; move them there once it exists.
+- **Branching harness**: the gate and the labeller read the dataset written by `scripts/branching_validation.py generate` (format from the branching track's notes, schema `branching-v0-provisional`). If that schema changes, `load_branching_anchors()` and `read_candidates()` in the gate script are the only readers to update.
+- **Metrics**: the gate imports `auroc, bootstrap_mean, kendall, spearman, top1` from `reward/metrics.py` when that module exists (it is on `feat/branching-harness`), and otherwise uses local copies with the same definitions. The tests pass with either version.
+- **`evaluate` in the harness**: plugging the judge into the harness's own `REWARD_BUILDERS` needs that harness to put `task` and `prefix_frames` into its `RewardContext`, which it does not do yet. This gate script avoids the dependency.
 - **Closed loop**: wiring `--reward robometer_judge` and `--veto robometer` into `scripts/closed_loop_eval.py` is phase 6, not done here. It must set `ctx.task` and `ctx.prefix_frames` (`FrameBuffer(raw_history=...)`) and handle point 1 of section 2.

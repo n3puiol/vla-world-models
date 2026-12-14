@@ -6,6 +6,7 @@ import json
 from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -271,60 +272,77 @@ def test_export_lerobot_scores_schema(tmp_path):
     assert json.loads(out.with_suffix(".json").read_text())["dataset"]["repo_id"] == "lerobot/libero_plus"
 
 
-def test_label_branch_files_per_prefix_rule(tmp_path):
-    for k in range(2):
-        frames = np.zeros((6, 8, 8, 3), dtype=np.uint8)
-        frames[:, 0, 0, 0] = np.arange(6) * 10 + k
-        np.savez(tmp_path / f"branch_{k}.npz", frames=frames, task="open the drawer",
-                 anchor_id=3, candidate_id=k)
-    backend = FakeBackend()
-    files = sorted(tmp_path.glob("*.npz"))
-    table = lwt.label_branch_files(files, backend, num_subsampled_frames=4, batch_size=4)
-    assert table.num_rows == 12
-    out = lwt.write_labels(table, tmp_path / "branches.parquet", {"source": "branch_frames"})
-    got = pq.read_table(out).to_pandas()
-    assert list(got.columns[:4]) == list(lwt.LABEL_COLUMNS)
-    # the prediction kept for frame i is the one at frame i (last of linspace(0, i, 4))
-    ep1 = got[got.episode_index == 1]
-    assert np.allclose(ep1.progress, (np.arange(6) * 10 + 1) / 255.0)
-    assert set(got.candidate_id) == {0, 1} and set(got.anchor_id) == {3}
-    # each call carries 4 subsampled frames per target frame
-    assert all(c[0].shape[1] == 4 for c in backend.calls)
+# ---------------------------------------------------------------- branching dataset
+
+SOURCES = ["policy_default", "policy", "perturb", "perturb", "hold", "reverse", "policy_sweep"]
 
 
-# ---------------------------------------------------------------- gate
+def _write_branching_dir(root):
+    """Fake output of `branching_validation.py generate`: 4 anchors (3 test,
+    1 train), 7 candidates each. Candidate c ends at progress pixel 10*c, so
+    the judge ranks by c; G_out = c with candidates 4 and 5 swapped. Frames
+    are stored in reverse candidate order to check latent_index."""
+    (root / "latents").mkdir(parents=True)
+    rows = []
+    for a in range(4):
+        first = np.full((8, 8, 3), 1, dtype=np.uint8)
+        hist = np.zeros((16, 8, 8, 3), dtype=np.uint8)
+        hist[:, 0, 0, 0] = 100 + np.arange(16)
+        real = np.zeros((7, 5, 8, 8, 3), dtype=np.uint8)
+        for c in range(7):
+            li = 6 - c
+            real[li, :, 0, 0, 0] = [115, 2, 4, 6, 10 * c]
+            rows.append({"anchor_id": a, "candidate_id": c, "source": SOURCES[c],
+                         "G_out": {4: 5.0, 5: 4.0}.get(c, float(c)), "G_short": float(c),
+                         "task": "put the bowl on the plate", "split": "train" if a == 3 else "test",
+                         "latent_file": f"latents/anchor_{a:05d}.npz", "latent_index": li})
+        np.savez(root / "latents" / f"anchor_{a:05d}.npz", first_frame=first, history_frames=hist,
+                 real_frames=real)
+    pd.DataFrame(rows).to_parquet(root / "candidates.parquet")
+    (root / "meta.json").write_text(json.dumps({"layout": {"future_offsets": [0, 3, 6, 9, 12]}}))
+    return root
 
 
-class _FakeBrancher:
-    """Candidate c ends at progress pixel 10*c (judge ranks by c); G_out = c
-    except two swapped candidates, so the ranking is good but not perfect."""
-
-    def anchors(self):
-        for a in range(4):
-            prefix = torch.zeros(3, 8, 8, 3, dtype=torch.uint8)
-            yield SimpleNamespace(anchor_id=a, task="put the bowl on the plate", prefix_frames=prefix)
-
-    def candidates(self, anchor):
-        return list(range(6))
-
-    def branch(self, anchor, c):
-        f = torch.zeros(5, 8, 8, 3, dtype=torch.uint8)
-        f[:, 0, 0, 0] = torch.tensor([0, 2, 4, 6, 10 * c])
-        g = {4: 5.0, 5: 4.0}.get(c, float(c))
-        return SimpleNamespace(frames=f, g_out=g, g_short=float(c))
+def test_load_branching_anchors_prefix_frames_and_filters(tmp_path):
+    d = _write_branching_dir(tmp_path / "D")
+    anchors = gate.load_branching_anchors(d)
+    assert [a["anchor_id"] for a in anchors] == [0, 1, 2]  # test split only
+    a = anchors[0]
+    assert a["frames"].shape == (6, 5, 8, 8, 3) and a["frames"].dtype == torch.uint8  # no policy_sweep
+    assert a["frames"][:, -1, 0, 0, 0].tolist() == [0, 10, 20, 30, 40, 50]  # latent_index respected
+    assert a["prefix"][:, 0, 0, 0].tolist() == [1, 100, 115]  # first frame, history spread, newest kept
+    assert a["default"] == 0 and a["sources"][0] == "policy_default"
+    everything = gate.load_branching_anchors(d, split=None, sources=None)
+    assert len(everything) == 4 and everything[0]["frames"].shape[0] == 7
 
 
-def test_gate_t1_with_fake_brancher():
-    b = _FakeBrancher()
-    assert isinstance(b, gate.Brancher)
-    anchors = [gate.collect_anchor(b, a) for a in b.anchors()]
+def test_gate_t1_on_branching_dataset(tmp_path):
+    anchors = gate.load_branching_anchors(_write_branching_dir(tmp_path / "D"))
     judge, backend = _judge()
     summary, rows = gate.run_t1(judge, anchors)
-    assert len(backend.calls) == 4  # one batched forward per anchor
+    assert len(backend.calls) == 3  # one batched forward per anchor
+    assert backend.calls[0][0].shape[:2] == (6, 8)  # 3 prefix + 5 future frames
     assert 0.8 < summary["spearman_g_out"]["mean"] < 1.0
     assert summary["regret_g_out"]["mean"] == pytest.approx(1.0)  # picks c=5, best is c=4
     assert summary["spearman_g_short"]["mean"] == pytest.approx(1.0)
-    assert summary["pass_spearman"]
+    assert summary["pass_spearman"] and summary["n_anchors"] == 3
+
+
+def test_label_branching_dataset_schema_and_targets(tmp_path):
+    d = _write_branching_dir(tmp_path / "D")
+    backend = FakeBackend()
+    table = lwt.label_branching_dataset(d, backend, num_subsampled_frames=4, batch_size=4, split="test")
+    assert table.num_rows == 3 * 7 * 5
+    out = lwt.write_labels(table, tmp_path / "branches.parquet", {"source": "branching_dataset"})
+    got = pq.read_table(out)
+    assert got.column_names[:4] == list(lwt.LABEL_COLUMNS)
+    assert got.schema.field("progress").type == pa.float32()
+    df = got.to_pandas()
+    c3 = df[(df.anchor_id == 0) & (df.candidate_id == 3)].sort_values("future_index")
+    # 17 prefix frames (first + 16 history); targets are frame t and the 4 future frames
+    assert c3.frame_index.tolist() == [16, 17, 18, 19, 20]
+    assert np.allclose(c3.progress, np.array([115, 2, 4, 6, 30]) / 255.0)
+    assert all(c[0].shape[1] == 4 for c in backend.calls)  # 4 subsampled frames per prediction
 
 
 def test_gate_t0_metrics():

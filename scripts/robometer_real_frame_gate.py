@@ -16,36 +16,37 @@ T0 (episode level, LeRobot datasets of successes and failures):
     start (must not rise);
   - each of the above with image_flip "none" and "180", to pick the orientation.
 
-T1 (within-anchor ranking on real branched futures from a Brancher):
-  - Spearman and Kendall tau-b between the judge score and G_out (and G_short
-    when present), per anchor, then mean with a bootstrap CI over anchors;
+T1 (within-anchor ranking on real branched futures). Reads the dataset that
+the branching harness writes with
+`python scripts/branching_validation.py generate --out_dir D` (Brancher in
+envs/branching.py; layout in review/BRANCHING_HARNESS.md on that branch):
+    D/candidates.parquet (or D/rows/anchor_*.parquet): one row per candidate
+        (anchor_id, candidate_id, source, G_out, G_short, task, split,
+        latent_file, latent_index, ...); the policy default has
+        source == "policy_default"
+    D/latents/anchor_<id>.npz: first_frame [H, W, 3], history_frames
+        [k, H, W, 3] (oldest first, ending at t), real_frames [Nc, h, H, W, 3]
+        (real futures at the dream offsets, offset 0 = t), all uint8
+  The judge prefix is first_frame plus `--n-history` frames spread over
+  history_frames (the newest kept); each candidate's future is
+  real_frames[latent_index]. Metrics, per anchor, then mean with a bootstrap
+  CI over anchors:
+  - Spearman and Kendall tau-b between the judge score and G_out (and G_short);
   - top-1 regret G(best) - G(argmax judge), against the default chunk's and
-    the expected random-candidate regret; fraction of anchors where the
-    judge's choice beats the default in truth.
+    the expected random-candidate regret; how often the judge's choice beats
+    the default in truth.
   Pass (plan 4.3): mean Spearman with G_out above 0 with the CI excluding 0
   (the options doc suggests about 0.2), and top-1 better than random.
 
-Brancher (structural; reconcile with envs/branching.py when it lands):
-
-    brancher.anchors() -> iterable of anchors with
-        .anchor_id, .task (str), .prefix_frames (uint8 [P, H, W, 3]: episode
-        first frame + real history, newest last), optional .default_index (0)
-    brancher.candidates(anchor) -> list of action chunks (index 0 = policy default)
-    brancher.branch(anchor, chunk) -> result with
-        .frames (uint8 [k, H, W, 3]: real frames at the dream offsets, frame 0 = t),
-        .g_out (float), optional .g_short (float)
-
-Build one with `--brancher module:factory` (called with --brancher-kwargs as
-keyword arguments). Metric functions are local; move them to reward/metrics.py
-when the branching track adds it.
+Metrics come from reward/metrics.py (branching track) when it is importable,
+otherwise from the local copies below, which follow the same definitions.
 
 Examples (GPU, after the lerobot >= 0.7.1 upgrade):
 
     python scripts/robometer_real_frame_gate.py t0 \
         --success-repo lerobot/libero_10_image --failure-repo n3puiol/libero_failures_lerobot \
         --n-episodes 100 --out outputs/robometer_gate/t0
-    python scripts/robometer_real_frame_gate.py t1 --brancher envs.branching:make_libero_brancher \
-        --brancher-kwargs '{"suite": "libero_10", "anchors_per_task": 10}' \
+    python scripts/robometer_real_frame_gate.py t1 --branching-dir outputs/branching/libero10 \
         --image-flip none --out outputs/robometer_gate/t1
 """
 
@@ -53,16 +54,15 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import importlib
 import json
 import math
 import sys
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
+import pandas as pd
 import torch
 from scipy import stats
 
@@ -72,12 +72,26 @@ from reward.pixel_judge import DEFAULT_CHECKPOINT, FLIPS, RobometerJudge, even_i
 from scripts.label_with_teacher import KNOWN_IMAGE_KEYS  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# Metrics (local; reconcile with reward/metrics.py)
+# Metrics: reward/metrics.py when present, else local copies with the same
+# definitions (NaN on constant input, tie-aware top-1, percentile bootstrap)
 # ---------------------------------------------------------------------------
 
 
-def auroc(scores: Sequence[float], labels: Sequence[int]) -> float:
-    """Area under the ROC curve (Mann-Whitney U, ties count one half)."""
+def _degenerate(x: np.ndarray, y: np.ndarray) -> bool:
+    return len(x) < 2 or np.ptp(x) == 0 or np.ptp(y) == 0
+
+
+def _spearman(x, y) -> float:
+    x, y = np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
+    return math.nan if _degenerate(x, y) else float(stats.spearmanr(x, y).statistic)
+
+
+def _kendall(x, y) -> float:
+    x, y = np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
+    return math.nan if _degenerate(x, y) else float(stats.kendalltau(x, y).statistic)
+
+
+def _auroc(scores, labels) -> float:
     s = np.asarray(scores, dtype=np.float64)
     y = np.asarray(labels).astype(bool)
     n_pos, n_neg = int(y.sum()), int((~y).sum())
@@ -87,53 +101,31 @@ def auroc(scores: Sequence[float], labels: Sequence[int]) -> float:
     return float((ranks[y].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
 
 
-def spearman(a: Sequence[float], b: Sequence[float]) -> float:
-    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
-    if len(a) < 3 or np.ptp(a) == 0 or np.ptp(b) == 0:
-        return math.nan
-    return float(stats.spearmanr(a, b).statistic)
-
-
-def kendall(a: Sequence[float], b: Sequence[float]) -> float:
-    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
-    if len(a) < 3 or np.ptp(a) == 0 or np.ptp(b) == 0:
-        return math.nan
-    return float(stats.kendalltau(a, b).statistic)  # tau-b
-
-
-def bootstrap_ci(values: Sequence[float], n_boot: int = 2000, alpha: float = 0.05,
-                 seed: int = 0) -> tuple[float, float, float]:
-    """(mean, lo, hi) over the finite values, percentile bootstrap."""
-    v = np.asarray([x for x in values if np.isfinite(x)], dtype=np.float64)
-    if len(v) == 0:
-        return math.nan, math.nan, math.nan
-    rng = np.random.default_rng(seed)
-    boots = rng.choice(v, size=(n_boot, len(v)), replace=True).mean(axis=1)
-    return float(v.mean()), float(np.quantile(boots, alpha / 2)), float(np.quantile(boots, 1 - alpha / 2))
-
-
-def top1(scores: Sequence[float], truth: Sequence[float], default: int = 0) -> dict[str, float]:
-    """Regret of the judge's pick, of the default and of a random pick."""
+def _top1(scores, truth, default_index: int = 0) -> dict[str, float]:
     s, g = np.asarray(scores, dtype=np.float64), np.asarray(truth, dtype=np.float64)
-    pick = int(np.argmax(s))
     best = g.max()
-    return {
-        "regret": float(best - g[pick]),
-        "regret_default": float(best - g[default]),
-        "regret_random": float(best - g.mean()),
-        "beats_default": float(g[pick] > g[default]),
-        "pick": pick,
-    }
+    chosen = g[np.flatnonzero(s == s.max())].mean()  # score ties: mean truth of the tied set
+    d = g[default_index]
+    return {"regret": float(best - chosen), "regret_default": float(best - d),
+            "regret_random": float(best - g.mean()),
+            "beats_default": float(0.5 if chosen == d else float(chosen > d)),
+            "gain_vs_default": float(chosen - d)}
 
 
-def summarize(rows: list[dict], keys: Sequence[str]) -> dict[str, dict[str, float]]:
-    out = {}
-    for k in keys:
-        vals = [r[k] for r in rows if k in r]
-        mean, lo, hi = bootstrap_ci(vals)
-        out[k] = {"mean": mean, "ci_lo": lo, "ci_hi": hi,
-                  "n": int(sum(np.isfinite(v) for v in vals))}
-    return out
+def _bootstrap_mean(values, n_boot: int = 2000, alpha: float = 0.05, seed: int = 0) -> dict[str, float]:
+    v = np.asarray(values, dtype=np.float64)
+    v = v[np.isfinite(v)]
+    if len(v) == 0:
+        return {"mean": math.nan, "lo": math.nan, "hi": math.nan, "n": 0}
+    idx = np.random.default_rng(seed).integers(0, len(v), size=(n_boot, len(v)))
+    lo, hi = np.quantile(v[idx].mean(axis=1), [alpha / 2, 1 - alpha / 2])
+    return {"mean": float(v.mean()), "lo": float(lo), "hi": float(hi), "n": len(v)}
+
+
+try:
+    from reward.metrics import auroc, bootstrap_mean, kendall, spearman, top1
+except ImportError:
+    auroc, bootstrap_mean, kendall, spearman, top1 = _auroc, _bootstrap_mean, _kendall, _spearman, _top1
 
 
 # ---------------------------------------------------------------------------
@@ -180,7 +172,8 @@ def run_t0(judge: RobometerJudge, episodes: list[Episode], seed: int = 0) -> tup
         "n_failure": int(len(labels) - sum(labels)),
         "auroc_success_prob": auroc([r["success_prob_last"] for r in rows], labels),
         "auroc_progress": auroc([r["progress_last"] for r in rows], labels),
-        **summarize(succ_rows, ["voc", "wrong_task_drop", "static_rise", "real_rise"]),
+        **{k: bootstrap_mean([r[k] for r in succ_rows if k in r])
+           for k in ("voc", "wrong_task_drop", "static_rise", "real_rise")},
         "frac_wrong_task_drop_pos": float(np.mean([r["wrong_task_drop"] > 0 for r in succ_rows
                                                    if "wrong_task_drop" in r] or [math.nan])),
         "frac_static_rise_gt_0.05": float(np.mean([r["static_rise"] > 0.05 for r in succ_rows] or [math.nan])),
@@ -218,31 +211,73 @@ def load_episodes(repo_id: str, success: bool, n: int, max_frames: int, image_ke
 # T1: within-anchor ranking on real branched futures
 # ---------------------------------------------------------------------------
 
-
-@runtime_checkable
-class Brancher(Protocol):
-    def anchors(self) -> Iterable[Any]: ...
-
-    def candidates(self, anchor: Any) -> list[Any]: ...
-
-    def branch(self, anchor: Any, chunk: Any) -> Any: ...
+CORE_SOURCES = ("policy_default", "policy", "perturb", "hold", "reverse")
 
 
-def collect_anchor(brancher: Brancher, anchor) -> dict:
-    """Execute every candidate from the anchor; real frames and ground truth."""
-    chunks = brancher.candidates(anchor)
-    results = [brancher.branch(anchor, c) for c in chunks]
-    frames = torch.stack([torch.as_tensor(np.asarray(r.frames)) for r in results])
-    g_short = [getattr(r, "g_short", None) for r in results]
-    return {
-        "anchor_id": getattr(anchor, "anchor_id", None),
-        "task": anchor.task,
-        "prefix": torch.as_tensor(np.asarray(anchor.prefix_frames)),
-        "frames": frames,  # [N, k, H, W, 3]
-        "g_out": np.asarray([float(r.g_out) for r in results]),
-        "g_short": None if any(g is None for g in g_short) else np.asarray(g_short, dtype=np.float64),
-        "default": int(getattr(anchor, "default_index", 0)),
-    }
+def read_candidates(branching_dir: Path) -> pd.DataFrame:
+    """The harness's candidate table (candidates.parquet, or the per-anchor
+    rows/anchor_*.parquet of an unfinished run)."""
+    path = branching_dir / "candidates.parquet"
+    if path.exists():
+        return pd.read_parquet(path)
+    parts = sorted((branching_dir / "rows").glob("anchor_*.parquet"))
+    if not parts:
+        raise FileNotFoundError(f"no candidates.parquet or rows/anchor_*.parquet in {branching_dir}")
+    return pd.concat([pd.read_parquet(p) for p in parts], ignore_index=True)
+
+
+def _npz_path(branching_dir: Path, latent_file: str) -> Path:
+    p = Path(latent_file)
+    if p.is_absolute():
+        return p
+    return branching_dir / p if (branching_dir / p).exists() else branching_dir / "latents" / p.name
+
+
+def judge_prefix(first_frame: np.ndarray, history_frames: np.ndarray, n_history: int) -> np.ndarray:
+    """[1 + n, H, W, 3]: the episode's first frame, then n frames spread over the
+    real history (oldest first, the newest, frame t, always kept)."""
+    k = len(history_frames)
+    idx = [k - 1] if n_history == 1 else even_indices(k, n_history)
+    return np.concatenate([first_frame[None], history_frames[idx]], axis=0)
+
+
+def load_branching_anchors(
+    branching_dir: str | Path,
+    split: str | None = "test",
+    sources: Sequence[str] | None = CORE_SOURCES,
+    n_history: int = 2,
+) -> list[dict]:
+    """Anchors for run_t1 from the branching harness's generated dataset."""
+    d = Path(branching_dir)
+    df = read_candidates(d)
+    if split is not None and "split" in df:
+        df = df[df["split"] == split]
+    if sources is not None and "source" in df:
+        df = df[df["source"].isin(list(sources))]
+    anchors = []
+    for anchor_id, g in df.sort_values(["anchor_id", "candidate_id"]).groupby("anchor_id", sort=True):
+        files = g["latent_file"].unique()
+        if len(files) != 1:
+            raise ValueError(f"anchor {anchor_id}: candidates spread over {len(files)} latent files")
+        with np.load(_npz_path(d, str(files[0])), allow_pickle=False) as z:
+            prefix = judge_prefix(z["first_frame"], z["history_frames"], n_history)
+            frames = z["real_frames"][g["latent_index"].to_numpy()]
+        default = np.flatnonzero(g["source"].to_numpy() == "policy_default") if "source" in g else []
+        g_short = g["G_short"].to_numpy(dtype=np.float64) if "G_short" in g else None
+        if g_short is not None and not np.isfinite(g_short).any():
+            g_short = None
+        anchors.append({
+            "anchor_id": int(anchor_id),
+            "task": str(g["task"].iloc[0]) if "task" in g else "",
+            "prefix": torch.from_numpy(np.ascontiguousarray(prefix)),
+            "frames": torch.from_numpy(np.ascontiguousarray(frames)),  # [N, h, H, W, 3]
+            "g_out": g["G_out"].to_numpy(dtype=np.float64),
+            "g_short": g_short,
+            "default": int(default[0]) if len(default) else 0,
+            "candidate_ids": g["candidate_id"].tolist(),
+            "sources": g["source"].tolist() if "source" in g else None,
+        })
+    return anchors
 
 
 def score_anchor(judge: RobometerJudge, a: dict, frame_indices: Sequence[int] | None = None) -> dict:
@@ -252,7 +287,7 @@ def score_anchor(judge: RobometerJudge, a: dict, frame_indices: Sequence[int] | 
            "spearman_g_out": spearman(scores, a["g_out"]),
            "kendall_g_out": kendall(scores, a["g_out"]),
            **{f"{k}_g_out": v for k, v in top1(scores, a["g_out"], a["default"]).items()},
-           "scores": scores.tolist(), "g_out": a["g_out"].tolist()}
+           "candidate_ids": a.get("candidate_ids"), "scores": scores.tolist(), "g_out": a["g_out"].tolist()}
     if a["g_short"] is not None:
         row["spearman_g_short"] = spearman(scores, a["g_short"])
         row["kendall_g_short"] = kendall(scores, a["g_short"])
@@ -264,24 +299,16 @@ def run_t1(judge: RobometerJudge, anchors: list[dict], frame_indices: Sequence[i
            ) -> tuple[dict, list[dict]]:
     rows = [score_anchor(judge, a, frame_indices) for a in anchors]
     keys = ["spearman_g_out", "kendall_g_out", "regret_g_out", "regret_default_g_out",
-            "regret_random_g_out", "beats_default_g_out", "spearman_g_short", "kendall_g_short",
-            "ceiling_g_short_g_out", "seconds"]
-    summary = summarize(rows, keys)
+            "regret_random_g_out", "beats_default_g_out", "gain_vs_default_g_out", "spearman_g_short",
+            "kendall_g_short", "ceiling_g_short_g_out", "seconds"]
+    summary = {k: bootstrap_mean([r[k] for r in rows if k in r]) for k in keys}
+    summary["regret_minus_random"] = bootstrap_mean(
+        [r["regret_g_out"] - r["regret_random_g_out"] for r in rows])
     sp = summary["spearman_g_out"]
-    reg = [r["regret_g_out"] - r["regret_random_g_out"] for r in rows]
-    summary["regret_minus_random"] = dict(zip(("mean", "ci_lo", "ci_hi"), bootstrap_ci(reg), strict=True))
-    summary["pass_spearman"] = bool(np.isfinite(sp["ci_lo"]) and sp["ci_lo"] > 0)
-    summary["pass_top1"] = bool(summary["regret_minus_random"]["ci_hi"] < 0)
+    summary["n_anchors"] = len(rows)
+    summary["pass_spearman"] = bool(np.isfinite(sp["lo"]) and sp["lo"] > 0)
+    summary["pass_top1"] = bool(summary["regret_minus_random"]["hi"] < 0)
     return summary, rows
-
-
-def make_brancher(spec: str, kwargs: dict) -> Brancher:
-    mod, _, fn = spec.partition(":")
-    factory: Callable[..., Brancher] = getattr(importlib.import_module(mod), fn)
-    b = factory(**kwargs)
-    if not isinstance(b, Brancher):
-        raise TypeError(f"{spec} returned {type(b).__name__}, which lacks anchors/candidates/branch")
-    return b
 
 
 # ---------------------------------------------------------------------------
@@ -326,8 +353,12 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     t1 = sub.add_parser("t1", help="within-anchor ranking on real branched futures")
     common(t1, "none")
-    t1.add_argument("--brancher", required=True, help="module:factory returning a Brancher")
-    t1.add_argument("--brancher-kwargs", default="{}", help="JSON keyword arguments for the factory")
+    t1.add_argument("--branching-dir", required=True,
+                    help="output dir of `scripts/branching_validation.py generate`")
+    t1.add_argument("--split", default="test", help="anchor split to report on ('all' for every split)")
+    t1.add_argument("--all-sources", action="store_true",
+                    help="also score non-core candidates (e.g. policy_sweep)")
+    t1.add_argument("--n-history", type=int, default=2, help="real history frames after the first frame")
     t1.add_argument("--mode", default="progress_delta",
                     choices=("progress_delta", "progress_last", "success_prob"))
     t1.add_argument("--frame-indices", type=int, nargs="*", default=None,
@@ -356,8 +387,12 @@ def main(argv: Sequence[str] | None = None) -> None:
             summary, rows = run_t0(judge_for(flip), eps, args.seed)
             _write(out, f"t0_flip_{flip}", summary, rows, {**config, "image_flip": flip})
     else:
-        brancher = make_brancher(args.brancher, json.loads(args.brancher_kwargs))
-        anchors = [collect_anchor(brancher, a) for a in brancher.anchors()]
+        anchors = load_branching_anchors(args.branching_dir, None if args.split == "all" else args.split,
+                                         None if args.all_sources else CORE_SOURCES, args.n_history)
+        if not anchors:
+            raise SystemExit(f"no anchors in {args.branching_dir} for split {args.split!r}")
+        if not all(a["task"] for a in anchors):
+            raise SystemExit("anchors without a task instruction (PushT?); the judge needs LIBERO tasks")
         for flip in _flips(args.image_flip):
             summary, rows = run_t1(judge_for(flip, args.mode, args.max_batch), anchors, args.frame_indices)
             _write(out, f"t1_flip_{flip}", summary, rows, {**config, "image_flip": flip})
