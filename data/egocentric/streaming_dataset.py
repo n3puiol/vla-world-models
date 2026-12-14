@@ -313,7 +313,7 @@ def create_egocentric_dataset(
     """
     from data.loader import LeRobotTransformed
     from data.utils import NormStats
-    from lerobot.datasets.transforms import ImageTransformsConfig, ImageTransforms
+    from lerobot.transforms import ImageTransformsConfig, ImageTransforms
 
     transforms_config = ImageTransformsConfig(
         enable=True,

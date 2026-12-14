@@ -33,7 +33,7 @@ import imageio.v2 as imageio  # noqa: E402
 from PIL import Image, ImageDraw  # noqa: E402
 
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata  # noqa: E402
-from lerobot.datasets.transforms import ImageTransforms, ImageTransformsConfig  # noqa: E402
+from lerobot.transforms import ImageTransforms, ImageTransformsConfig  # noqa: E402
 
 from data.loader import LeRobotTransformed  # noqa: E402
 from data.utils import LeRobotDataConfig, NormStat, NormStats  # noqa: E402
@@ -240,7 +240,8 @@ def main():
     # MuJoCo offscreen rendering backend — must be set before importing metaworld.
     os.environ.setdefault("MUJOCO_GL", "egl")
     os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
-    from lerobot.envs.metaworld import MetaworldEnv, TASK_POLICY_MAPPING  # noqa: E402
+    # lerobot 0.7.1 has the env here, not in lerobot.envs.metaworld as in 0.4.3 (needs the metaworld package)
+    from lerobot.sim.integrations.metaworld import MetaworldEnv, TASK_POLICY_MAPPING  # noqa: E402
 
     if args.task not in TASK_POLICY_MAPPING:
         raise ValueError(

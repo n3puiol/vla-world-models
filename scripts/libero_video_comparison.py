@@ -35,7 +35,7 @@ import imageio.v2 as imageio  # noqa: E402
 from PIL import Image, ImageDraw  # noqa: E402
 
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata  # noqa: E402
-from lerobot.datasets.transforms import ImageTransforms, ImageTransformsConfig  # noqa: E402
+from lerobot.transforms import ImageTransforms, ImageTransformsConfig  # noqa: E402
 
 from data.loader import LeRobotTransformed  # noqa: E402
 from data.utils import LeRobotDataConfig, NormStats, Observation  # noqa: E402

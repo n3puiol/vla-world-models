@@ -7,10 +7,8 @@ from copy import deepcopy
 
 import numpy as np
 import torch
-
-from lerobot.envs.factory import make_env_pre_post_processors
-from lerobot.envs.utils import add_envs_task, preprocess_observation
-from lerobot.policies.factory import make_pre_post_processors
+from lerobot.envs import make_env_pre_post_processors, prepare_canonical_observation, preprocess_observation
+from lerobot.policies import make_pre_post_processors
 
 
 def make_preprocessors(policy_cfg, policy_path: str, env_cfg):
@@ -34,14 +32,32 @@ def make_preprocessors(policy_cfg, policy_path: str, env_cfg):
     return preprocessor, postprocessor, env_preprocessor, env_postprocessor
 
 
+def _task_strings(vec_env) -> list[str]:
+    """Per-env task strings, as lerobot 0.7.1's rollout infers them (it removed `add_envs_task`)."""
+    try:
+        return list(vec_env.call("task_description"))
+    except (AttributeError, NotImplementedError):
+        try:
+            return list(vec_env.call("task"))
+        except (AttributeError, NotImplementedError):
+            return [""] * vec_env.num_envs
+
+
 def preprocess_obs(observation, vec_env, env_preprocessor, preprocessor):
     """Run the standard 4-step observation preprocessing pipeline.
+
+    lerobot 0.7.1 sim envs (`LocalVectorEnv`) already return LeRobot keys, with LIBERO images
+    rotated by 180 degrees and the 8-D state built (the job of the 0.4 `LiberoProcessorStep`);
+    they only need the conversion to tensors. Other envs still go through `preprocess_observation`.
 
     Returns:
         Preprocessed observation dict ready for policy input.
     """
-    obs = preprocess_observation(observation)
-    obs = add_envs_task(vec_env, obs)
+    if vec_env.metadata.get("canonical_observations", False):
+        obs = prepare_canonical_observation(observation)
+    else:
+        obs = preprocess_observation(observation)
+    obs["task"] = _task_strings(vec_env)
     obs = env_preprocessor(obs)
     obs = preprocessor(obs)
     return obs
@@ -139,19 +155,21 @@ def run_episode_loop(
 
 
 def get_task_description(vec_env) -> str:
-    """Extract the task description string from a vectorized environment."""
-    if hasattr(vec_env.envs[0], "task_description"):
-        return vec_env.envs[0].task_description
-    if hasattr(vec_env.envs[0], "task"):
-        return vec_env.envs[0].task
-    return ""
+    """Extract the task description string from a vectorized environment (after a reset)."""
+    tasks = _task_strings(vec_env)
+    return tasks[0] if tasks else ""
 
 
 def check_success(infos: list) -> bool:
-    """Return True if any info dict reports is_success."""
+    """Return True if any info dict reports is_success.
+
+    lerobot 0.7.1 vector envs put `is_success` (one bool per env) in every step's info and do not
+    autoreset; Gymnasium vector envs put it in `final_info` at the end of the episode.
+    """
     for info in infos:
-        if "final_info" in info:
-            final_info = info["final_info"]
-            if isinstance(final_info, dict) and "is_success" in final_info:
-                return bool(final_info["is_success"])
+        final_info = info.get("final_info")
+        if isinstance(final_info, dict) and "is_success" in final_info:
+            return bool(np.any(final_info["is_success"]))
+        if "is_success" in info and np.any(info["is_success"]):
+            return True
     return False

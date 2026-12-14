@@ -332,9 +332,20 @@ class XVLAEncoder(nn.Module):
         with torch.no_grad():
             device = next(self._vlm.parameters()).device
             dummy = torch.zeros(1, 3, 512, 512, device=device)
-            out = self._vlm._encode_image(dummy)
+            out = self._encode_image(dummy)
             self._output_channels = out.shape[-1]  # 1024
             self._num_tokens = out.shape[1]
+
+    def _encode_image(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        """Florence2 image tokens: DaViT backbone, position embeddings, pooling, projection and norm.
+
+        lerobot 0.4.3 vendored Florence2 and exposed this as `vlm._encode_image`. lerobot 0.7.1 uses
+        the transformers `Florence2Model`, whose `get_image_features(...).pooler_output` is the same
+        computation (its own XVLA policy made the same swap). The cast to the backbone dtype matches
+        what the old `_encode_image` did first.
+        """
+        dtype = next(self._vlm.vision_tower.parameters()).dtype
+        return self._vlm.get_image_features(pixel_values.to(dtype)).pooler_output
 
     @property
     def output_channels(self) -> int:
@@ -358,7 +369,7 @@ class XVLAEncoder(nn.Module):
         inputs = inputs.reshape(b * t, c, h, w)
 
         with torch.no_grad():
-            emb = self._vlm._encode_image(inputs)  # [B*T, num_tokens, 1024]
+            emb = self._encode_image(inputs)  # [B*T, num_tokens, 1024]
 
         emb = emb.view(b, t, emb.shape[-2], emb.shape[-1])  # B, T, N, D
         return emb
@@ -371,7 +382,7 @@ class SmolVLAEncoder(nn.Module):
 
         vlm = SmolVLMForConditionalGeneration.from_pretrained(
             config.vlm_model_name,
-            torch_dtype=torch.float32,
+            dtype=torch.float32,  # transformers 5 renamed `torch_dtype` to `dtype`
         )
         self.vision_model = vlm.model.vision_model
         self.connector = vlm.model.connector
@@ -448,13 +459,13 @@ class PI05Encoder(nn.Module):
         vlm_cfg.text_config.num_hidden_layers = 18
         vlm_cfg.text_config.num_key_value_heads = 1
         vlm_cfg.text_config.hidden_activation = "gelu_pytorch_tanh"
-        vlm_cfg.text_config.torch_dtype = "float32"
+        vlm_cfg.text_config.dtype = "float32"
         vlm_cfg.text_config.vocab_size = 257152
         vlm_cfg.vision_config.image_size = self._IMAGE_SIZE
         vlm_cfg.vision_config.intermediate_size = 4304
         vlm_cfg.vision_config.projection_dim = 2048
         vlm_cfg.vision_config.projector_hidden_act = "gelu_fast"
-        vlm_cfg.vision_config.torch_dtype = "float32"
+        vlm_cfg.vision_config.dtype = "float32"
 
         paligemma = PaliGemmaForConditionalGeneration(config=vlm_cfg)
 
@@ -462,9 +473,10 @@ class PI05Encoder(nn.Module):
         if config.pi05_model_name:
             self._load_vision_weights(paligemma, config.pi05_model_name)
 
-        # Keep only vision tower + multi-modal projector
-        self._vision_tower = paligemma.vision_tower
-        self._multi_modal_projector = paligemma.multi_modal_projector
+        # Keep only vision tower + multi-modal projector (transformers 5 dropped the top-level
+        # `paligemma.vision_tower` shortcuts; the modules live under `paligemma.model`)
+        self._vision_tower = paligemma.model.vision_tower
+        self._multi_modal_projector = paligemma.model.multi_modal_projector
         del paligemma
 
         # Freeze
@@ -499,13 +511,16 @@ class PI05Encoder(nn.Module):
         # Filter and remap: keep only paligemma vision keys
         # Checkpoint keys: model.paligemma_with_expert.paligemma.model.vision_tower.*
         # PaliGemma expects: model.vision_tower.* and model.multi_modal_projector.*
+        # Checkpoints saved before transformers 5.6 nest the SigLIP tower one level deeper
+        # (vision_tower.vision_model.*); 5.6 flattened it to vision_tower.* (the rename lerobot's
+        # rename_legacy_vision_model_keys applies to its own policies).
         prefix = _PI05_VISION_KEY_PREFIX
         vision_sd = {}
         for key, value in full_state_dict.items():
             if key.startswith(prefix) and (
                 "vision_tower" in key or "multi_modal_projector" in key
             ):
-                new_key = "model." + key[len(prefix):]
+                new_key = "model." + key[len(prefix):].replace("vision_tower.vision_model.", "vision_tower.")
                 vision_sd[new_key] = value
 
         missing, _ = paligemma.load_state_dict(vision_sd, strict=False)

@@ -96,6 +96,7 @@ def create_lerobot_dataset(
     augment: bool = True,
     episodes: list[int] | None = None,
     norm_override: dict | None = None,
+    root: str | None = None,
 ) -> torch.utils.data.Dataset:
     """LeRobot dataset wrapped into Observation samples.
 
@@ -106,13 +107,15 @@ def create_lerobot_dataset(
         episodes: episode indices to load (train or val split)
         norm_override: {"action"|"state": {"min": [...], "max": [...]}} shared
             normalization box (review 1.7)
+        root: local dataset directory (None = the lerobot hub cache for repo_id)
     """
-    from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
+    from lerobot.datasets import LeRobotDataset, LeRobotDatasetMetadata
 
-    dataset_meta = LeRobotDatasetMetadata(data_config.repo_id)
+    dataset_meta = LeRobotDatasetMetadata(data_config.repo_id, root=root)
     image_transforms = None
     if augment:
-        from lerobot.datasets.transforms import ImageTransforms, ImageTransformsConfig
+        # lerobot 0.7.1 has the transforms here, not in lerobot.datasets.transforms as in 0.4.3
+        from lerobot.transforms import ImageTransforms, ImageTransformsConfig
 
         transforms_config = ImageTransformsConfig(
             enable=True,
@@ -138,6 +141,7 @@ def create_lerobot_dataset(
         dataset_kwargs["episodes"] = list(episodes)
     dataset = LeRobotDataset(
         data_config.repo_id,
+        root=root,
         image_transforms=image_transforms,
         delta_timestamps=delta_timestamps,
         **dataset_kwargs,
