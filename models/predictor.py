@@ -435,6 +435,31 @@ class Predictor(nn.Module):
         """
         return self._image_encoder(history_images)
 
+    @torch.no_grad()
+    def encode_video_history(self, history_images: torch.Tensor) -> torch.Tensor:
+        """Encode history frames into video-conditioning features for dream().
+
+        Computes the same V-JEPA (or DINOv3) features that predict_future and
+        training feed to the DiT: the frozen video encoder applied to the
+        first h history frames. Compute this once per decision from the real
+        frames and pass it to every dream() call; the features do not depend
+        on the candidate actions. Uses no_grad (not inference_mode) so the
+        result can enter an autograd graph w.r.t. actions.
+
+        Args:
+            history_images: [B, T_hist, H, W, C] in [-1, 1]
+
+        Returns:
+            video_features: [B, min(T_hist, h), N_vid, C_vid]
+        """
+        if not self._use_video_conditioning:
+            raise ValueError(
+                "encode_video_history() needs a video-conditioned checkpoint "
+                "(use_video_conditioning=True)"
+            )
+        h = self._horizon // self._horizon_skip
+        return self._video_encoder(history_images[:, :h])
+
     def dream(
         self,
         image_history_latents: torch.Tensor,
@@ -445,6 +470,7 @@ class Predictor(nn.Module):
         denoise_steps: int = 5,
         noise: torch.Tensor | None = None,
         use_grad_checkpointing: bool = True,
+        video_features: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Differentiable flow-matching rollout (gradients flow into actions).
 
@@ -464,18 +490,38 @@ class Predictor(nn.Module):
             use_grad_checkpointing: Toggle DiT activation checkpointing
                 (gated on .training; dropout is 0.0 so this is numerically
                 a no-op apart from memory/compute)
+            video_features: Video-conditioning features [B or 1, T_hist, N_vid,
+                C_vid] from encode_video_history, computed once from the real
+                history frames. Required for video-conditioned checkpoints and
+                rejected for VAE-only ones. A batch of 1 is expanded across the
+                B candidates.
 
         Returns:
             Dreamed latents [B, h, N, C]
         """
-        if self._use_video_conditioning:
-            raise NotImplementedError(
-                "dream() supports VAE-only checkpoints (use_video_conditioning=False)"
-            )
-
         b = image_history_latents.shape[0]
         h = self._horizon // self._horizon_skip
         image_history = image_history_latents[:, :h]
+
+        if self._use_video_conditioning:
+            if video_features is None:
+                raise NotImplementedError(
+                    "dream() on a video-conditioned checkpoint needs video_features "
+                    "(compute them once with encode_video_history(history_images))"
+                )
+            if video_features.shape[0] not in (1, b):
+                raise ValueError(
+                    f"video_features batch {video_features.shape[0]} does not match "
+                    f"the {b} candidates (expected 1 or {b})"
+                )
+            video_history = video_features.expand(b, -1, -1, -1)
+        else:
+            if video_features is not None:
+                raise ValueError(
+                    "video_features given, but this checkpoint has "
+                    "use_video_conditioning=False"
+                )
+            video_history = None
 
         if actions is not None:
             action_features = self._embed_actions(actions, action_mask)
@@ -509,7 +555,7 @@ class Predictor(nn.Module):
                 v_pred = self._diffusion_transformer(
                     x_image_noisy=x_t,
                     image_history=image_history,
-                    video_history=None,
+                    video_history=video_history,
                     action_tokens=action_features,
                     state_tokens=state_features,
                     timestep=t_batch,
