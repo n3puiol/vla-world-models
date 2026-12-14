@@ -66,6 +66,10 @@ _CONTROLLER_STATE_ATTRS = (
     "use_delta",
     "interpolator_pos",
     "interpolator_ori",
+    # robosuite's "cached kinematics are stale" flag: True after run_controller,
+    # so the next set_goal() runs update(), which calls sim.forward() once more.
+    # Restored after the forced refresh so the step replays the same forwards.
+    "new_update",
 )
 _ENV_COUNTER_ATTRS = ("timestep", "cur_time", "done")
 
@@ -95,6 +99,9 @@ class BranchResult:
     steps_to_success: int | None
     final_snapshot: LiberoSnapshot
     observation: dict[str, Any] | None = None
+    # True when the robosuite horizon ended the branch (env.done) before
+    # max_steps or the end of the actions
+    horizon_reached: bool = False
 
 
 def _robots(robosuite_env) -> list:
@@ -221,10 +228,6 @@ class LiberoBrancher:
         if snap.ctrl is not None and hasattr(sim.data, "ctrl"):
             sim.data.ctrl[:] = snap.ctrl
         sim.forward()
-        # After forward(): mj_forward overwrites qacc_warmstart (MuJoCo 3.3),
-        # and the next step's solver must start from the original warm start.
-        if snap.qacc_warmstart is not None and hasattr(sim.data, "qacc_warmstart"):
-            sim.data.qacc_warmstart[:] = snap.qacc_warmstart
 
         for k, v in snap.counters.items():
             setattr(rs, k, copy.deepcopy(v))
@@ -234,19 +237,28 @@ class LiberoBrancher:
         for robot, ctrl_state, grip_state in zip(robots, snap.controllers, snap.grippers, strict=True):
             ctrl = getattr(robot, "controller", None)
             for a, v in ctrl_state.items():
-                setattr(ctrl, a, copy.deepcopy(v))
+                if a != "new_update":
+                    setattr(ctrl, a, copy.deepcopy(v))
             for g, v in zip(_grippers_of(robot), grip_state, strict=True):
                 if v is not None:
                     g.current_action = copy.deepcopy(v)
             if ctrl is not None and hasattr(ctrl, "update"):
                 ctrl.update(force=True)  # refresh cached ee pose / jacobians from the sim
+            if "new_update" in ctrl_state:
+                ctrl.new_update = ctrl_state["new_update"]
 
         self.env.check_success()
         if hasattr(rs, "_post_process"):
             rs._post_process()
         if hasattr(rs, "_update_observables"):
             rs._update_observables(force=True)
-        return rs._get_observations()
+        obs = rs._get_observations()
+        # Last: mj_forward overwrites qacc_warmstart (MuJoCo 3.3), and both the
+        # forward() above and robosuite 1.4's Controller.update(force=True)
+        # call it. The next step's solver must start from the original warm start.
+        if snap.qacc_warmstart is not None and hasattr(sim.data, "qacc_warmstart"):
+            sim.data.qacc_warmstart[:] = snap.qacc_warmstart
+        return obs
 
     # ------------------------------------------------------------- dense truth
     def predicate_fraction(self) -> float | None:
@@ -271,6 +283,15 @@ class LiberoBrancher:
         obs, _, _, _ = self.env.step(np.asarray(action, dtype=np.float64))
         return obs, bool(self.env.check_success())
 
+    def _horizon_reached(self) -> bool:
+        """robosuite's own `done` flag (timestep >= horizon).
+
+        Read from the env, not from step()'s return value: LIBERO replaces the
+        returned `done` with `_check_success()` (bddl_base_domain.py `step`),
+        while robosuite's `step` raises once `self.done` is set.
+        """
+        return bool(getattr(self._rs, "done", False))
+
     def _execute(
         self,
         snap: LiberoSnapshot,
@@ -282,17 +303,23 @@ class LiberoBrancher:
         obs = self.restore(snap)
         frames: list[np.ndarray] = []
         fractions: list[float | None] = []
-        success = False
-        steps_to_success = None
+        # The snapshot itself may already satisfy the goal (e.g. the end of a
+        # successful candidate): that is success at step 0.
+        success = bool(self.env.check_success())
+        steps_to_success = 0 if success else None
         n = 0
-        while n < max_steps:
+
+        def finished() -> bool:
+            return (success and stop_on_success) or self._horizon_reached()
+
+        while n < max_steps and not finished():
             chunk = np.asarray(next_actions(obs), dtype=np.float64)
             if chunk.ndim == 1:
                 chunk = chunk[None]
             if chunk.shape[0] == 0:
                 break
             for a in chunk:
-                if n >= max_steps:
+                if n >= max_steps or finished():
                     break
                 obs, success = self._step(a)
                 n += 1
@@ -301,10 +328,6 @@ class LiberoBrancher:
                 fractions.append(self.predicate_fraction())
                 if success and steps_to_success is None:
                     steps_to_success = n
-                if success and stop_on_success:
-                    break
-            if success and stop_on_success:
-                break
         return BranchResult(
             frames=frames,
             success=steps_to_success is not None,
@@ -314,6 +337,7 @@ class LiberoBrancher:
             steps_to_success=steps_to_success,
             final_snapshot=self.snapshot(**snap.meta),
             observation=obs,
+            horizon_reached=self._horizon_reached(),
         )
 
     def rollout(
@@ -323,7 +347,12 @@ class LiberoBrancher:
         record_frames: bool = True,
         stop_on_success: bool = False,
     ) -> BranchResult:
-        """Execute a fixed action chunk [k, 7] open loop from `snap`."""
+        """Execute a fixed action chunk [k, 7] open loop from `snap`.
+
+        Stops early at the robosuite horizon (`horizon_reached`), and at a
+        success if `stop_on_success`. `success` is True if the goal held at
+        any point, including in the snapshot itself (`steps_to_success=0`).
+        """
         actions = np.asarray(actions, dtype=np.float64)
         if actions.ndim != 2:
             raise ValueError(f"actions must be [k, action_dim], got shape {actions.shape}")
@@ -346,7 +375,9 @@ class LiberoBrancher:
         `policy(obs_fn(raw_obs))` returns one action [7] or a chunk [k, 7]
         that is executed open loop before the next query. If `policy` has a
         `reset()` method it is called first (pi0.5's action queue must not
-        leak across branches). Stops at the first success. Call it M times
+        leak across branches). Stops at the first success, including a
+        snapshot that is already a success (0 steps, `steps_to_success=0`),
+        and at the robosuite horizon (`horizon_reached`). Call it M times
         for a Monte Carlo `G_out`; the policy's own noise gives the spread.
         """
         reset = getattr(policy, "reset", None)

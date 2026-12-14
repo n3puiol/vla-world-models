@@ -214,14 +214,19 @@ class _Sim:
 
 
 class _Controller:
-    def __init__(self):
+    def __init__(self, sim):
+        self.sim = sim
         self.goal_pos = np.zeros(3)
         self.goal_ori = np.zeros(3)
         self.use_delta = True
         self.n_updates = 0
 
     def update(self, force=False):
+        # robosuite 1.4 Controller.update(force=True) calls sim.forward(),
+        # which rewrites the warm start
         self.n_updates += 1
+        if force:
+            self.sim.forward()
 
 
 class _Gripper:
@@ -230,8 +235,8 @@ class _Gripper:
 
 
 class _Robot:
-    def __init__(self):
-        self.controller = _Controller()
+    def __init__(self, sim):
+        self.controller = _Controller(sim)
         self.gripper = _Gripper()
 
 
@@ -240,11 +245,10 @@ class _RobosuiteLike:
     goal_ori is only updated by a non-zero rotation delta, and the gripper
     integrates sign(action)."""
 
-    horizon = 1000
-
-    def __init__(self, restore_noise=0.0):
+    def __init__(self, restore_noise=0.0, horizon=1000):
+        self.horizon = horizon
         self.sim = _Sim(restore_noise=restore_noise)
-        self.robots = [_Robot()]
+        self.robots = [_Robot(self.sim)]
         self.timestep = 0
         self.cur_time = 0.0
         self.done = False
@@ -287,12 +291,13 @@ class _RobosuiteLike:
         d.qacc_warmstart[:] = acc
         self.cur_time += 0.05
         self.done = self.timestep >= self.horizon
+        # LIBERO returns success as `done`, not the horizon flag
         return self._get_observations(), 0.0, self._check_success(), {}
 
 
 class _ControlEnvLike:
-    def __init__(self, restore_noise=0.0):
-        self.env = _RobosuiteLike(restore_noise)
+    def __init__(self, restore_noise=0.0, horizon=1000):
+        self.env = _RobosuiteLike(restore_noise, horizon)
 
     def step(self, action):
         return self.env.step(action)
@@ -364,6 +369,82 @@ def test_brancher_restore_is_exact_and_independent():
     assert env.env.n_post_process > 0
     assert np.array_equal(obs["robot0_eef_pos"], snap.sim_state[1:4])
     br.assert_deterministic(snap, _actions(rng, 6))
+
+
+class _PushPolicy:
+    """Pushes x0 up first, then x1; returns 3-step chunks."""
+
+    def __init__(self, sign=1.0):
+        self.sign = sign
+        self.resets = 0
+        self.calls = 0
+
+    def reset(self):
+        self.resets += 1
+
+    def __call__(self, qpos):
+        self.calls += 1
+        a = np.zeros((3, 7))
+        a[:, 0 if qpos[0] <= 1.2 else 1] = self.sign
+        return a
+
+
+def _reach_success(env, br):
+    pol = _PushPolicy()
+    snap0 = br.snapshot()
+    res = br.continue_with_policy(snap0, pol, max_steps=200)
+    assert res.success
+    br.restore(res.final_snapshot)
+    return res.final_snapshot
+
+
+def test_snapshot_that_is_already_a_success():
+    env = _ControlEnvLike()
+    br = LiberoBrancher(env, obs_fn=lambda obs: obs["robot0_eef_pos"])
+    won = _reach_success(env, br)
+
+    pol = _PushPolicy()
+    res = br.continue_with_policy(won, pol, max_steps=50)
+    assert res.success and res.steps_to_success == 0 and res.n_steps == 0
+    assert pol.calls == 0 and pol.resets == 1
+    assert res.predicate_fraction == 1.0
+    assert np.array_equal(res.final_snapshot.sim_state, won.sim_state)
+
+    stopped = br.rollout(won, np.zeros((4, 7)), stop_on_success=True)
+    assert stopped.n_steps == 0 and stopped.steps_to_success == 0
+
+    # actions that undo the goal still count the success at step 0
+    undo = np.zeros((40, 7))
+    undo[:, :2] = -1.0
+    res = br.rollout(won, undo)
+    assert res.n_steps == 40 and res.success and res.steps_to_success == 0
+    assert res.predicate_fraction == 0.0 and not env.check_success()
+
+
+def test_branch_stops_at_the_simulator_horizon():
+    env = _ControlEnvLike(horizon=12)
+    br = LiberoBrancher(env, obs_fn=lambda obs: obs["robot0_eef_pos"])
+    rng = np.random.default_rng(3)
+    _warm_up(env, rng, 11)
+    snap = br.snapshot()  # one step before the horizon
+    assert not snap.counters["done"]
+
+    res = br.rollout(snap, _actions(rng, 4))
+    assert res.n_steps == 1 and res.horizon_reached
+    assert res.final_snapshot.counters["done"]
+
+    pol = _PushPolicy()
+    res = br.continue_with_policy(snap, pol, max_steps=10)
+    assert res.n_steps == 1 and res.horizon_reached and pol.calls == 1
+
+    # restoring an already-terminated snapshot executes nothing
+    ended = res.final_snapshot
+    res = br.rollout(ended, _actions(rng, 3))
+    assert res.n_steps == 0 and res.horizon_reached
+    pol = _PushPolicy()
+    res = br.continue_with_policy(ended, pol, max_steps=10)
+    assert res.n_steps == 0 and pol.calls == 0
+    assert not br.rollout(snap, np.zeros((0, 7))).horizon_reached
 
 
 def test_assert_deterministic_detects_inexact_restore():

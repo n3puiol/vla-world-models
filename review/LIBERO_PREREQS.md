@@ -8,7 +8,7 @@ Files:
 - `envs/libero_branching.py` (new): `LiberoBrancher`, `LiberoSnapshot`, `BranchResult`, `unwrap_libero_control_env`.
 - `data/libero/vla/init_states.py` (new): pick and set the LIBERO init state of a lerobot env, for lerobot 0.4.x and >= 0.7.
 - `data/libero/vla/construct_perturbed_lerobot_dataset.py`: episodes cycle through the init states and record `init_state_id`.
-- `tests/test_libero_prereqs.py` (new): 18 tests.
+- `tests/test_libero_prereqs.py` (new): 20 tests.
 
 ## 1. `dream()` on video-conditioned checkpoints
 
@@ -35,14 +35,17 @@ LIBERO's `ControlEnv.set_init_state` (what lerobot calls on reset) restores `sim
 | `timestep`, `cur_time`, `done` | robosuite `base.py` | wrong horizon handling |
 | `qacc_warmstart`, `ctrl` | MuJoCo data | solver starts from a different guess (rounding-level drift) |
 
-`LiberoBrancher.snapshot()` stores all of the above, and `restore()` writes it back. `mj_forward` overwrites `qacc_warmstart`, so the warm start is written after `forward()`. Then `restore()` runs the rest of LIBERO's `regenerate_obs_from_state` (`check_success`, `_post_process`, observables refresh).
+`LiberoBrancher.snapshot()` stores all of the above, and `restore()` writes it back. It runs the rest of LIBERO's `regenerate_obs_from_state` (`check_success`, `_post_process`, observables refresh). Two details matter for bit-exactness:
+
+- `mj_forward` overwrites `qacc_warmstart`, and both `sim.forward()` and robosuite 1.4's `Controller.update(force=True)` call it, so the warm start is written last.
+- The controller's `new_update` flag is part of the snapshot. It is True after `run_controller`, so the next `set_goal()` runs one more `sim.forward()`. `update(force=True)` clears the flag, so `restore()` sets it back afterwards; otherwise the restored step skips that forward and drifts by about 1e-16.
 
 Measured on CPU (robosuite 1.4.0, MuJoCo 3.3.3). The max abs difference in the flattened state is measured after a 12 or 16 step continuation from the snapshot, compared with the original continuation:
 
 | Setup | sim state only (LIBERO `set_init_state`) | `LiberoBrancher` |
 |---|---|---|
 | robosuite Lift, Panda, OSC_POSE, 12 steps | 1.9 | 0.0 |
-| LIBERO-10 task 0, init state 3, 16 steps | 1.32 | 0.0 (5.6e-14 before the warm start fix) |
+| LIBERO-10 task 0, init state 3, 16 steps | 1.32 | 0.0 (5.6e-14 without the warm start, 1.2e-16 without `new_update`) |
 
 In the Lift run, the controller goal accounted for most of the gap (1.0 when only it was left out) and the gripper action for the rest (0.027). The warm start mattered only on LIBERO, at rounding level.
 
@@ -50,7 +53,7 @@ In the Lift run, the controller goal accounted for most of the gap (1.0 when onl
 
 The brancher steps LIBERO's `ControlEnv` directly. lerobot 0.4.3's `LiberoEnv.step` calls `self.reset()` on termination, which would destroy a branch. `LiberoBrancher.from_lerobot(env)` unwraps a lerobot `LiberoEnv`, a 0.4.x `SyncVectorEnv` or a >= 0.7 `LocalVectorEnv`, and uses the wrapper's `_format_raw_obs` as `obs_fn`, so the policy sees lerobot's observation format. The policy pre-processors still have to be composed into `obs_fn` by the caller.
 
-`continue_with_policy(snap, policy, max_steps)` restores the snapshot, calls `policy.reset()` if there is one (pi0.5's action queue must not leak across branches), runs until success or `max_steps`, and returns `success`, `steps_to_success`, the final predicate fraction and optionally frames. Run it M times for the Monte Carlo `G_out`.
+`continue_with_policy(snap, policy, max_steps)` restores the snapshot, calls `policy.reset()` if there is one (pi0.5's action queue must not leak across branches), runs until success, `max_steps` or the robosuite horizon, and returns `success`, `steps_to_success`, the final predicate fraction and optionally frames. A snapshot that is already a success returns at once with `steps_to_success=0`. Both `rollout` and `continue_with_policy` stop when robosuite's own `env.done` flag is set (`horizon_reached`), because LIBERO returns success as `done` while robosuite raises on a step after the horizon. Run it M times for the Monte Carlo `G_out`.
 
 Frames are the raw `agentview_image` (`frame_key`). LIBERO renders them upside down; apply the same flip as the WM preprocessing.
 
@@ -82,7 +85,7 @@ Quick check on the Hub copy: compare the first `observation.images.primary` fram
 
 Verified (CPU, this machine):
 
-- The full test suite: 73 passed when LIBERO is on the path, otherwise 72 passed and 1 skipped (the real-LIBERO test). This includes `tests/test_legacy_equivalence.py` and `tests/test_model.py`. `ruff check` is clean on the new files and the dataset script. `models/predictor.py` has the same 11 pre-existing lint findings as `main`, none in the changed lines.
+- The full test suite: 75 passed when LIBERO is on the path, otherwise 74 passed and 1 skipped (the real-LIBERO test). This includes `tests/test_legacy_equivalence.py` and `tests/test_model.py`. `ruff check` is clean on the new files and the dataset script. `models/predictor.py` has the same 11 pre-existing lint findings as `main`, none in the changed lines.
 - Video `dream()` on a tiny config with a stub video encoder (real V-JEPA weights not downloaded). It matches `predict_future` with the same noise (atol 1e-5), and the features change the output. Expansion across candidates matches explicit repetition. Action gradients are finite and non-zero with and without gradient checkpointing.
 - `LiberoBrancher` on a stub simulator with robosuite-like hidden state, on a real robosuite 1.4.0 Lift env, and on a real LIBERO-10 env (LIBERO cloned from GitHub, run without a pip install from a scratch `LIBERO_CONFIG_PATH`). Rendering 128x128 `agentview_image` frames also works on macOS.
 - Init-state semantics of both lerobot versions, reproduced with stubs that copy the 0.4.3 and 0.7.1 reset logic.
