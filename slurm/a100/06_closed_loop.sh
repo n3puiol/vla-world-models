@@ -18,6 +18,7 @@ case "${PHASE:-tune}" in
     final) SEED_BASE=1000; N=300 ;;
     *) echo "PHASE must be tune or final"; exit 1 ;;
 esac
+N="${CL_EPISODES:-$N}"
 REWARD_ARGS=(--reward value_head --value_head "$HEADS/selected/value_head.pt")
 $RUN python scripts/closed_loop_eval.py --condition "$COND" \
     --num_episodes "$N" --seed_base "$SEED_BASE" \

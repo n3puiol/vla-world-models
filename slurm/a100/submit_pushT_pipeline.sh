@@ -7,11 +7,18 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 SB="sbatch --parsable ${SB_OPTS:-}"
-r=$($SB slurm/a100/02a_harness_rollouts.sh)
-b=$($SB --dependency=afterok:$r slurm/a100/02b_harness_branch.sh)
-e=$($SB --dependency=afterok:$b slurm/a100/03_harness_eval_baseline.sh)
-s=$($SB --dependency=afterok:$b slurm/a100/04_head_sweep.sh)
-h=$($SB --dependency=afterok:$s slurm/a100/05_head_select.sh)
-c=$($SB --dependency=afterok:$h slurm/a100/06_closed_loop.sh)
+# SMOKE=1 bash slurm/a100/submit_pushT_pipeline.sh: one shard, 2 sweep configs, 3 closed-loop conditions
+if [[ "${SMOKE:-0}" == 1 ]]; then
+    export SMOKE
+    BRANCH_ARR="--array=0"; SWEEP_ARR="--array=4,13"; CL_ARR="--array=0-2"; TIME="--time=01:00:00"
+else
+    BRANCH_ARR=""; SWEEP_ARR=""; CL_ARR=""; TIME=""
+fi
+r=$($SB $TIME slurm/a100/02a_harness_rollouts.sh)
+b=$($SB $TIME $BRANCH_ARR --dependency=afterok:$r slurm/a100/02b_harness_branch.sh)
+e=$($SB $TIME --dependency=afterok:$b slurm/a100/03_harness_eval_baseline.sh)
+s=$($SB $TIME $SWEEP_ARR --dependency=afterok:$b slurm/a100/04_head_sweep.sh)
+h=$($SB $TIME --dependency=afterok:$s slurm/a100/05_head_select.sh)
+c=$($SB $TIME $CL_ARR --dependency=afterok:$h slurm/a100/06_closed_loop.sh)
 a=$($SB --dependency=afterany:$c slurm/a100/07_closed_loop_analyze.sh)
 echo "rollouts=$r branch=$b baseline_gates=$e sweep=$s select=$h closed_loop=$c analyze=$a"

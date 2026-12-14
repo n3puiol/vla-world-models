@@ -106,6 +106,19 @@ If it fails, check the policy processors first, then the diffusers scheduler (`r
 
 About 1 to 2 GPU-hours each for `01a` and `01b`.
 
+## 1b. Smoke run (about 20 to 40 minutes, before the full pipeline)
+
+```bash
+SMOKE=1 bash slurm/a100/submit_pushT_pipeline.sh
+```
+
+This runs the whole PushT chain at a tiny size into separate `*_smoke` directories:
+- 6 episodes and 6 anchors in one shard;
+- 2 sweep configurations with 2-member ensembles;
+- 3 closed-loop conditions, 3 episodes each.
+
+Its numbers mean nothing. It only checks that every job starts, finds its inputs, uses the GPU, and writes its outputs. Fix whatever fails, delete the `*_smoke` directories, then run the full pipeline. It can run while the upgrade gate (step 1) is still going.
+
 ## 2-6. PushT pipeline in one go
 
 Once the gate passes, one command submits everything below as a dependency chain:

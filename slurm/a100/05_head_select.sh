@@ -14,4 +14,4 @@ $RUN python scripts/summarize_head_sweep.py "$HEADS/sweep" --tolerance "${TOLERA
 $RUN python scripts/branching_validation.py evaluate \
     --out_dir "$HARNESS" --checkpoint "$CKPT" --weights "$WEIGHTS" \
     --reward value_head --value_head "$HEADS/selected/value_head.pt" --report_name value_head_selected \
-    --split test --gradient_refine --probes 20 --device cuda
+    --split test --gradient_refine --probes "${PROBES:-20}" --device cuda

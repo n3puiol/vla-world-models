@@ -12,4 +12,4 @@ test -f "$HARNESS/candidates.parquet" || { echo "missing $HARNESS/candidates.par
 $RUN python scripts/branching_validation.py evaluate \
     --out_dir "$HARNESS" --checkpoint "$CKPT" --weights "$WEIGHTS" \
     --reward global_latent --embeddings_dir "$EMB" \
-    --split test --gradient_refine --probes 20 --device cuda
+    --split test --gradient_refine --probes "${PROBES:-20}" --device cuda

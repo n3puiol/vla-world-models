@@ -35,6 +35,17 @@ HARNESS="${HARNESS:-eval_output/branching/pusht_384_32}"
 HEADS="${HEADS:-outputs/value_head/pusht_384_32}"
 CLOSED="${CLOSED:-eval_output/closed_loop/value_head_384_32}"
 
+# SMOKE=1: a tiny end-to-end run (minutes, not hours) into separate *_smoke
+# directories, to catch cluster problems (driver, EGL, quotas, paths) before
+# the full submission. Its numbers mean nothing.
+if [[ "${SMOKE:-0}" == 1 ]]; then
+    HARNESS="${HARNESS}_smoke"; HEADS="${HEADS}_smoke"; CLOSED="${CLOSED}_smoke"
+    export NUM_EPISODES="${NUM_EPISODES:-6}" NUM_ANCHORS="${NUM_ANCHORS:-6}" PROBES="${PROBES:-1}"
+    export CL_EPISODES="${CL_EPISODES:-3}"
+    export HEAD_OVERRIDES="${HEAD_OVERRIDES:-ensemble.size=2}"
+    echo "[a100] SMOKE run: $NUM_EPISODES episodes, $NUM_ANCHORS anchors, $CL_EPISODES closed-loop episodes"
+fi
+
 case "$WEIGHTS" in raw) USE_EMA=false ;; ema) USE_EMA=true ;; *) USE_EMA=null ;; esac
 
 mkdir -p slurm/outputs
