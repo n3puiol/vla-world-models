@@ -1465,8 +1465,20 @@ def build_global_latent(args, wm: WorldModel, device) -> RewardModel:
     return GlobalLatentReward(LatentReward(args.embeddings_dir, device), wm.predictor)
 
 
+def build_value_head(args, wm: WorldModel, device) -> RewardModel:
+    """Trained LatentValueHead ensemble; load() checks it against this world model."""
+    from reward.value_head import ValueHeadReward
+
+    if not args.value_head:
+        raise SystemExit("--reward value_head needs --value_head <checkpoint>")
+    return ValueHeadReward.load(args.value_head, predictor=wm.predictor, device=device, k=args.value_head_k)
+
+
 # name -> builder(args, world_model, device). Other reward tracks register here.
-REWARD_BUILDERS: dict[str, Callable[..., RewardModel]] = {"global_latent": build_global_latent}
+REWARD_BUILDERS: dict[str, Callable[..., RewardModel]] = {
+    "global_latent": build_global_latent,
+    "value_head": build_value_head,
+}
 
 
 def _add_common(p: argparse.ArgumentParser) -> None:
@@ -1503,6 +1515,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(e)
     e.add_argument("--reward", choices=sorted(REWARD_BUILDERS), required=True)
     e.add_argument("--embeddings_dir", default="embeddings/pusht_env_384_32")
+    e.add_argument("--value_head", default=None, help="value-head checkpoint (--reward value_head)")
+    e.add_argument("--value_head_k", type=float, default=None,
+                   help="ensemble pessimism k (default: the checkpoint's value)")
+    e.add_argument("--report_name", default=None,
+                   help="name of reports/<name>.{md,json} (default: the reward name); set it per run "
+                        "when comparing several checkpoints of one reward, e.g. a head-size sweep")
     e.add_argument("--allow_calibration_mismatch", action="store_true")
     e.add_argument("--allow_checkpoint_mismatch", action="store_true")
     e.add_argument("--split", default="test", choices=["train", "val", "test", "all"])
@@ -1564,11 +1582,12 @@ def main() -> None:
         return
 
     reward = REWARD_BUILDERS[args.reward](args, wm, device)
-    report = evaluate(out_dir, reward, args.reward, wm, split=args.split, n_boot=args.n_boot,
+    name = args.report_name or args.reward
+    report = evaluate(out_dir, reward, name, wm, split=args.split, n_boot=args.n_boot,
                       n_subsets=args.n_subsets, brancher=brancher, policy=policy,
                       gradient_refine=args.gradient_refine, K=args.K, lr=args.lr, probes=args.probes,
                       device=device, allow_checkpoint_mismatch=args.allow_checkpoint_mismatch)
-    print((out_dir / "reports" / f"{args.reward}.md").read_text())
+    print((out_dir / "reports" / f"{name}.md").read_text())
     del report
 
 

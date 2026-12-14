@@ -295,6 +295,10 @@ class EnvReplayer:
 
 def args_hash(args) -> str:
     d = {k: v for k, v in sorted(vars(args).items()) if k not in _NON_SEMANTIC_ARGS}
+    if d.get("reward", "global_latent") == "global_latent":
+        # Runs from before --reward existed keep their hash (and stay resumable)
+        for k in ("reward", "value_head", "value_head_k"):
+            d.pop(k, None)
     return hashlib.sha256(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
@@ -624,6 +628,13 @@ def build_parser() -> argparse.ArgumentParser:
                              "(default; legacy: raw)")
     parser.add_argument("--policy_id", type=str, default="lerobot/diffusion_pusht")
     parser.add_argument("--embeddings_dir", type=str, default="embeddings/pusht_env_384_32")
+    parser.add_argument("--reward", choices=["global_latent", "value_head"], default="global_latent",
+                        help="global_latent: calibrated goal-embedding reward (--embeddings_dir); "
+                             "value_head: trained LatentValueHead ensemble (--value_head)")
+    parser.add_argument("--value_head", type=str, default=None,
+                        help="value-head checkpoint for --reward value_head")
+    parser.add_argument("--value_head_k", type=float, default=None,
+                        help="ensemble pessimism k (default: the checkpoint's value)")
     parser.add_argument("--trigger", choices=["absolute", "relative", "stagnation"],
                         default="stagnation",
                         help="absolute: dreamed reward < theta; relative: dreamed reward < "
@@ -735,8 +746,17 @@ def main():
             policy_horizon=policy.config.horizon,
             num_knots=args.num_knots, horizon_skip=args.horizon_skip,
         )
-        check_calibration(args.embeddings_dir, predictor, args.allow_calibration_mismatch)
-        reward = LatentReward(args.embeddings_dir, device)
+        if args.reward == "value_head":
+            from reward.value_head import ValueHeadReward
+
+            if not args.value_head:
+                raise SystemExit("--reward value_head needs --value_head <checkpoint>")
+            # load() refuses a head trained on another world model or other weights (EMA/raw)
+            reward = ValueHeadReward.load(args.value_head, predictor=predictor, device=device,
+                                          k=args.value_head_k)
+        else:
+            check_calibration(args.embeddings_dir, predictor, args.allow_calibration_mismatch)
+            reward = LatentReward(args.embeddings_dir, device)
         if args.compile_dream:
             predictor._diffusion_transformer = torch.compile(predictor._diffusion_transformer, dynamic=False)
         dreamer = Dreamer(
