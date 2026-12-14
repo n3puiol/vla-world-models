@@ -43,6 +43,7 @@ future (top row).
 | `scripts/` | Training, evaluation, inference, and video-comparison entrypoints |
 | `configs/` | Hydra configs — top-level experiment configs plus `model/` and `training/` groups |
 | `slurm/scripts/` | SLURM launchers (see `slurm/scripts/train/` for per-dataset training jobs) |
+| `slurm/a100/` | A100 pipeline for the reward work (upgrade gate, branching harness, value-head sweep, closed loop, Robometer); see its README |
 | `docs/` | Architecture, configuration, getting-started, and usage docs |
 
 ## Installation

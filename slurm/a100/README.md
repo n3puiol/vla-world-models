@@ -1,0 +1,233 @@
+# Running the reward pipeline on an A100 cluster
+
+These scripts run the hybrid-reward work on a SLURM cluster with A100 GPUs. They cover:
+- the upgrade gate for the lerobot 0.7.1 stack;
+- the PushT branching harness;
+- the value-head size sweep;
+- the closed loop with the value head;
+- the first Robometer steps on LIBERO.
+
+The background is in `review/REWARD_IMPL_PLAN.md`, and each part has its own notes:
+- `review/BRANCHING_HARNESS.md`
+- `review/VALUE_HEAD.md`
+- `review/ROBOMETER_JUDGE.md`
+- `review/LEROBOT_UPGRADE.md`
+- `review/LIBERO_PREREQS.md`
+
+All times and sizes below are estimates until the first runs report real numbers.
+
+## What runs now, and what does not yet
+
+| Step | Status |
+|---|---|
+| Environment, tests, upgrade gate | ready |
+| PushT branching harness, baseline gate table | ready |
+| Value-head training and size sweep | ready |
+| PushT closed loop with the value head | ready (thresholds need the tuning phase, see step 6) |
+| Robometer gate T0, teacher labels (LIBERO) | ready |
+| Robometer gate T1, LIBERO value head, LIBERO closed loop | **not yet** |
+
+The three steps marked "not yet" need four small pieces of integration work first:
+- the LIBERO brancher wired into `scripts/branching_validation.py`;
+- `video_features` passed from the closed-loop `Dreamer`;
+- the init-state fix in `data/libero/vla/generate_episode.py`;
+- the `LiberoEnv` to `LiberoEnvConfig` rename in `data/libero/vla/construct_perturbed_lerobot_dataset.py`.
+
+## 0. One-time setup
+
+On a login node:
+
+```bash
+git clone git@github.com:n3puiol/vla-world-models.git hal && cd hal
+```
+
+```bash
+git checkout feat/diffusion-policy-vla-review
+```
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Copy the git-ignored inputs from the old cluster, at the same paths:
+- `checkpoints/predictor_pusht_384_32_2026-06-11/checkpoint_50000.pt` (the PushT world model);
+- `embeddings/pusht_env_384_32/` (the calibrated reward the baseline table uses).
+
+Set the cluster-specific SBATCH options once per shell, in your `~/.bashrc` or before submitting. sbatch reads these variables itself:
+
+```bash
+export SBATCH_PARTITION=<gpu partition> SBATCH_ACCOUNT=<account>
+```
+
+The scripts request a GPU with `#SBATCH --gres=gpu:a100:1`. If your cluster names A100s differently (for example `--gpus=a100:1` or a constraint), pass it on the command line, which overrides the script header. For the chained submit script, put it in `SB_OPTS`:
+
+```bash
+export SB_OPTS="--gres=gpu:a100_80g:1"
+```
+
+Then sync the environment and run the tests on a GPU node:
+
+```bash
+sbatch slurm/a100/00_setup.sh
+```
+
+Pass:
+- the log prints `torch 2.10.0 cuda True 12.8 | lerobot 0.7.1 | transformers 5.22.2`;
+- all tests pass.
+
+If CUDA is not available, the node's NVIDIA driver is too old for the CUDA 12.8 wheels; ask for a newer driver or a different node type.
+
+Every script reads its paths from `slurm/a100/common.sh`: `CKPT`, `WEIGHTS`, `EMB`, `HARNESS`, `HEADS` and `CLOSED`. Override any of them per job, e.g. `CKPT=... sbatch ...`. Keep `WEIGHTS=raw` (the default) as long as you use `embeddings/pusht_env_384_32`, because that calibration was computed with the raw weights. A value head refuses to load against weights other than the ones it was trained on.
+
+## 1. Upgrade gate (do this before trusting any new number)
+
+This checks that the lerobot 0.4.3 to 0.7.1 and torch 2.7 to 2.10 upgrade did not move the diffusion-policy baseline.
+
+```bash
+sbatch slurm/a100/01a_upgrade_gate_pre.sh
+```
+
+```bash
+sbatch slurm/a100/01b_upgrade_gate_post.sh
+```
+
+`01a` builds a separate worktree at the last pre-upgrade commit (`e829f44`) with its own lerobot 0.4.3 environment. Skip it if `eval_output/upgrade_gate/pre_upgrade/results.json` already exists. `01b` also runs one pi0.5 LIBERO-10 episode as a smoke test; that downloads about 7.5 GB once. When both finish:
+
+```bash
+sbatch slurm/a100/01c_upgrade_gate_compare.sh
+```
+
+Pass:
+- the post-upgrade success rate lies inside the exact binomial 95% CI of the pre-upgrade run;
+- the `01b` log says `processors=pretrained`;
+- the pi0.5 episode runs to the end.
+
+If it fails, check the policy processors first, then the diffusers scheduler (`review/LEROBOT_UPGRADE.md`, section 6). Don't run the later steps until this passes.
+
+About 1 to 2 GPU-hours each for `01a` and `01b`.
+
+## 2-6. PushT pipeline in one go
+
+Once the gate passes, one command submits everything below as a dependency chain:
+
+```bash
+bash slurm/a100/submit_pushT_pipeline.sh
+```
+
+It prints the job ids. Each step can also be submitted on its own, as described below. That is useful for reruns.
+
+### 2. Branching harness (training data and measuring set)
+
+```bash
+sbatch slurm/a100/02a_harness_rollouts.sh
+```
+
+```bash
+sbatch --dependency=afterok:<rollouts job id> slurm/a100/02b_harness_branch.sh
+```
+
+`02a` runs 80 baseline episodes and picks 200 anchors. `02b` branches them in 4 array shards: at each anchor it runs 16 candidates in the simulator, continues each one with the policy, and dreams 4 noise draws. It is resumable: resubmit to continue.
+
+Output: `eval_output/branching/pusht_384_32/`, with `candidates.parquet`, `meta.json` and `provenance.json`. If `candidates.parquet` is missing after every shard finished, resubmit one task: `sbatch --array=0 slurm/a100/02b_harness_branch.sh`.
+
+About 3 GPU-hours in total, under 1 hour of wall clock over 4 GPUs.
+
+### 3. Baseline gate table (the number to beat)
+
+```bash
+sbatch slurm/a100/03_harness_eval_baseline.sh
+```
+
+This scores the current `GlobalLatentReward` on the test anchors through gates T0 to T4. The output is `eval_output/branching/pusht_384_32/reports/global_latent.md`. Its most important lines:
+- **T1:** the within-anchor Spearman with `G_out` on real futures;
+- **T2:** the same on dreams;
+- **T3:** the slope of real versus predicted gain.
+
+### 4. Value-head size sweep
+
+```bash
+sbatch slurm/a100/04_head_sweep.sh
+```
+
+14 array tasks, each training a value-head ensemble on the harness data:
+- `d_model` {32, 64, 128} x `n_layers` {1, 2} x `token_patch` {1, 2} (1 = 14x14 tokens, 2 = 7x7), each with 5 separate heads;
+- two shared-trunk ensembles (one trunk, 5 output heads) at d_model 64 and 128.
+
+Parameter counts per head run from about 20k to 485k; the default size is d_model 128 with 2 layers. Each task also scores its head on the validation anchors from the cached candidates.
+
+About 0.5 to 1 GPU-hour per task.
+
+Why the sweep: the harness gives about 2,200 training rows, so the default head (about 0.5M parameters per head, 2.4M for 5) is likely too large for the data. The sweep lets the validation data decide instead of guessing.
+
+### 5. Select the head size and run its test gates
+
+```bash
+sbatch slurm/a100/05_head_select.sh
+```
+
+`scripts/summarize_head_sweep.py` ranks the runs by within-anchor Spearman of the pessimistic ensemble score on the **validation** anchors (real and dreamed futures averaged). It picks the smallest run within `TOLERANCE` (default 0.01) of the best, writes `outputs/value_head/pusht_384_32/sweep/summary.md`, and points `outputs/value_head/pusht_384_32/selected` at the chosen run. Only the selected head is then evaluated on the test anchors, with the full gates (`reports/value_head_selected.md`). Test scores of the other sizes are listed for reference and never used to choose.
+
+Compare `value_head_selected.md` with `global_latent.md`. The head is worth taking to the closed loop if:
+- T1 and T2 Spearman with `G_out` are clearly higher, with CIs that don't overlap;
+- the T3 realized gain is positive;
+- T4 shows no agent-over-goal hack.
+
+### 6. Closed loop with the value head
+
+```bash
+PHASE=tune sbatch slurm/a100/06_closed_loop.sh
+```
+
+This runs 7 array tasks, one per condition: `baseline`, `null_refine`, `refine`, `policy_best_of_n`, `random_perturb`, `resample` and `oracle_best_of_n`. The tuning phase uses seeds 5000 to 5199.
+
+The trigger and acceptance defaults (`--theta 0.8`, `--accept_margin`) were set for the old calibrated reward. The value head predicts coverage, so retune them on these seeds: pass the values with `CL_ARGS`, e.g. `CL_ARGS="--theta 0.7 --accept_margin 0.02"`, and analyse after every round.
+
+```bash
+PHASE=tune sbatch slurm/a100/07_closed_loop_analyze.sh
+```
+
+Check that `null_refine` matches `baseline` on every seed; any difference means GPU nondeterminism.
+
+When every setting is frozen, run the final evaluation **once**, on seeds 1000 to 1299:
+
+```bash
+PHASE=final CL_ARGS="<the frozen values>" sbatch slurm/a100/06_closed_loop.sh
+```
+
+```bash
+PHASE=final sbatch slurm/a100/07_closed_loop_analyze.sh
+```
+
+The primary comparison is refine versus baseline (exact McNemar); the other comparisons get a Holm correction. With 300 paired seeds, only effects of about 10 percentage points or more are reliably detectable.
+
+About 2 to 6 GPU-hours per condition and phase.
+
+## 7. LIBERO: Robometer first steps
+
+Robometer-4B is about 9 GB in bf16 and fits easily on an A100.
+
+```bash
+sbatch slurm/a100/10_robometer_t0.sh
+```
+
+This is gate T0 on real LIBERO episodes, run with both image orientations. Choose the orientation with the higher AUROC and the larger wrong-instruction drop (`outputs/robometer_gate/t0/t0_flip_{none,180}_summary.json`). Then label the datasets for the value head:
+
+```bash
+IMAGE_FLIP=<none or 180> sbatch slurm/a100/11_teacher_labels.sh
+```
+
+Before labelling, regenerate the LIBERO failure dataset if it was built before the init-state fix (PR #4). Otherwise every failure episode of a task starts from the same state.
+
+Gate T1 (ranking on real branched LIBERO futures), the LIBERO value head and the LIBERO closed loop wait for the integration work listed at the top.
+
+## Optional: retrain the PushT world model with the review fixes
+
+`slurm/scripts/train/pusht_v2.sh` trains with dimension-aware action tokens, aligned frame/action offsets, causal action conditioning, shared normalization and a train/val split. It replaces the conda lines in that script with `source slurm/a100/common.sh`, or runs inside the uv environment. A new world model means rerunning steps 2 to 6 with `CKPT` pointing at it, and recalibrating `EMB` (`scripts/recalibrate_reward_env.py`) for the baseline table.
+
+## Troubleshooting
+
+- **`ProvenanceMismatch` when loading a value head:** the head was trained against another world-model checkpoint or other weights (EMA versus raw). Use the same `CKPT` and `WEIGHTS` as the harness run, or retrain the head.
+- **`... differs from the dataset's ...` from the harness:** `evaluate` restores the dataset's recorded Euler steps and scored frame; don't pass different ones.
+- **A resumed closed-loop run refuses to start:** the arguments changed since the episodes in that directory were written. Use a new `--output_dir`, or `--force_resume` if the change is intended.
+- **EGL errors in LIBERO jobs:** the node needs `libEGL`; try `MUJOCO_GL=osmesa` if EGL is unavailable (slower).
+- **Hugging Face downloads fill the home quota:** set `HF_HOME` to a scratch or project filesystem before submitting.
