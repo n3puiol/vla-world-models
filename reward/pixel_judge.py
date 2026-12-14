@@ -222,18 +222,23 @@ def even_indices(n: int, k: int) -> list[int]:
     return [int(round(x)) for x in np.linspace(0, n - 1, k)]
 
 
-def plan_sequence(n_prefix: int, n_dream: int, max_frames: int) -> tuple[list[int], list[int]]:
+def plan_sequence(
+    n_prefix: int, n_dream: int, max_frames: int, keep_newest_prefix: bool = False
+) -> tuple[list[int], list[int]]:
     """Which prefix and dream frames enter the judge's sequence.
 
     Dream frames have priority (they are what is judged); dream frame 0 and
     the last one are always kept, and the prefix keeps its first frame (the
-    episode start) whenever it is non-empty.
+    episode start) whenever it is non-empty. With keep_newest_prefix (used by
+    current="prefix_last", whose delta is taken at the newest real frame) the
+    prefix also keeps its last frame, at the cost of one dream slot.
     """
     if max_frames < 3:
         raise ValueError(f"max_frames must be >= 3, got {max_frames}")
     if n_dream < 1:
         raise ValueError("need at least one dream frame")
-    dream_slots = min(n_dream, max_frames - (1 if n_prefix > 0 else 0))
+    reserved = min(n_prefix, 2 if keep_newest_prefix else 1)
+    dream_slots = min(n_dream, max_frames - reserved)
     dream_idx = even_indices(n_dream, dream_slots)
     prefix_slots = min(n_prefix, max_frames - len(dream_idx))
     prefix_idx = [0] if prefix_slots == 1 else even_indices(n_prefix, prefix_slots)
@@ -290,7 +295,8 @@ class RobometerJudge:
         max_frames: cap on the sequence length (Robometer was trained with 8).
         current: frame the delta is taken from: "dream0" (dream frame 0, the
             world model's rendering of the current state) or "prefix_last"
-            (the newest real prefix frame).
+            (the newest real prefix frame, which then always keeps a slot
+            in the sequence).
         frame_size: (H, W) all frames are resized to; default the dream's size.
         predictor: world model, for encode_current() (the Dreamer's r_now).
         backend: callable (frames uint8 [B, T, H, W, 3], tasks) ->
@@ -372,7 +378,8 @@ class RobometerJudge:
         n_prefix = 0 if prefix_frames is None else int(prefix_frames.shape[0])
         if self.current == "prefix_last" and n_prefix == 0:
             raise ValueError("current='prefix_last' needs ctx.prefix_frames")
-        prefix_idx, dream_idx = plan_sequence(n_prefix, last + 1, self.max_frames)
+        prefix_idx, dream_idx = plan_sequence(n_prefix, last + 1, self.max_frames,
+                                              keep_newest_prefix=self.current == "prefix_last")
 
         size = self.frame_size or tuple(future_frames.shape[2:4])
         dream = resize_uint8(future_frames[:, dream_idx], size)

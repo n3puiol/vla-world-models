@@ -102,14 +102,18 @@ def _auroc(scores, labels) -> float:
 
 
 def _top1(scores, truth, default_index: int = 0) -> dict[str, float]:
+    """Score ties at the max are a uniform random pick among the tied set, so
+    every value is the expectation over that pick; beats_default averages the
+    per-candidate win (1) / tie (0.5) / loss (0) credits over the tied set."""
     s, g = np.asarray(scores, dtype=np.float64), np.asarray(truth, dtype=np.float64)
     best = g.max()
-    chosen = g[np.flatnonzero(s == s.max())].mean()  # score ties: mean truth of the tied set
+    chosen = g[np.flatnonzero(s == s.max())]
     d = g[default_index]
-    return {"regret": float(best - chosen), "regret_default": float(best - d),
+    credit = np.where(chosen > d, 1.0, np.where(chosen == d, 0.5, 0.0))
+    return {"regret": float(best - chosen.mean()), "regret_default": float(best - d),
             "regret_random": float(best - g.mean()),
-            "beats_default": float(0.5 if chosen == d else float(chosen > d)),
-            "gain_vs_default": float(chosen - d)}
+            "beats_default": float(credit.mean()),
+            "gain_vs_default": float(chosen.mean() - d)}
 
 
 def _bootstrap_mean(values, n_boot: int = 2000, alpha: float = 0.05, seed: int = 0) -> dict[str, float]:

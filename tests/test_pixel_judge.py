@@ -358,3 +358,63 @@ def test_gate_t0_metrics():
     assert summary["static_rise"]["mean"] == pytest.approx(0.0)
     assert summary["voc"]["mean"] == pytest.approx(1.0)
     assert gate.auroc([0.1, 0.4, 0.35, 0.8], [0, 0, 1, 1]) == pytest.approx(0.75)
+
+
+# ---------------------------------------------------------------- review fixes
+
+
+def test_prefix_last_keeps_the_newest_real_frame_with_a_long_future():
+    p, d = plan_sequence(3, 12, 8, keep_newest_prefix=True)
+    assert p == [0, 2] and d[0] == 0 and d[-1] == 11 and len(d) == 6
+    assert plan_sequence(1, 12, 8, keep_newest_prefix=True)[0] == [0]
+    judge, _ = _judge(current="prefix_last")
+    prefix = _tagged(1, 3, base=0)[0]  # progress pixels 0, 1, 2 (newest = 2)
+    dream = _tagged(2, 12, base=100)
+    frames, cur, last, p_idx, _ = judge.assemble(dream, prefix)
+    assert frames.shape[1] == 8 and p_idx == [0, 2]
+    assert int(frames[0, cur, 0, 0, 0]) == 2  # delta taken at the newest real frame
+    s = judge.score(torch.zeros(2, 12, 2, 2), RewardContext(task="t", prefix_frames=prefix), dream)
+    assert torch.allclose(s, torch.tensor([111 - 2, 121 - 2]) / 255.0)
+
+
+def test_top1_tie_credit_averages_over_the_tied_set():
+    r = gate._top1([0.0, 1.0, 1.0], [1.0, 0.0, 3.0], default_index=0)
+    assert r["beats_default"] == pytest.approx(0.5)
+    assert r["regret"] == pytest.approx(1.5) and r["gain_vs_default"] == pytest.approx(0.5)
+    assert gate._top1([0.0, 2.0], [1.0, 1.0])["beats_default"] == pytest.approx(0.5)
+
+
+def test_hub_dataset_root_is_scoped_to_the_commit(tmp_path):
+    sha = "a" * 40
+    assert lwt.dataset_root("lerobot/libero_plus", None, sha, tmp_path) == (
+        tmp_path / "robometer_labels" / "lerobot" / "libero_plus" / sha)
+    other = lwt.dataset_root("lerobot/libero_plus", None, "b" * 40, tmp_path)
+    assert other != lwt.dataset_root("lerobot/libero_plus", None, sha, tmp_path)
+    assert lwt.dataset_root("local/rollouts", tmp_path / "mine", None, tmp_path) == tmp_path / "mine"
+    with pytest.raises(SystemExit):
+        lwt.dataset_root("lerobot/libero_plus", None, "main", tmp_path)
+    with pytest.raises(SystemExit):
+        lwt.dataset_root("lerobot/libero_plus", None, None, tmp_path)
+
+
+def test_flip_is_part_of_the_score_provenance_and_checked_on_export(tmp_path):
+    inner = SimpleNamespace(name="robometer", descriptors={},
+                            provenance={"model": {"id": "lerobot/Robometer-4B"}},
+                            score_episode=lambda ds, ep: ("scored", ep))
+    a, b = lwt.FlipRecordingScorer(inner, "none"), lwt.FlipRecordingScorer(inner, "180")
+    # lerobot refuses to resume staged parts whose info (with this provenance) differs
+    assert a.provenance != b.provenance
+    assert b.provenance["dataset_transforms"] == {"image_flip": "180"}
+    assert b.provenance["model"] == inner.provenance["model"] and "dataset_transforms" not in inner.provenance
+    assert b.score_episode(None, 3) == ("scored", 3) and b.name == "robometer"
+
+    src = tmp_path / "robometer.parquet"
+    info = {"provenance": b.provenance}
+    pq.write_table(pa.table({
+        "episode_index": np.zeros(2, dtype=np.int64), "frame_index": np.arange(2, dtype=np.int64),
+        "robometer.progress": np.zeros(2, dtype=np.float32),
+        "robometer.success_probability": np.zeros(2, dtype=np.float32),
+    }).replace_schema_metadata({b"lerobot.scores.info": json.dumps(info).encode()}), src)
+    lwt.export_lerobot_scores(src, tmp_path / "ok.parquet", {"image_flip": "180"})
+    with pytest.raises(ValueError, match="image_flip"):
+        lwt.export_lerobot_scores(src, tmp_path / "bad.parquet", {"image_flip": "none"})

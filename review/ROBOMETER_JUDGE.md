@@ -142,6 +142,8 @@ python scripts/label_with_teacher.py branching --branching-dir outputs/branching
 
 - Use the orientation chosen in T0 for `--image-flip`.
 - `--episodes 0 1 2 ...` limits a run, and rerunning the same command resumes an interrupted one (lerobot stages scores episode by episode).
+- Hub datasets are read into, and scored under, `$HF_LEROBOT_HOME/robometer_labels/<repo-id>/<commit sha>`. lerobot 0.7.1 does not sync metadata already present under an explicit root, so a shared directory could hold another revision than the one recorded. A run that cannot resolve the commit (offline, no sha given) stops unless `--root` names a local copy, which is used as is.
+- The flip is part of the score's provenance, so lerobot refuses to resume a run that was started with the other `--image-flip`, and the export checks the stored flip again.
 - Output columns: `episode_index, frame_index, progress, success_probability`. Datasets add `index`; branched frames add `anchor_id, candidate_id, future_index`.
 - The dataset and checkpoint revisions are resolved to commit shas before loading. They are recorded in the parquet schema metadata (`teacher_labels`) and in `<out>.json`, together with the lerobot version, image key, flip and lerobot's own score provenance.
 - Branched frames: each candidate's trajectory is `first_frame + history_frames + real_frames[latent_index][1:]`. The labelled frames are frame t and the future frames at the dream offsets (`future_index` 0 to h-1), each predicted from 4 frames spread over the trajectory up to it, as in lerobot's scorer. `episode_index` numbers the candidates. The harness's `meta.json` is copied into the label metadata.

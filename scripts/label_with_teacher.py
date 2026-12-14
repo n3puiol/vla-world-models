@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -115,6 +116,8 @@ def export_lerobot_scores(scores_parquet: Path, out: Path, meta: dict) -> Path:
     meta = dict(meta)
     if info is not None:
         meta["lerobot_scores_info"] = json.loads(info)
+    if "image_flip" in meta:
+        check_flip_provenance(meta, meta["image_flip"])
     table = pa.table({
         "episode_index": src["episode_index"],
         "frame_index": src["frame_index"],
@@ -150,6 +153,62 @@ def resolve_revision(repo_id: str, revision: str | None, repo_type: str) -> str 
 # Source 1: LeRobot datasets via lerobot's scoring workflow
 # ---------------------------------------------------------------------------
 
+_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def dataset_root(repo_id: str, root: str | Path | None, sha: str | None, home: Path) -> Path:
+    """Local directory the dataset is read from and the score is written to.
+
+    An explicit --root is used as given (a local dataset, its revision is the
+    caller's). Hub runs get a directory scoped to the resolved commit,
+    `<home>/robometer_labels/<repo_id>/<sha>`: lerobot 0.7.1 reads the
+    metadata already present under an explicit root without syncing it, so a
+    shared `<home>/<repo_id>` could hold another revision than the one recorded.
+    """
+    if root is not None:
+        return Path(root)
+    if sha is None or not _SHA.fullmatch(sha):
+        raise SystemExit(
+            f"could not resolve {repo_id} to a commit sha (got {sha!r}); go online, pass a sha with "
+            "--revision, or label a local copy with --root"
+        )
+    return Path(home) / "robometer_labels" / repo_id / sha
+
+
+class FlipRecordingScorer:
+    """Wraps a lerobot FrameScorer and adds the dataset-side image transform to
+    its provenance. lerobot stores the provenance in the score's `info` and
+    refuses to resume staged parts whose `info` differs, so a run interrupted
+    with one --image-flip cannot be resumed with the other (the upstream
+    provenance only records reward-model config options, not dataset
+    transforms)."""
+
+    def __init__(self, scorer, image_flip: str):
+        self._scorer = scorer
+        self.image_flip = image_flip
+        self.name = scorer.name
+
+    @property
+    def descriptors(self):
+        return self._scorer.descriptors
+
+    @property
+    def provenance(self) -> dict:
+        prov = dict(self._scorer.provenance)
+        prov["dataset_transforms"] = {"image_flip": self.image_flip}
+        return prov
+
+    def score_episode(self, dataset, episode_index: int):
+        return self._scorer.score_episode(dataset, episode_index)
+
+
+def check_flip_provenance(meta: dict, image_flip: str) -> None:
+    """Refuse to export a score whose stored provenance disagrees with the flip."""
+    info = meta.get("lerobot_scores_info") or {}
+    stored = (info.get("provenance") or {}).get("dataset_transforms", {}).get("image_flip")
+    if stored != image_flip:
+        raise ValueError(f"score was computed with image_flip={stored!r}, not {image_flip!r}")
+
 
 def label_dataset(args) -> Path:
     lerobot_version = require_lerobot_rewards()
@@ -160,6 +219,7 @@ def label_dataset(args) -> Path:
 
     ckpt_rev = resolve_revision(args.checkpoint, args.checkpoint_revision, "model")
     data_rev = resolve_revision(args.repo_id, args.revision, "dataset") if args.root is None else args.revision
+    root = dataset_root(args.repo_id, args.root, data_rev, HF_LEROBOT_HOME)
     image_key = args.image_key or KNOWN_IMAGE_KEYS.get(args.repo_id)
     if image_key is None:
         raise SystemExit(f"--image-key is required for {args.repo_id} (no known camera key)")
@@ -169,14 +229,13 @@ def label_dataset(args) -> Path:
     cfg = RewardModelConfig.from_pretrained(args.checkpoint, revision=ckpt_rev, cli_overrides=overrides)
     cfg.device = args.device
     model = make_reward_model(cfg)
-    scorer = make_frame_scorer(model, batch_size=args.batch_size)
+    scorer = FlipRecordingScorer(make_frame_scorer(model, batch_size=args.batch_size), args.image_flip)
 
     transforms = None
     if args.image_flip == "180":
         def transforms(img: torch.Tensor) -> torch.Tensor:  # [C, H, W]
             return torch.flip(img, dims=(-2, -1))
 
-    root = Path(args.root) if args.root else HF_LEROBOT_HOME / args.repo_id
     dataset = LeRobotDataset(args.repo_id, root=root, revision=data_rev, episodes=args.episodes,
                              image_transforms=transforms, download_videos=True)
     score_name = args.score_name or f"robometer_{args.image_flip}"
@@ -186,7 +245,7 @@ def label_dataset(args) -> Path:
     meta = {
         "source": "lerobot_dataset",
         "dataset": {"repo_id": args.repo_id, "revision": data_rev, "root": str(root),
-                    "episodes": args.episodes},
+                    "root_kind": "local" if args.root else "hub_commit", "episodes": args.episodes},
         "checkpoint": {"id": args.checkpoint, "revision": ckpt_rev},
         "lerobot_version": lerobot_version,
         "image_key": image_key,
@@ -328,7 +387,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     d = sub.add_parser("dataset", help="label a LeRobot dataset with lerobot's scorer")
     common(d)
     d.add_argument("--repo-id", required=True)
-    d.add_argument("--root", default=None, help="local dataset root (default $HF_LEROBOT_HOME/<repo-id>)")
+    d.add_argument("--root", default=None,
+                   help="local dataset root, used as is (default for Hub datasets: "
+                        "$HF_LEROBOT_HOME/robometer_labels/<repo-id>/<commit sha>)")
     d.add_argument("--revision", default=None, help="dataset revision (resolved to a sha)")
     d.add_argument("--image-key", default=None, help=f"camera feature; known: {KNOWN_IMAGE_KEYS}")
     d.add_argument("--episodes", type=int, nargs="*", default=None)
