@@ -60,7 +60,7 @@ ignore = ["E501"]
 
 [tool.ruff.lint.isort]
 combine-as-imports = true
-known-first-party = ["models", "scripts", "data"]
+known-first-party = ["models", "scripts", "data", "reward"]
 
 [tool.ruff.format]
 quote-style = "double"

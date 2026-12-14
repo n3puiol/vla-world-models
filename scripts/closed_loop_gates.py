@@ -32,7 +32,7 @@ from scripts.closed_loop_eval import (  # noqa: E402
     load_predictor,
     make_env,
 )
-from scripts.refinement import FrameBuffer, LatentRewardAdapter  # noqa: E402
+from scripts.refinement import FrameBuffer, GlobalLatentReward  # noqa: E402
 
 DEFAULT_CHECKPOINT = "checkpoints/predictor_pusht_384_32_2026-06-11/checkpoint_50000.pt"
 DEFAULT_EMBEDDINGS = "embeddings/pusht_env_384_32"
@@ -200,7 +200,7 @@ def gate_env_dream(args, device):
     from reward.latent_reward import LatentReward
 
     predictor = load_predictor(args.checkpoint, device, use_ema=_use_ema(args))
-    reward = LatentRewardAdapter(LatentReward(args.embeddings_dir, device), predictor)
+    reward = GlobalLatentReward(LatentReward(args.embeddings_dir, device), predictor)
     policy, pre, post = load_policy(args.policy_id, device)
     mapper = build_mapper(device, predictor)
     env = make_env()
@@ -246,7 +246,7 @@ def gate_env_dream(args, device):
             cos_all.append(torch.nn.functional.cosine_similarity(
                 dreamed.flatten(2), real_latents.flatten(2), dim=-1)[0].cpu().numpy())
             mse_all.append((dreamed - real_latents).pow(2).mean(dim=(2, 3))[0].cpu().numpy())
-            rerr_all.append((reward.score(dreamed[0]) - reward.score(real_latents[0])).cpu().numpy())
+            rerr_all.append((reward.per_frame(dreamed[0]) - reward.per_frame(real_latents[0])).cpu().numpy())
             if first_plot is None:
                 first_plot = (t, seed, dreamed, real, coverages[t] if t < len(coverages) else None)
 

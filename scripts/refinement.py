@@ -7,9 +7,11 @@ Pieces:
 - FrameBuffer: rolling buffer of env frames (and, optionally, their latents)
   providing the world model's history window at the checkpoint's history
   offsets (legacy layout: {-15, -12, -9, -6, -3})
-- RewardModel: the interface the loop needs from a reward estimator
-  (score dreamed latents, encode the current real frame); LatentRewardAdapter
-  wraps reward/latent_reward.py:LatentReward without changing it
+- RewardModel / RewardContext (reward/base.py, re-exported here): the
+  interface the loop needs from a reward estimator (score whole dreamed
+  futures in a per-decision context; flags for differentiability and pixel
+  input); GlobalLatentReward (alias LatentRewardAdapter) wraps
+  reward/latent_reward.py:LatentReward without changing it
 - KnotLayout: which policy-chunk indices the world model sees (knots), which
   of them affect executed actions, and which dreamed frame is scored
 - Dreamer: predictor + reward wrapper scoring candidate action knots
@@ -33,7 +35,6 @@ import time
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol, runtime_checkable
 
 import numpy as np
 import torch
@@ -42,6 +43,17 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from data.utils import NormStat  # noqa: E402
+from reward.base import (  # noqa: E402, F401
+    GlobalLatentReward,
+    RewardContext,
+    RewardModel,
+    as_reward_model,
+    score_with_uncertainty,
+    select_frames,
+)
+
+# Old name, kept for callers of the pre-v2 API
+LatentRewardAdapter = GlobalLatentReward
 
 
 class ActionSpaceMapper:
@@ -90,6 +102,10 @@ class FrameBuffer:
     Predictor.encode_history) each frame is encoded once on push and
     history_latents() reads the latent ring buffer instead of re-encoding the
     whole window at every decision.
+
+    With `raw_history > 0` the buffer also keeps the episode's first frame and
+    the last `raw_history` raw uint8 frames, for prefix_frames() (the real
+    trajectory prefix that pixel-space reward judges score dreams against).
     """
 
     def __init__(
@@ -98,6 +114,7 @@ class FrameBuffer:
         device: torch.device,
         encoder: Callable[[torch.Tensor], torch.Tensor] | None = None,
         preprocess_on_device: bool = False,
+        raw_history: int = 0,
     ):
         self.offsets = sorted(history_offsets)  # e.g. (-15, -12, -9, -6, -3)
         if self.offsets[-1] > 0:
@@ -108,6 +125,9 @@ class FrameBuffer:
         self.preprocess_on_device = preprocess_on_device
         self._frames: deque[torch.Tensor] = deque(maxlen=self.maxlen)
         self._latents: deque[torch.Tensor] = deque(maxlen=self.maxlen)
+        self.raw_history = raw_history
+        self._raw: deque[np.ndarray] = deque(maxlen=max(raw_history, 1))
+        self._first_raw: np.ndarray | None = None
 
     @staticmethod
     def preprocess(frame_hwc_uint8: np.ndarray, device: torch.device | None = None) -> torch.Tensor:
@@ -136,6 +156,10 @@ class FrameBuffer:
     def reset(self, frame_hwc_uint8: np.ndarray) -> None:
         self._frames.clear()
         self._latents.clear()
+        self._raw.clear()
+        if self.raw_history > 0:
+            self._first_raw = np.array(frame_hwc_uint8, copy=True)
+            self._raw.append(self._first_raw)
         first = self._prep(frame_hwc_uint8)
         lat = self._encode(first) if self.encoder is not None else None
         for _ in range(self.maxlen):
@@ -144,6 +168,8 @@ class FrameBuffer:
                 self._latents.append(lat)
 
     def push(self, frame_hwc_uint8: np.ndarray) -> None:
+        if self.raw_history > 0:
+            self._raw.append(np.array(frame_hwc_uint8, copy=True))
         frame = self._prep(frame_hwc_uint8)
         self._frames.append(frame)
         if self.encoder is not None:
@@ -170,51 +196,20 @@ class FrameBuffer:
         """Latent of the newest frame [N, C] (None without an encoder)."""
         return self._latents[-1] if self._latents else None
 
-
-# ---------------------------------------------------------------------------
-# Reward interface
-# ---------------------------------------------------------------------------
-
-
-@runtime_checkable
-class RewardModel(Protocol):
-    """What the refinement loop needs from a reward estimator.
-
-    score(latents [..., N, C]) -> rewards [...] (differentiable)
-    encode_current(frame [224, 224, 3] in [-1, 1]) -> latent [N, C]
-    """
-
-    def score(self, latents: torch.Tensor) -> torch.Tensor: ...
-
-    def encode_current(self, frame: torch.Tensor) -> torch.Tensor: ...
-
-
-class LatentRewardAdapter:
-    """RewardModel view of reward.latent_reward.LatentReward (unchanged).
-
-    score() is LatentReward.calibrated(); encode_current() uses the world
-    model's own image encoder, the space the goal/baseline anchors live in.
-    """
-
-    def __init__(self, latent_reward, predictor):
-        self.inner = latent_reward
-        self.predictor = predictor
-
-    def score(self, latents: torch.Tensor) -> torch.Tensor:
-        return self.inner.calibrated(latents)
-
-    @torch.no_grad()
-    def encode_current(self, frame: torch.Tensor) -> torch.Tensor:
-        dev = next(self.predictor.parameters()).device
-        return self.predictor.encode_history(frame.to(dev).view(1, 1, *frame.shape[-3:]))[0, 0]
-
-
-def as_reward_model(reward, predictor) -> RewardModel:
-    if isinstance(reward, RewardModel):
-        return reward
-    if hasattr(reward, "calibrated"):
-        return LatentRewardAdapter(reward, predictor)
-    raise TypeError(f"{type(reward).__name__} does not implement RewardModel")
+    def prefix_frames(self, n_history: int, stride: int = 1) -> torch.Tensor:
+        """Real trajectory prefix [P, H, W, 3] uint8: the episode's first frame,
+        then up to n_history frames spaced `stride` steps apart and ending at
+        the newest frame (oldest first). Frames before the episode start are
+        not repeated, so P can be smaller early in an episode."""
+        if self.raw_history <= 0 or self._first_raw is None:
+            raise RuntimeError("FrameBuffer was built without raw_history")
+        need = (n_history - 1) * stride + 1
+        if need > self.raw_history:
+            raise ValueError(f"n_history={n_history}, stride={stride} needs raw_history >= {need}")
+        raw = list(self._raw)
+        picked = [raw[i] for i in range(len(raw) - 1, -1, -stride)][:n_history][::-1]
+        frames = [self._first_raw, *picked]
+        return torch.from_numpy(np.stack(frames))
 
 
 # ---------------------------------------------------------------------------
@@ -326,7 +321,13 @@ def layout_from_config(
 
 
 class Dreamer:
-    """Scores candidate action knots by dreaming futures and estimating reward."""
+    """Scores candidate action knots by dreaming futures and estimating reward.
+
+    The reward sees the whole dream plus a per-decision RewardContext (set with
+    set_context()); `reward_frame_indices` is passed in the context as the
+    frames the loop wants scored. Pixel rewards (needs_pixels) get the dream
+    decoded by the world model's image decoder, without gradients.
+    """
 
     def __init__(
         self,
@@ -345,6 +346,12 @@ class Dreamer:
         self.autocast_dtype = autocast_dtype
         self.use_grad_checkpointing = use_grad_checkpointing
         self.device = next(predictor.parameters()).device
+        self.context = RewardContext()
+        if self.reward.needs_pixels and not hasattr(predictor._image_encoder, "decode"):
+            raise ValueError(
+                f"{type(self.reward).__name__} needs pixels, but the world model's "
+                f"{type(predictor._image_encoder).__name__} has no decoder"
+            )
         h = predictor.config.horizon // predictor.config.horizon_skip
         # Default (legacy): the last `reward_frames` dreamed frames
         self.reward_frame_indices = (
@@ -369,10 +376,22 @@ class Dreamer:
     def current_latent(self, frame_224: torch.Tensor) -> torch.Tensor:
         return self.reward.encode_current(frame_224)
 
+    def set_context(self, ctx: RewardContext | None = None, **updates) -> None:
+        """Replace the reward context, or update some of its fields."""
+        base = ctx if ctx is not None else self.context
+        self.context = dataclasses.replace(base, **updates) if updates else base
+
+    @torch.no_grad()
+    def decode(self, latents: torch.Tensor) -> torch.Tensor:
+        """[B, h, N, C] latents -> [B, h, H, W, 3] uint8 frames."""
+        img = self.predictor._image_encoder.decode(latents.float())
+        return ((img.clamp(-1.0, 1.0) + 1.0) * 127.5).round().to(torch.uint8)
+
     @torch.no_grad()
     def current_reward(self, frame_224: torch.Tensor) -> float:
-        """Calibrated reward of a single real frame [224, 224, 3] in [-1, 1]."""
-        return self.reward.score(self.current_latent(frame_224)).item()
+        """Reward of a single real frame [224, 224, 3] in [-1, 1]."""
+        lat = self.current_latent(frame_224)
+        return self.score_latents(lat.view(1, 1, *lat.shape), frame_indices=[0])[0].item()
 
     def _autocast(self):
         return torch.autocast(
@@ -413,14 +432,18 @@ class Dreamer:
                 use_grad_checkpointing=use_grad and self.use_grad_checkpointing,
             )
 
-    def score_latents(self, dreamed: torch.Tensor) -> torch.Tensor:
-        """Mean reward over the scored frames: [B, h, N, C] -> [B]."""
-        idx = self.reward_frame_indices
-        if idx == list(range(dreamed.shape[1] - len(idx), dreamed.shape[1])):
-            frames = dreamed[:, -len(idx):]  # legacy slicing, bit-identical
-        else:
-            frames = dreamed[:, idx]
-        return self.reward.score(frames).mean(dim=-1)
+    def score_latents(
+        self, dreamed: torch.Tensor, frame_indices: list[int] | None = None
+    ) -> torch.Tensor:
+        """Reward of each dreamed future: [B, h, N, C] -> [B].
+
+        frame_indices defaults to reward_frame_indices (the layout's scored
+        frames); [0] scores dream frame 0, the current state.
+        """
+        idx = self.reward_frame_indices if frame_indices is None else frame_indices
+        ctx = self.context.with_frames(idx)
+        frames = self.decode(dreamed) if self.reward.needs_pixels else None
+        return self.reward.score(dreamed, ctx, frames)
 
     def score(
         self,
@@ -703,6 +726,12 @@ def refine(
         oracle_scores: list of chunks -> true coverage after executing each
     """
     t0 = time.perf_counter()
+    if condition in ("refine", "null_refine") and not dreamer.reward.differentiable:
+        raise ValueError(
+            f"{type(dreamer.reward).__name__} is not differentiable; use a best-of-N condition"
+        )
+    if current_latent is not None:
+        dreamer.set_context(current_latent=current_latent)
     knot_indices = layout.knot_indices
     noise = dreamer.sample_noise()
     state_norm = mapper.env_to_model_state(state_env).unsqueeze(0)
@@ -719,7 +748,7 @@ def refine(
             gap_rms = float((d0 - cur).pow(2).mean().sqrt())
             gap_cos = float(F.cosine_similarity(d0.flatten(), cur.flatten(), dim=0))
         if cfg.r_now_source == "dream0":
-            r_now = dreamer.reward.score(dreamed0[:, 0]).float()[0].item()
+            r_now = dreamer.score_latents(dreamed0, frame_indices=[0]).float()[0].item()
         elif cfg.r_now_source == "real":
             r_now = r_now_real
         else:

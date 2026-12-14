@@ -1,11 +1,14 @@
 """Knot window, step rule (trust region, best iterate), fresh-noise acceptance,
 and the refine() conditions, with a stub dreamer and with a tiny real predictor."""
 
+import dataclasses
+
 import numpy as np
 import pytest
 import torch
 
 from data.utils import NormStat
+from reward.base import RewardContext
 from scripts.refinement import (
     ActionSpaceMapper,
     Dreamer,
@@ -61,12 +64,16 @@ def test_layout_from_config_checks_cli():
 
 
 class _StubReward:
+    differentiable = True
+    needs_pixels = False
+
     def __init__(self, target):
         self.target = target
 
-    def score(self, latents):
-        # latents [..., N, C]: reward = -(mean latent - target)^2
-        return -(latents.float().mean(dim=(-1, -2)) - self.target) ** 2
+    def score(self, dream_latents, ctx, dream_frames=None):
+        # mean over the requested frames of -(mean latent - target)^2
+        frames = dream_latents[:, ctx.frame_indices]
+        return (-(frames.float().mean(dim=(-1, -2)) - self.target) ** 2).mean(-1)
 
     def encode_current(self, frame):
         return torch.zeros(4, 2)
@@ -77,6 +84,7 @@ class StubDreamer:
 
     def __init__(self, target=0.5, noise_scale=0.0, h=5):
         self.reward = _StubReward(target)
+        self.context = RewardContext()
         self.noise_scale = noise_scale
         self.h = h
         self.reward_frame_indices = [3]
@@ -94,8 +102,13 @@ class StubDreamer:
             lat = (run * self.w)[:, :, None, None].expand(b, self.h, 4, 2)
             return lat + self.noise_scale * noise.expand(b, -1, -1, -1)
 
-    def score_latents(self, dreamed):
-        return self.reward.score(dreamed[:, self.reward_frame_indices]).mean(-1)
+    def set_context(self, ctx=None, **updates):
+        base = ctx if ctx is not None else self.context
+        self.context = dataclasses.replace(base, **updates) if updates else base
+
+    def score_latents(self, dreamed, frame_indices=None):
+        idx = self.reward_frame_indices if frame_indices is None else frame_indices
+        return self.reward.score(dreamed, self.context.with_frames(idx))
 
     def score(self, hist, actions, state, noise, use_grad=False):
         return self.score_latents(self.dream(hist, actions, state, noise, use_grad))
