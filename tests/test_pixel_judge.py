@@ -1,0 +1,342 @@
+"""Robometer judge (reward/pixel_judge.py), teacher labelling export and the
+real-frame gate, with the Robometer model and processor mocked (CPU, no
+downloads)."""
+
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import torch
+
+from reward.base import RewardContext, RewardModel
+from reward.pixel_judge import (
+    LerobotRobometerBackend,
+    RobometerJudge,
+    agreement,
+    even_indices,
+    plan_sequence,
+    require_lerobot_rewards,
+)
+from scripts import label_with_teacher as lwt, robometer_real_frame_gate as gate
+from scripts.refinement import Dreamer, RefineConfig, refine
+from tests.test_reward_interface import LAYOUT, _chunk, _hist, _mapper
+
+# ---------------------------------------------------------------- fakes
+
+
+def _tagged(b, h, size=8, base=0):
+    """[b, h, size, size, 3] uint8 frames whose pixel [0, 0, 0] is base + 10*i + j
+    and whose pixel [0, 0, 1] marks the candidate (for ordering checks)."""
+    x = torch.zeros(b, h, size, size, 3, dtype=torch.uint8)
+    for i in range(b):
+        for j in range(h):
+            x[i, j, 0, 0, 0] = base + 10 * i + j
+            x[i, j, 0, 0, 1] = i
+    return x
+
+
+class FakeBackend:
+    """Progress = pixel [0, 0, 0] / 255 at each frame; success = progress ** 2."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, frames, tasks):
+        assert not torch.is_grad_enabled()
+        self.calls.append((frames.clone(), list(tasks)))
+        p = frames[..., 0, 0, 0].float() / 255.0
+        return p, p**2
+
+
+class FakePreprocessor:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, batch):
+        self.calls.append(batch)
+        return {"observation.robometer.input_ids": batch["observation.images.top"]}
+
+
+class FakeModel:
+    config = SimpleNamespace(image_key="observation.images.top", task_key="task", max_frames=8)
+
+    def predict_progress(self, batch):
+        v = batch["observation.robometer.input_ids"]  # [B, T, C, H, W]
+        p = v[:, :, 0, 0, 0].float() / 255.0
+        return SimpleNamespace(progress=p, success_probability=1 - p)
+
+
+def _judge(**kw):
+    backend = kw.pop("backend", None) or FakeBackend()
+    return RobometerJudge(backend=backend, device="cpu", **kw), backend
+
+
+# ---------------------------------------------------------------- assembly
+
+
+def test_even_indices_and_plan_keep_endpoints():
+    assert even_indices(5, 5) == [0, 1, 2, 3, 4]
+    assert even_indices(9, 3) == [0, 4, 8]
+    assert even_indices(4, 1) == [3]
+    # 3 prefix + 5 dream fits 8 exactly
+    assert plan_sequence(3, 5, 8) == ([0, 1, 2], [0, 1, 2, 3, 4])
+    # too many dream frames: keep dream 0 and last, prefix keeps the first frame
+    p, d = plan_sequence(3, 12, 8)
+    assert p == [0] and d[0] == 0 and d[-1] == 11 and len(d) == 7
+    # long prefix is subsampled, first and last kept
+    p, d = plan_sequence(10, 5, 8)
+    assert p == [0, 4, 9]
+    assert d == [0, 1, 2, 3, 4]
+    assert plan_sequence(0, 5, 8) == ([], [0, 1, 2, 3, 4])
+    with pytest.raises(ValueError):
+        plan_sequence(3, 5, 2)
+
+
+def test_assemble_prefix_then_dream_ordering_cap_and_uint8():
+    judge, _ = _judge()
+    dream = _tagged(4, 5, base=100)
+    prefix = _tagged(1, 3, base=0)[0]
+    frames, cur, last, p_idx, d_idx = judge.assemble(dream, prefix)
+    assert frames.dtype == torch.uint8 and frames.shape == (4, 8, 8, 8, 3)
+    # prefix (shared), then dream frames in time order
+    for i in range(4):
+        assert frames[i, :, 0, 0, 0].tolist() == [0, 1, 2] + [100 + 10 * i + j for j in range(5)]
+        assert frames[i, 3:, 0, 0, 1].tolist() == [i] * 5  # candidate i keeps its own dream
+    assert (cur, last) == (3, 7)
+    # frame_indices limit the dream to its first max+1 frames
+    frames, cur, last, _, d_idx = judge.assemble(dream, prefix, frame_indices=[2])
+    assert frames.shape[1] == 6 and d_idx == [0, 1, 2] and last == 5
+    # cap at 8 with a long dream
+    long_dream = _tagged(2, 12, base=100)
+    frames, *_ = judge.assemble(long_dream, prefix)
+    assert frames.shape[1] == 8
+    with pytest.raises(ValueError, match="uint8"):
+        judge.assemble(dream.float(), prefix)
+
+
+def test_assemble_resizes_prefix_to_dream_size():
+    judge, _ = _judge()
+    dream = _tagged(2, 5, size=8)
+    prefix = torch.full((3, 16, 16, 3), 50, dtype=torch.uint8)
+    frames, *_ = judge.assemble(dream, prefix)
+    assert frames.shape[2:4] == (8, 8) and frames.dtype == torch.uint8
+    assert int(frames[0, 0, 4, 4, 0]) == 50
+    judge2, _ = _judge(frame_size=(4, 4))
+    frames, *_ = judge2.assemble(dream, prefix)
+    assert frames.shape[2:4] == (4, 4)
+
+
+def test_flip_180_rotates_every_frame():
+    dream = torch.zeros(1, 5, 4, 4, 3, dtype=torch.uint8)
+    dream[..., 0, 0, 0] = 7  # top-left marker
+    prefix = torch.zeros(3, 4, 4, 3, dtype=torch.uint8)
+    prefix[:, 0, 1, 0] = 9
+    plain, _ = _judge(image_flip="none")
+    flipped, _ = _judge(image_flip="180")
+    a, *_ = plain.assemble(dream, prefix)
+    b, *_ = flipped.assemble(dream, prefix)
+    assert torch.equal(b, torch.flip(a, dims=(-3, -2)))
+    assert int(b[0, 4, 3, 3, 0]) == 7 and int(b[0, 0, 3, 2, 0]) == 9
+
+
+# ---------------------------------------------------------------- scoring
+
+
+def test_delta_score_batching_and_modes():
+    dream = _tagged(4, 5, base=100)
+    prefix = _tagged(1, 3, base=0)[0]
+    ctx = RewardContext(task="put the bowl on the plate", prefix_frames=prefix)
+    lat = torch.zeros(4, 5, 3, 2)
+
+    judge, backend = _judge()
+    assert isinstance(judge, RewardModel)
+    assert judge.differentiable is False and judge.needs_pixels is True
+    s = judge.score(lat, ctx, dream)
+    assert len(backend.calls) == 1  # all candidates in one forward pass
+    frames, tasks = backend.calls[0]
+    assert frames.shape[0] == 4 and tasks == ["put the bowl on the plate"] * 4
+    # progress at the last dream frame minus progress at dream frame 0 (prefix cancels)
+    assert torch.allclose(s, torch.full((4,), 4 / 255.0))
+    assert judge.last.current_pos == 3 and judge.last.last_pos == 7
+
+    last, _ = _judge(mode="progress_last")
+    expected = torch.tensor([(104 + 10 * i) / 255.0 for i in range(4)])
+    assert torch.allclose(last.score(lat, ctx, dream), expected)
+    succ, _ = _judge(mode="success_prob")
+    assert torch.allclose(succ.score(lat, ctx, dream), expected**2)
+    pref, _ = _judge(current="prefix_last")
+    assert torch.allclose(pref.score(lat, ctx, dream), expected - 2 / 255.0)
+
+    chunked, cb = _judge(max_batch=3)
+    assert torch.allclose(chunked.score(lat, ctx, dream), s)
+    assert [c[0].shape[0] for c in cb.calls] == [3, 1]
+
+
+def test_score_requires_frames_and_task():
+    judge, _ = _judge()
+    lat = torch.zeros(2, 5, 3, 2)
+    with pytest.raises(ValueError, match="decoded"):
+        judge.score(lat, RewardContext(task="x"), None)
+    with pytest.raises(ValueError, match="task"):
+        judge.score(lat, RewardContext(task=None), _tagged(2, 5))
+
+
+def test_lerobot_backend_input_format_with_mocked_model():
+    pre = FakePreprocessor()
+    backend = LerobotRobometerBackend(model=FakeModel(), preprocessor=pre)
+    judge = RobometerJudge(backend=backend)
+    dream = _tagged(3, 5, base=100)
+    prefix = _tagged(1, 3)[0]
+    s = judge.score(torch.zeros(3, 5, 2, 2), RewardContext(task="open the drawer", prefix_frames=prefix),
+                    dream)
+    batch = pre.calls[0]
+    video = batch["observation.images.top"]
+    assert video.dtype == torch.uint8 and video.shape == (3, 8, 3, 8, 8)  # (B, T, C, H, W)
+    assert batch["task"] == "open the drawer"
+    # FakeModel: success = 1 - progress; score is progress delta
+    assert torch.allclose(s, torch.full((3,), 4 / 255.0))
+    with pytest.raises(ValueError, match="uint8"):
+        backend(torch.zeros(1, 2, 4, 4, 3), ["t"])
+
+
+def test_require_lerobot_rewards_rejects_old_versions(monkeypatch):
+    import importlib.metadata as md
+
+    monkeypatch.setattr(md, "version", lambda name: "0.4.3")
+    with pytest.raises(ImportError, match=r"0\.6\.0"):
+        require_lerobot_rewards()
+
+
+def test_gradient_refinement_refuses_the_judge(tiny_predictor):
+    judge = RobometerJudge(backend=FakeBackend(), predictor=tiny_predictor)
+    dreamer = Dreamer(tiny_predictor, judge, denoise_steps=2, autocast_dtype=None)
+    dreamer.set_context(task="put the bowl on the plate",
+                        prefix_frames=torch.zeros(3, 224, 224, 3, dtype=torch.uint8))
+    cfg = RefineConfig(trigger="absolute", theta=1e9, K=1)
+    args = (_chunk(), dreamer, _mapper(), _hist(tiny_predictor), torch.tensor([256.0, 256.0]),
+            LAYOUT, cfg)
+    with pytest.raises(ValueError, match="not differentiable"):
+        refine("refine", *args)
+    with pytest.raises(ValueError, match="not differentiable"):
+        refine("null_refine", *args)
+    refined, stats = refine("best_of_n", *args)  # selection runs with decoded uint8 dreams
+    assert stats.triggered and refined.shape == _chunk().shape
+
+
+# ---------------------------------------------------------------- veto
+
+
+def test_agreement_veto():
+    a = agreement(torch.tensor([0.1, 0.5]), torch.tensor([0.3, 0.2]))
+    assert a.chosen == 1 and not a.accept and a.execute == 0
+    assert a.judge_gain == pytest.approx(-0.1)
+    b = agreement([0.1, 0.5], [0.3, 0.25], margin=0.1)
+    assert b.accept and b.execute == 1
+    c = agreement([0.0, 0.2, 0.4, 0.6], [0.0, 0.1, 0.2, 0.3])
+    assert c.accept and c.spearman == pytest.approx(1.0)
+    assert agreement([0.5, 0.1], [0.0, 1.0]).accept  # head keeps the original
+    with pytest.raises(ValueError):
+        agreement([0.1, 0.2], [0.1])
+
+
+# ---------------------------------------------------------------- labelling export
+
+
+def test_export_lerobot_scores_schema(tmp_path):
+    src = tmp_path / "robometer.parquet"
+    info = {"provenance": {"model": {"id": "lerobot/Robometer-4B", "revision": "abc"}}}
+    t = pa.table({
+        "index": np.arange(5, dtype=np.int64),
+        "episode_index": np.array([0, 0, 0, 1, 1], dtype=np.int64),
+        "frame_index": np.array([0, 1, 2, 0, 1], dtype=np.int64),
+        "robometer.progress": np.linspace(0, 1, 5).astype(np.float32),
+        "robometer.success_probability": np.linspace(0, 0.5, 5).astype(np.float32),
+    }).replace_schema_metadata({b"lerobot.scores.info": json.dumps(info).encode()})
+    pq.write_table(t, src)
+    meta = {"dataset": {"repo_id": "lerobot/libero_plus", "revision": "deadbeef"},
+            "checkpoint": {"id": "lerobot/Robometer-4B", "revision": "abc"}}
+    out = lwt.export_lerobot_scores(src, tmp_path / "labels" / "x.parquet", meta)
+    got = pq.read_table(out)
+    assert got.column_names[:4] == list(lwt.LABEL_COLUMNS)
+    assert got.schema.field("episode_index").type == pa.int64()
+    assert got.schema.field("frame_index").type == pa.int64()
+    assert got.schema.field("progress").type == pa.float32()
+    assert got.schema.field("success_probability").type == pa.float32()
+    m = lwt.read_label_meta(out)
+    assert m["dataset"]["revision"] == "deadbeef" and m["checkpoint"]["revision"] == "abc"
+    assert m["lerobot_scores_info"] == info
+    assert json.loads(out.with_suffix(".json").read_text())["dataset"]["repo_id"] == "lerobot/libero_plus"
+
+
+def test_label_branch_files_per_prefix_rule(tmp_path):
+    for k in range(2):
+        frames = np.zeros((6, 8, 8, 3), dtype=np.uint8)
+        frames[:, 0, 0, 0] = np.arange(6) * 10 + k
+        np.savez(tmp_path / f"branch_{k}.npz", frames=frames, task="open the drawer",
+                 anchor_id=3, candidate_id=k)
+    backend = FakeBackend()
+    files = sorted(tmp_path.glob("*.npz"))
+    table = lwt.label_branch_files(files, backend, num_subsampled_frames=4, batch_size=4)
+    assert table.num_rows == 12
+    out = lwt.write_labels(table, tmp_path / "branches.parquet", {"source": "branch_frames"})
+    got = pq.read_table(out).to_pandas()
+    assert list(got.columns[:4]) == list(lwt.LABEL_COLUMNS)
+    # the prediction kept for frame i is the one at frame i (last of linspace(0, i, 4))
+    ep1 = got[got.episode_index == 1]
+    assert np.allclose(ep1.progress, (np.arange(6) * 10 + 1) / 255.0)
+    assert set(got.candidate_id) == {0, 1} and set(got.anchor_id) == {3}
+    # each call carries 4 subsampled frames per target frame
+    assert all(c[0].shape[1] == 4 for c in backend.calls)
+
+
+# ---------------------------------------------------------------- gate
+
+
+class _FakeBrancher:
+    """Candidate c ends at progress pixel 10*c (judge ranks by c); G_out = c
+    except two swapped candidates, so the ranking is good but not perfect."""
+
+    def anchors(self):
+        for a in range(4):
+            prefix = torch.zeros(3, 8, 8, 3, dtype=torch.uint8)
+            yield SimpleNamespace(anchor_id=a, task="put the bowl on the plate", prefix_frames=prefix)
+
+    def candidates(self, anchor):
+        return list(range(6))
+
+    def branch(self, anchor, c):
+        f = torch.zeros(5, 8, 8, 3, dtype=torch.uint8)
+        f[:, 0, 0, 0] = torch.tensor([0, 2, 4, 6, 10 * c])
+        g = {4: 5.0, 5: 4.0}.get(c, float(c))
+        return SimpleNamespace(frames=f, g_out=g, g_short=float(c))
+
+
+def test_gate_t1_with_fake_brancher():
+    b = _FakeBrancher()
+    assert isinstance(b, gate.Brancher)
+    anchors = [gate.collect_anchor(b, a) for a in b.anchors()]
+    judge, backend = _judge()
+    summary, rows = gate.run_t1(judge, anchors)
+    assert len(backend.calls) == 4  # one batched forward per anchor
+    assert 0.8 < summary["spearman_g_out"]["mean"] < 1.0
+    assert summary["regret_g_out"]["mean"] == pytest.approx(1.0)  # picks c=5, best is c=4
+    assert summary["spearman_g_short"]["mean"] == pytest.approx(1.0)
+    assert summary["pass_spearman"]
+
+
+def test_gate_t0_metrics():
+    def ep(final, success, task):
+        f = torch.zeros(8, 8, 8, 3, dtype=torch.uint8)
+        f[:, 0, 0, 0] = torch.linspace(0, final, 8).round().to(torch.uint8)
+        return gate.Episode(f, task, success)
+
+    eps = [ep(200, True, "a"), ep(180, True, "b"), ep(40, False, "a"), ep(60, False, "b")]
+    judge, _ = _judge()
+    summary, rows = gate.run_t0(judge, eps)
+    assert summary["auroc_progress"] == pytest.approx(1.0) and summary["pass_auroc"]
+    assert summary["static_rise"]["mean"] == pytest.approx(0.0)
+    assert summary["voc"]["mean"] == pytest.approx(1.0)
+    assert gate.auroc([0.1, 0.4, 0.35, 0.8], [0, 0, 1, 1]) == pytest.approx(0.75)
