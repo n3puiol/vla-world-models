@@ -1,0 +1,32 @@
+# Latent value head on LIBERO (SD-VAE world model, 28x28x4 latents), conditioned
+# on a frozen text embedding of the instruction, with Robometer progress as an
+# auxiliary target. See review/REWARD_IMPL_PLAN.md (Phase 5).
+#
+# Ablations (one run each):
+#   sim only:        loss.lambda_teach=0
+#   teacher only:    loss.w_value=0 loss.w_success=0 loss.lambda_rank=0 ensemble.signal=teacher_progress
+#   task ID:         text.kind=task_id
+#   no ranking loss: loss.lambda_rank=0
+#   no dreams:       data.p_dream=0
+
+defaults:
+  - pusht_head
+  - _self_
+
+output_dir: outputs/value_head/libero
+
+data:
+  frame_indices: null     # set to the LIBERO layout's end-of-executed frame
+  value_target: G_out     # normalized steps-to-success (rollouts) or Monte Carlo G_out (branches)
+  rank_target: G_out
+
+model:
+  token_patch: 2          # 28x28x4 -> 14x14x16 tokens
+
+text:
+  kind: sentence
+  model_name: sentence-transformers/all-MiniLM-L6-v2
+  normalize: true
+
+loss:
+  lambda_teach: 0.5

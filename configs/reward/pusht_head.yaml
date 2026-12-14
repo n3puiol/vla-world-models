@@ -1,0 +1,60 @@
+# Latent value head on PushT (CNN world model, 14x14x8 latents, no task input).
+# Train: python -m reward.train_value_head data.tables=[<harness>/candidates.parquet]
+# See review/VALUE_HEAD.md and review/REWARD_IMPL_PLAN.md (Phase 3).
+
+seed: 0
+device: auto
+output_dir: outputs/value_head/pusht
+
+data:
+  tables: []              # parquet files in the ValueRow schema (reward/value_dataset.py)
+  latent_root: null       # base of relative latent paths (default: each table's directory)
+  # Dream frames scored besides the last one. Keep equal to the closed loop's
+  # reward_frame_indices; 3 = end of the executed window for future offsets
+  # [0, 3, 6, 9, 12] and n_exec = 8 (KnotLayout.end_of_executed_frame).
+  frame_indices: [3]
+  include_last: true
+  value_target: G_short   # coverage at the scored frame
+  rank_target: G_out      # Monte Carlo final coverage / success after the branch
+  p_dream: 0.5            # real vs dreamed latents, 50/50
+  split_fractions: [0.7, 0.15, 0.15]
+  split_seed: 0
+  storage_dtype: float32
+
+model:
+  d_model: 128
+  n_layers: 2
+  n_heads: 4
+  ff_mult: 4
+  dropout: 0.1
+  token_patch: 1          # 14x14 grid: one token per latent cell
+
+text:
+  kind: none              # PushT has no language input
+
+ensemble:
+  size: 5
+  bootstrap: true         # each member trains on a bootstrap resample of the train anchors
+  k: 1.0                  # score = mean - k * std
+  signal: value
+
+loss:
+  w_value: 1.0
+  w_success: 1.0
+  lambda_rank: 1.0
+  rank_margin: 0.05       # min G_out gap for a ranking pair
+  lambda_teach: 0.0       # no teacher labels on PushT
+
+optim:
+  lr: 3.0e-4
+  weight_decay: 0.01
+  epochs: 40
+  batch_size: 64          # rows per batch, filled with whole anchors
+  max_per_anchor: 16
+  grad_clip: 1.0
+
+world_model:
+  checkpoint: null        # load this Predictor and hash it, or
+  provenance_json: null   # a models.provenance record (default: provenance.json next to the tables)
+  use_ema: null           # with checkpoint: null = EMA when present
+  allow_unverified: false
