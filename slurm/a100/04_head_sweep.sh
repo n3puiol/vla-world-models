@@ -19,7 +19,8 @@ if (( i < 12 )); then
 else
     d=$(( i == 12 ? 64 : 128 )); l=2; p=1; shared=true
 fi
-NAME="head_d${d}_l${l}_p${p}$([[ $shared == true ]] && echo _shared)"
+sfx=""; [[ $shared == true ]] && sfx=_shared
+NAME="head_d${d}_l${l}_p${p}${sfx}"
 OUT="$HEADS/sweep/$NAME"
 $RUN python -m reward.train_value_head \
     "data.tables=[$HARNESS/candidates.parquet]" \
