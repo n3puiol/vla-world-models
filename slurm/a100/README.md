@@ -41,10 +41,10 @@ The LIBERO steps were checked on CPU with real LIBERO scenes, a stub policy in p
 
 `run_local.sh` runs the same stage scripts on one machine and spreads them over its GPUs, one job per GPU (`PER_GPU=2` doubles that). A job starts as soon as its inputs exist:
 - the upgrade gate runs on spare GPUs while the world model trains;
-- the 4 branch shards, 14 sweep tasks and 7 closed-loop conditions run four at a time on 4 GPUs;
+- branch shards, sweep tasks and closed-loop conditions run four at a time on 4 GPUs;
 - the closed loop starts only if the upgrade gate passed.
 
-Every job writes `logs/local/<tag>/<job>.log` and an exit code next to it. The sections below explain what each stage does and what to check; only the commands differ.
+Every job writes `logs/local/<tag>/<job>.log` and, next to it, a `.rc` file with its state: running, or its exit code. The sections below explain what each stage does and what to check; only the commands differ.
 
 **Setup.** Clone the repo, check out the branch and install uv as in step 0 below (the `SBATCH_*` settings don't apply). Then:
 
@@ -95,9 +95,40 @@ The final evaluation, once, with the frozen values:
 PHASE=final CL_ARGS="<the frozen values>" bash slurm/a100/run_local.sh closed
 ```
 
-**Single stages:** pass their names to run them in that order: `setup gate wm harness baseline sweep select closed analyze robometer_t0 teacher_labels`. Robometer gate T0 needs no world model. To run it during the PushT pipeline, give each runner its own GPUs:
-- `GPUS="0 1 2"` for the PushT runner;
-- `GPUS=3 bash slurm/a100/run_local.sh robometer_t0` in a second terminal.
+**LIBERO** (section 9 explains each step):
+
+```bash
+SMOKE=1 bash slurm/a100/run_local.sh libero
+```
+
+```bash
+REGEN_FAILURES=1 bash slurm/a100/run_local.sh libero
+```
+
+The `libero` group runs these jobs:
+- the LIBERO world model, the upgrade gate if it has not passed yet, and `REGEN_FAILURES=1`'s failure dataset, in parallel;
+- Robometer gate T0 on the regenerated failures while the world model trains;
+- then the harness, the head sweep and selection, and the closed-loop tuning round.
+
+Gate T0 only reports which image orientation to use. Once you have picked it, rerun with `IMAGE_FLIP=<none or 180>`. That adds gate T1 and enables `teacher_labels`; finished jobs are skipped. For further tuning rounds and the final evaluation, use `libero_closed` exactly as `closed` above.
+
+**Using 4 GPUs for both.** The LIBERO world model is the longest job (30 to 60 GPU-hours, estimated) and needs nothing from PushT. Start it next to the PushT pipeline, after both smoke runs and the image check in section 9:
+
+```bash
+GPUS="0 1 2" bash slurm/a100/run_local.sh pusht
+```
+
+```bash
+GPUS=3 bash slurm/a100/run_local.sh libero_wm
+```
+
+Run them in two tmux windows. When PushT finishes, start `REGEN_FAILURES=1 bash slurm/a100/run_local.sh libero` on all 4 GPUs. If the world model is still training, the runner waits for it. It neither starts a second training nor takes the `best.json` of an unfinished run for a trained model.
+
+**Single stages:** pass their names to run them in that order:
+- PushT: `setup gate wm harness baseline sweep select closed analyze`;
+- LIBERO: `libero_wm libero_failures libero_harness libero_t1 libero_sweep libero_select libero_closed libero_analyze robometer_t0 teacher_labels`.
+
+`bash slurm/a100/run_local.sh` with no arguments prints every setting.
 
 ## 0. One-time setup
 
@@ -344,6 +375,8 @@ All LIBERO jobs source `slurm/a100/common_libero.sh`, which sets the LIBERO name
 - `CAMERA`: render size (default 256, the input size pi0.5 declares).
 
 On first use, `common_libero.sh` writes `.libero/config.yaml` with the installed LIBERO's asset paths, so jobs never stop at LIBERO's interactive setup prompt.
+
+On one server without SLURM, the same jobs run with `run_local.sh` (see "Running on one server" above).
 
 ### Smoke run first
 
