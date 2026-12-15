@@ -24,6 +24,12 @@ export HF_HUB_DISABLE_TELEMETRY=1
 # Put the Hugging Face cache on a shared filesystem with room for ~30 GB
 # (pi0.5 ~7.5 GB, Robometer-4B ~9 GB, datasets).
 export HF_HOME="${HF_HOME:-$PWD/.hf_cache}"
+# HF_HOME also moves the login token to $HF_HOME/token. Without one there, use
+# the usual `hf auth login` token, or gated repos (pi0.5's PaliGemma tokenizer) fail with 401.
+if [[ -z "${HF_TOKEN:-}" && -z "${HF_TOKEN_PATH:-}" && ! -f "$HF_HOME/token" \
+      && -f "$HOME/.cache/huggingface/token" ]]; then
+    export HF_TOKEN_PATH="$HOME/.cache/huggingface/token"
+fi
 
 # SMOKE=1: a tiny end-to-end run (minutes, not hours) into separate *_smoke
 # directories, to catch cluster problems (driver, EGL, quotas, paths) before
