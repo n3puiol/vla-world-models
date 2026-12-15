@@ -21,6 +21,7 @@ checkpoint_dir: checkpoints
 
 # WandB
 wandb_enabled: false
+tensorboard_enabled: false
 
 # Resume
 resume: false

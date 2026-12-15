@@ -245,7 +245,7 @@ This trains the 384-wide, 8-layer PushT model with every review fix on (`configs
 
 It runs 100k steps at batch size 32 on `n3puiol/pusht_synthetic_10k_lerobotv3` and `lerobot/pusht`. Checkpoints go to `checkpoints/predictor_pusht_v2_384/`, and `best.json` there names the one with the lowest validation loss. Every later step uses that one.
 
-If the job hits its time limit, submit it again: it resumes from `checkpoint_latest.pt`. Set `WANDB_ENABLED=true` to log to Weights & Biases. Extra Hydra overrides go in `WM_OVERRIDES`.
+If the job hits its time limit, submit it again: it resumes from `checkpoint_latest.pt`. Set `WANDB_ENABLED=true` to log to Weights & Biases, or `TENSORBOARD_ENABLED=true` to write TensorBoard logs to `checkpoints/<WM_EXP>/tensorboard` (both work together). To view them from your machine: `ssh -L 6006:localhost:6006 <server>`, then on the server `uv run tensorboard --logdir checkpoints --port 6006`, and open http://localhost:6006. Extra Hydra overrides go in `WM_OVERRIDES`.
 
 Estimate: roughly 6 to 15 GPU-hours (not measured yet on an A100). Check the first log lines for the step rate and the validation loss.
 

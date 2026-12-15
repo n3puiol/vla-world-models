@@ -19,6 +19,7 @@ checkpoint_dir: checkpoints
 
 # WandB
 wandb_enabled: true
+tensorboard_enabled: false
 log_sanity_check_images: false
 
 # Resume

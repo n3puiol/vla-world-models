@@ -114,6 +114,8 @@ class TrainingConfig:
 
     # WandB
     wandb_enabled: bool = True
+    # TensorBoard: the same scalars and images, in <checkpoint_dir>/tensorboard
+    tensorboard_enabled: bool = False
     log_sanity_check_images: bool = False
 
     # Maximum number of checkpoints to keep (0 = keep all)
@@ -227,6 +229,7 @@ class Trainer:
 
         self.device = self.accelerator.device
         self.is_main = self.accelerator.is_main_process
+        self._tb = None  # TensorBoard SummaryWriter, opened in train()
 
         # Initialize model on CPU (Accelerate handles device placement)
         model = Predictor(config.model_config)
@@ -575,7 +578,7 @@ class Trainer:
             state_mask: torch.Tensor = None,
             secondary_images: Dict[str, torch.Tensor] | None = None,
     ) -> None:
-        """Log predicted future images to wandb (main process only)."""
+        """Log predicted future images to wandb and/or TensorBoard (main process only)."""
         if not self.is_main:
             return
 
@@ -606,9 +609,7 @@ class Trainer:
         concat_frames = np.concatenate(
             [horizon_frames[t] for t in range(horizon_frames.shape[0])], axis=1
         )
-        images_to_log.append(
-            wandb.Image(concat_frames, caption=f"Step {step}: Predicted future frames")
-        )
+        images_to_log.append(("predicted", concat_frames, f"Step {step}: Predicted future frames"))
 
         # Log input camera views from first example
         input_views = []
@@ -619,11 +620,14 @@ class Trainer:
                 view_img = ((view_img + 1) * 127.5).clip(0, 255).astype(np.uint8)
                 input_views.append(view_img)
         concat_input = np.concatenate(input_views, axis=1)
-        images_to_log.append(
-            wandb.Image(concat_input, caption=f"Step {step}: Ground Truth")
-        )
+        images_to_log.append(("ground_truth", concat_input, f"Step {step}: Ground Truth"))
 
-        wandb.log({"predicted_future_images": images_to_log}, step=step)
+        if self.config.wandb_enabled:
+            wandb.log({"predicted_future_images": [wandb.Image(img, caption=cap)
+                                                   for _, img, cap in images_to_log]}, step=step)
+        if self._tb is not None:
+            for tag, img, _ in images_to_log:
+                self._tb.add_image(f"predicted_future_images/{tag}", img, step, dataformats="HWC")
 
         unwrapped.train()
 
@@ -685,6 +689,17 @@ class Trainer:
         """Main training loop."""
         if self.is_main:
             logging.info(f"Starting training from step {self.step}")
+
+        self._tb = None
+        if self.config.tensorboard_enabled and self.is_main:
+            from torch.utils.tensorboard import SummaryWriter
+
+            tb_dir = self.checkpoint_dir / "tensorboard"
+            # On resume, drop the events logged after the checkpoint (steps above
+            # self.step), so a restarted run does not draw two overlapping curves.
+            # Events at self.step itself were logged before that checkpoint was saved.
+            self._tb = SummaryWriter(log_dir=str(tb_dir), purge_step=self.step + 1 if self.step else None)
+            logging.info(f"TensorBoard logs: {tb_dir}")
 
         # Initialize WandB (main process only)
         if self.config.wandb_enabled and self.is_main:
@@ -797,8 +812,7 @@ class Trainer:
                         pbar.write(f"Step {self.step}: {log_str}, mem={mem_gb:.1f}GB")
                         cnn_stats = self._cnn_stats_metrics()
 
-                        if self.config.wandb_enabled:
-                            wandb.log({**avg_metrics, **cnn_stats, "mem_gb": mem_gb}, step=self.step)
+                        self._log_scalars({**avg_metrics, **cnn_stats, "mem_gb": mem_gb}, self.step)
 
                         accumulated_metrics = {}
 
@@ -813,8 +827,7 @@ class Trainer:
                             sel_loss = val_loss
                             if self.is_main:
                                 pbar.write(f"Step {self.step}: val_loss={val_loss:.4f}")
-                                if self.config.wandb_enabled:
-                                    wandb.log({"val_loss": val_loss}, step=self.step)
+                                self._log_scalars({"val_loss": val_loss}, self.step)
                         else:
                             sel_loss = sum(self._losses_since_save) / max(len(self._losses_since_save), 1)
                         self._losses_since_save = []
@@ -823,7 +836,7 @@ class Trainer:
                     # Log predicted future images (main process only, decodable encoders only)
                     if (
                         self.is_main
-                        and self.config.wandb_enabled
+                        and (self.config.wandb_enabled or self._tb is not None)
                         and self.config.model_config.encoder_type in ("vae", "cnn")
                         and self.step % self.config.eval_interval == 0
                         and self.step > 0
@@ -845,7 +858,17 @@ class Trainer:
         self.save_checkpoint(self.step, loss=self.best_loss)
         if self.is_main:
             logging.info("Training completed!")
+        if self._tb is not None:
+            self._tb.close()
         pbar.close()
+
+    def _log_scalars(self, metrics: dict[str, float], step: int) -> None:
+        """Scalars to wandb and/or TensorBoard (main process only)."""
+        if self.config.wandb_enabled:
+            wandb.log(metrics, step=step)
+        if self._tb is not None:
+            for k, v in metrics.items():
+                self._tb.add_scalar(k, float(v), step)
 
 
 @hydra.main(version_base=None, config_path="../configs", config_name="config")
@@ -957,6 +980,7 @@ def main(cfg: DictConfig) -> None:
         exp_name=cfg.exp_name,
         project_name=cfg.project_name,
         wandb_enabled=cfg.training.wandb_enabled,
+        tensorboard_enabled=cfg.training.get('tensorboard_enabled', False),
         log_sanity_check_images=cfg.training.get('log_sanity_check_images', False),
         resume=cfg.training.resume,
         resume_checkpoint=cfg.training.resume_checkpoint,

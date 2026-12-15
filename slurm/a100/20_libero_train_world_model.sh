@@ -19,6 +19,7 @@ ARGS=(--config-name=libero_v2
       exp_name="$WM_EXP" training.checkpoint_dir="$PWD/checkpoints"
       training.num_workers="${SLURM_CPUS_PER_TASK:-8}"
       training.wandb_enabled="${WANDB_ENABLED:-false}"
+      training.tensorboard_enabled="${TENSORBOARD_ENABLED:-false}"
       hydra.run.dir="outputs/hydra/$WM_EXP/${SLURM_JOB_ID:-local}")
 if [[ "${SMOKE:-0}" == 1 ]]; then
     ARGS+=(training.num_train_steps=200 training.save_interval=100 training.val_batches=2 training.batch_size=8)
