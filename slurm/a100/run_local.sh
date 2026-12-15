@@ -352,7 +352,8 @@ run_stage() {
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 
 if (( $# == 0 )); then usage; exit 2; fi
-trap 'echo "[local] stopping every job"; kill 0' INT TERM
+# Reset the trap first: kill 0 also signals this shell, which would rerun the trap forever
+trap 'trap - INT TERM; echo "[local] stopping every job"; kill 0' INT TERM
 echo "[local] $(stamp) GPUs: ${GPU_LIST[*]} (x${PER_GPU:-1}); logs in logs/local/"
 for stage in "$@"; do
     run_stage "$stage" || { echo "[local] $(stamp) stage '$stage' failed"; exit 1; }

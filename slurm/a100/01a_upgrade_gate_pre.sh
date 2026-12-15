@@ -18,6 +18,8 @@ if [[ ! -d "$WT" ]]; then
     git clone --depth 1 --branch v0.4.3 https://github.com/huggingface/lerobot.git "$WT/lerobot"
 fi
 cd "$WT"
-uv sync   # the pre-upgrade lock is stale (dependencies changed in the review fixes); this re-resolves
-uv run python scripts/closed_loop_eval.py --condition baseline --seed_base 5000 --num_episodes 100 \
+# The pre-upgrade lock is stale (it has no gym-pusht), so re-resolve: common.sh's
+# UV_FROZEN=1 would install the stale lock as is.
+env -u UV_FROZEN uv sync
+uv run --no-sync python scripts/closed_loop_eval.py --condition baseline --seed_base 5000 --num_episodes 100 \
     --label pre_upgrade --output_dir "$REPO/eval_output/upgrade_gate/pre_upgrade"
