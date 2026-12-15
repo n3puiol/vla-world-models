@@ -1,6 +1,9 @@
 # Latent value head on LIBERO (SD-VAE world model, 28x28x4 latents), conditioned
 # on a frozen text embedding of the instruction, with Robometer progress as an
 # auxiliary target. See review/REWARD_IMPL_PLAN.md (Phase 5).
+# Train on the LIBERO branching harness:
+#   python -m reward.train_value_head --config-name libero_head \
+#       data.tables=[eval_output/branching/libero_v2/candidates.parquet]
 #
 # Ablations (one run each):
 #   sim only:        loss.lambda_teach=0
@@ -16,7 +19,10 @@ defaults:
 output_dir: outputs/value_head/libero
 
 data:
-  frame_indices: null     # set to the LIBERO layout's end-of-executed frame
+  # auto: the scored dream frame recorded in the harness's meta.json (the LIBERO
+  # layout's end-of-executed frame: index 3, offset 12, for the libero_v2 world
+  # model with pi0.5 executing 10 actions per chunk)
+  frame_indices: auto
   value_target: G_out     # normalized steps-to-success (rollouts) or Monte Carlo G_out (branches)
   rank_target: G_out
 

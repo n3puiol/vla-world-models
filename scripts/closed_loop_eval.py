@@ -403,6 +403,10 @@ def run_episode(
                 else:
                     history_latents = dreamer.encode_history(fb.history())
                     current_latent = dreamer.current_latent(fb.current())
+                # Video-conditioned world models (LIBERO): V-JEPA features of the
+                # same real history frames, once per decision (no-op otherwise)
+                if dreamer.uses_video:
+                    dreamer.set_video_history(fb.history())
                 state_env = torch.from_numpy(np.asarray(obs["agent_pos"], dtype=np.float32))
                 original_chunk = chunk_env.clone()
                 r_now_real = None

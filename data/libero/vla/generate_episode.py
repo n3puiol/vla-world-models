@@ -5,6 +5,11 @@ Generate observations and states from a LIBERO environment episode using a polic
 This script creates an episode for a specific task and suite in the LIBERO environment,
 uses a policy to select actions, and saves the observations and states to a file.
 
+The episode starts from init state `--init_state_id`, by default
+`seed % n_init_states`. lerobot builds this script's `n_envs=1` env fresh for
+every call, so without setting it every episode would start from init state 0
+(review/LIBERO_PREREQS.md, section 3).
+
 Usage:
     python data/libero/vla/generate_episode.py --suite libero_10 --task_id 0 --output_path samples/episode_data.pt
 """
@@ -16,6 +21,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from episode_utils import check_success, get_task_description, make_preprocessors, preprocess_obs
+from init_states import init_state_for_episode, inner_libero_envs, n_init_states, set_vec_env_init_state
 from lerobot.configs import PreTrainedConfig
 from lerobot.envs import make_env
 from lerobot.envs.configs import LiberoEnvConfig  # named LiberoEnv in lerobot 0.4.3
@@ -35,6 +41,7 @@ def generate_episode(
     perturb_prob: float = 0.0,
     perturb_scale: float = 0.2,
     control_mode: str = "absolute",
+    init_state_id: int | None = None,
 ):
     """
     Generate an episode from the LIBERO environment using a policy.
@@ -49,6 +56,7 @@ def generate_episode(
         max_steps: Maximum steps per episode (None uses environment default)
         perturb_prob: Probability of perturbing action at each step (0.0 to disable)
         perturb_scale: Scale of Gaussian noise added when perturbing actions
+        init_state_id: LIBERO init state of the episode (None: seed % n_init_states)
     """
     print(f"Generating episode for suite={suite}, task_id={task_id}")
     print(f"Using policy: {policy_path}")
@@ -64,6 +72,12 @@ def generate_episode(
     print("Creating environment...")
     envs = make_env(cfg=env_cfg, n_envs=1, use_async_envs=False)
     vec_env = envs[suite][task_id]
+    # Without this, the freshly built env starts from init state 0 on every call
+    n_states = n_init_states(inner_libero_envs(vec_env)[0])
+    if init_state_id is None:
+        init_state_id = init_state_for_episode(seed, n_states)
+    set_vec_env_init_state(vec_env, init_state_id)
+    print(f"Init state {init_state_id} of {n_states}")
 
     # Create the policy
     print("Loading policy...")
@@ -153,6 +167,8 @@ def generate_episode(
         "task_id": task_id,
         "task_description": task_description,
         "seed": seed,
+        "init_state_id": init_state_id,
+        "n_init_states": n_states,
         "n_steps": step,
         "observations": all_processed_observations,
         "actions": np.stack(all_actions, axis=0) if all_actions else np.empty((0,)),
@@ -170,10 +186,11 @@ def generate_episode(
 
     # Print summary
     total_reward = sum(r[0] for r in all_rewards) if all_rewards else 0.0
-    print(f"\nEpisode Summary:")
+    print("\nEpisode Summary:")
     print(f"  Suite: {suite}")
     print(f"  Task ID: {task_id}")
     print(f"  Task: {task_description}")
+    print(f"  Init state: {init_state_id} of {n_states}")
     print(f"  Steps: {step}")
     print(f"  Success: {success}")
     print(f"  Total reward: {total_reward:.4f}")
@@ -249,6 +266,13 @@ def main():
         help="Control mode for the environment (absolute or relative)",
     )
 
+    parser.add_argument(
+        "--init_state_id",
+        type=int,
+        default=None,
+        help="LIBERO init state of the episode (default: seed % number of init states)",
+    )
+
     args = parser.parse_args()
 
     generate_episode(
@@ -262,6 +286,7 @@ def main():
         perturb_prob=args.perturb_prob,
         perturb_scale=args.perturb_scale,
         control_mode=args.control_mode,
+        init_state_id=args.init_state_id,
     )
 
 

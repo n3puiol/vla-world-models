@@ -129,9 +129,13 @@ class HarnessConfig:
     env_low: float = 0.0
     env_high: float = 512.0
     latent_dtype: str = "float32"
+    env: str = "pusht"  # "pusht" or "libero"
+    max_delta_model: float | None = None  # trust region in model units (LIBERO); None: max_delta_px
 
     @property
     def max_delta(self) -> float:
+        if self.max_delta_model is not None:
+            return self.max_delta_model
         return self.max_delta_px / 256.0  # env px -> normalized units (build_refine_config)
 
 
@@ -257,20 +261,34 @@ class WorldModel:
     def history_len(self) -> int:
         return -min(self.history_offsets) + 1
 
+    @property
+    def uses_video(self) -> bool:
+        return self.dreamer.uses_video
+
     @torch.no_grad()
-    def history_latents(self, frames: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
-        """frames [k, H, W, 3] uint8 ending at t -> ([1, n_hist, N, C], current [N, C]).
+    def condition(self, frames: np.ndarray) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """frames [k, H, W, 3] uint8 ending at t -> (history latents [1, n_hist,
+        N, C], current latent [N, C], video features or None).
 
         Replays the closed loop's FrameBuffer: reset with the oldest frame,
         then push the rest (identical to the live buffer when k covers its
-        length or starts at the episode's first frame).
+        length or starts at the episode's first frame). Video-conditioned
+        world models (LIBERO) also get the V-JEPA features of the same history
+        frames, as the closed loop computes them once per decision.
         """
         fb = FrameBuffer(self.history_offsets, self.device, encoder=self.predictor.encode_history,
                          preprocess_on_device=True)
         fb.reset(frames[0])
         for f in frames[1:]:
             fb.push(f)
-        return fb.history_latents(), fb.current_latent()
+        video = self.predictor.encode_video_history(fb.history()) if self.uses_video else None
+        return fb.history_latents(), fb.current_latent(), video
+
+    @torch.no_grad()
+    def history_latents(self, frames: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+        """condition() without the video features."""
+        hist, cur, _ = self.condition(frames)
+        return hist, cur
 
     @torch.no_grad()
     def encode_frames(self, frames: np.ndarray) -> torch.Tensor:
@@ -309,8 +327,13 @@ class WorldModel:
 
     @torch.no_grad()
     def dream(self, hist: torch.Tensor, knots: torch.Tensor, state_norm: torch.Tensor,
-              noise: torch.Tensor, batch: int = 64) -> torch.Tensor:
-        """[Nc, D, h, N, C]: every candidate under each of the D shared noise draws."""
+              noise: torch.Tensor, batch: int = 64, video: torch.Tensor | None = None) -> torch.Tensor:
+        """[Nc, D, h, N, C]: every candidate under each of the D shared noise draws.
+
+        video: the decision's video features (condition()), required by
+        video-conditioned world models and ignored otherwise.
+        """
+        self.dreamer.video_features = video if self.uses_video else None
         draws = []
         for d in range(noise.shape[0]):
             parts = [self.dreamer.dream(hist, knots[i:i + batch].to(self.device), state_norm, noise[d:d + 1])
@@ -373,7 +396,8 @@ def load_episode(out_dir: Path, seed: int) -> dict[str, np.ndarray]:
 
 
 def sample_anchors(episodes: Sequence[dict[str, Any]], cfg: HarnessConfig,
-                   rng: np.random.Generator, n_exec: int) -> list[Anchor]:
+                   rng: np.random.Generator, n_exec: int,
+                   split_group: Callable[[int], Any] | None = None) -> list[Anchor]:
     """Phase-stratified anchors: one decision step per (episode, phase), then
     an equal number per phase. Failed episodes are kept, so anchors cover
     both outcomes in proportion to the baseline success rate.
@@ -381,7 +405,11 @@ def sample_anchors(episodes: Sequence[dict[str, Any]], cfg: HarnessConfig,
     Only decision steps with a full executed window before the episode
     deadline qualify (t + n_exec <= max_steps; with the PushT defaults this
     drops t = 296 of 300), so G_short and any success inside the window always
-    happen within the episode."""
+    happen within the episode.
+
+    split_group(seed) -> key splits the seeds of each group separately (LIBERO:
+    per task, so every task has train, val and test episodes); None splits
+    all seeds together (PushT)."""
     pools: dict[str, list[tuple]] = {p: [] for p in PHASES}
     for ep in episodes:
         length = int(ep["length"])
@@ -406,7 +434,16 @@ def sample_anchors(episodes: Sequence[dict[str, Any]], cfg: HarnessConfig,
             used[x[0]] = used.get(x[0], 0) + 1
         picked += [(p, *x) for x in pool]
     picked.sort(key=lambda x: (x[1], x[2]))
-    splits = split_by_seed([x[1] for x in picked], cfg.split_fractions, salt=cfg.rng_seed)
+    seeds = [x[1] for x in picked]
+    if split_group is None:
+        splits = split_by_seed(seeds, cfg.split_fractions, salt=cfg.rng_seed)
+    else:
+        groups: dict[Any, list[int]] = {}
+        for sd in seeds:
+            groups.setdefault(split_group(sd), []).append(sd)
+        splits = {}
+        for g in groups.values():
+            splits.update(split_by_seed(g, cfg.split_fractions, salt=cfg.rng_seed))
     return [Anchor(i, seed, t, p, splits[seed], succ, length)
             for i, (p, seed, t, succ, length) in enumerate(picked)]
 
@@ -450,7 +487,7 @@ def perturb_chunks(default_chunk: np.ndarray, wm: WorldModel, n: int, cfg: Harne
 def policy_samples(policy: BatchPolicy, snap: Snapshot, n: int, seed: int) -> np.ndarray:
     """n fresh policy chunks [n, T, A] from the anchor's observation history."""
     if n <= 0:
-        return np.zeros((0, policy.horizon, 2))
+        return np.zeros((0, policy.horizon, getattr(policy, "action_dim", 2)))
     policy.reset(1, seed)
     h = list(snap.obs_history[-policy.n_obs_steps:])
     h = [h[0]] * (policy.n_obs_steps - len(h)) + h
@@ -554,7 +591,10 @@ def branch_anchor(anchor: Anchor, brancher: Brancher, policy: BatchPolicy, wm: W
     pert = perturb_chunks(default, wm, cfg.n_perturb, cfg, gen)
     sources += ["perturb"] * len(pert)
     chunks += list(pert)
-    for name, c in bad_chunks(default, snap.obs["agent_pos"], cfg.env_low, cfg.env_high).items():
+    own_bad = getattr(brancher, "bad_chunks", None)  # LIBERO: delta actions
+    bad = own_bad(default, snap.obs) if own_bad is not None else \
+        bad_chunks(default, snap.obs["agent_pos"], cfg.env_low, cfg.env_high)
+    for name, c in bad.items():
         sources.append(name)
         chunks.append(c)
     if anchor.split == "test" and cfg.sweep_extra > 0:
@@ -567,7 +607,7 @@ def branch_anchor(anchor: Anchor, brancher: Brancher, policy: BatchPolicy, wm: W
                       seed=_anchor_seed(cfg, anchor.anchor_id, 4))
 
     dt = _np_dtype(cfg)
-    hist, cur = wm.history_latents(snap.frames)
+    hist, cur, video = wm.condition(snap.frames)
     real = wm.encode_frames(gt["real_frames"])
     arrays: dict[str, np.ndarray] = {
         "history_latents": hist[0].float().cpu().numpy().astype(dt),
@@ -592,7 +632,7 @@ def branch_anchor(anchor: Anchor, brancher: Brancher, policy: BatchPolicy, wm: W
     if dream:
         torch.manual_seed(int(arrays["noise_seed"]))
         noise = wm.dreamer.sample_noise(cfg.noise_draws)
-        dreams = wm.dream(hist, wm.knots(chunks_arr), wm.state_norm(snap.obs["agent_pos"]), noise)
+        dreams = wm.dream(hist, wm.knots(chunks_arr), wm.state_norm(snap.obs["agent_pos"]), noise, video=video)
         arrays["dream_latents"] = dreams.cpu().numpy().astype(dt)
 
     rel = f"latents/anchor_{anchor.anchor_id:05d}.npz"
@@ -623,6 +663,9 @@ def _write_rows(path: Path, recs: Sequence[BranchRecord]) -> None:
 # Config fields that only affect how the baseline rollouts are batched; once
 # anchors.parquet exists they cannot change any stored result
 _FINGERPRINT_IGNORE = {"episode_batch"}
+# Fields added after the first PushT datasets: left out of the fingerprint at
+# their default value, so those datasets still resume
+_FINGERPRINT_DEFAULTS = {"env": "pusht", "max_delta_model": None}
 
 
 def _jsonable(x):
@@ -635,7 +678,8 @@ def generation_fingerprint(cfg: HarnessConfig, wm: WorldModel, dream: bool, extr
     weights (state-dict hash) and the policy (`extra`)."""
     info = getattr(wm.predictor, "checkpoint_info", None) or {}
     return _jsonable({
-        "config": {k: v for k, v in dataclasses.asdict(cfg).items() if k not in _FINGERPRINT_IGNORE},
+        "config": {k: v for k, v in dataclasses.asdict(cfg).items() if k not in _FINGERPRINT_IGNORE
+                   and not (k in _FINGERPRINT_DEFAULTS and v == _FINGERPRINT_DEFAULTS[k])},
         "layout": dataclasses.asdict(wm.layout),
         "history_offsets": list(wm.history_offsets),
         "reward_frame_indices": list(wm.reward_frame_indices),
@@ -673,7 +717,7 @@ def check_fingerprint(out_dir: Path, fingerprint: dict) -> None:
 def generate(cfg: HarnessConfig, brancher: Brancher, policy: BatchPolicy, wm: WorldModel, out_dir: str | Path,
              stage: str = "all", shard_index: int = 0, num_shards: int = 1, dream: bool = True,
              provenance: dict | None = None, fingerprint_extra: dict | None = None,
-             log: Callable[[str], None] = print) -> Path:
+             meta_extra: dict | None = None, log: Callable[[str], None] = print) -> Path:
     import pandas as pd
 
     out_dir = Path(out_dir)
@@ -693,7 +737,8 @@ def generate(cfg: HarnessConfig, brancher: Brancher, policy: BatchPolicy, wm: Wo
     if stage in ("all", "rollouts") and not anchors_path.exists():
         t0 = time.time()
         episodes = run_baseline(brancher, policy, cfg, out_dir, log)
-        anchors = sample_anchors(episodes, cfg, np.random.default_rng(cfg.rng_seed), wm.layout.n_exec)
+        anchors = sample_anchors(episodes, cfg, np.random.default_rng(cfg.rng_seed), wm.layout.n_exec,
+                                 split_group=getattr(brancher, "split_group", None))
         pd.DataFrame([dataclasses.asdict(a) for a in anchors]).to_parquet(anchors_path, index=False)
         first = wm.encode_frames(np.stack([e["first_frame"] for e in episodes]))
         final = wm.encode_frames(np.stack([e["final_frame"] for e in episodes]))
@@ -715,8 +760,10 @@ def generate(cfg: HarnessConfig, brancher: Brancher, policy: BatchPolicy, wm: Wo
             "anchors_per_phase": {p: sum(a.phase == p for a in anchors) for p in PHASES},
             "anchors_per_split": {s: sum(a.split == s for a in anchors) for s in ("train", "val", "test")},
             "anchors_from_failed_episodes": sum(not a.episode_success for a in anchors),
+            "env": brancher.describe() if hasattr(brancher, "describe") else {"env": cfg.env},
             "rollout_seconds": time.time() - t0,
             "provenance": provenance or {},
+            **(meta_extra or {}),
         }
         (out_dir / "meta.json").write_text(json.dumps(meta, indent=2, default=str))
         # the value-head trainer's provenance sidecar (reward/train_value_head.py)
@@ -727,6 +774,8 @@ def generate(cfg: HarnessConfig, brancher: Brancher, policy: BatchPolicy, wm: Wo
         return out_dir
     anchors = [Anchor(**r) for r in pd.read_parquet(anchors_path).to_dict("records")]
     mine = [a for a in anchors if a.anchor_id % num_shards == shard_index]
+    # Anchors of one env pool (LIBERO: one task) back to back, so pooled envs are reused
+    mine.sort(key=lambda a: (str(brancher.env_key(a.seed)) if hasattr(brancher, "env_key") else "", a.anchor_id))
     t0 = time.time()
     for i, a in enumerate(mine):
         rows_path = out_dir / "rows" / f"anchor_{a.anchor_id:05d}.parquet"
@@ -1102,7 +1151,10 @@ def gradient_gate(out_dir: Path, rows, anchor_ids, reward: RewardModel, wm: Worl
         cur = _t(z["current_latent"], wm.device)
         state = wm.state_norm(z["agent_pos"])
         knots0 = wm.knots(default[None])[0]
-        dreamer.set_context(current_latent=cur)
+        task = str(g["task"].iloc[0]) if "task" in g.columns else ""
+        dreamer.set_context(current_latent=cur, task=task or None)  # LIBERO heads read the instruction
+        # video-conditioned world models: features of the anchor's real history frames
+        dreamer.video_features = wm.condition(z["history_frames"])[2] if wm.uses_video else None
         torch.manual_seed(int(z["noise_seed"]) + 17)
         noise = dreamer.sample_noise(1)
         refined, _r_in, _gn, best_it = gradient_ascent(dreamer, hist, knots0, state, noise, mask, rcfg)
@@ -1452,6 +1504,14 @@ def build_world_model(args, policy_cfg, device) -> WorldModel:
 
     use_ema = {"auto": None, "ema": True, "raw": False}[args.weights]
     predictor = load_predictor(args.checkpoint, device, use_ema=use_ema)
+    if getattr(args, "env", "pusht") == "libero":
+        from envs.libero_harness import check_world_model_norm_stats
+
+        try:  # build_mapper would otherwise fall back to the PushT dataset stats
+            check_world_model_norm_stats((getattr(predictor, "checkpoint_info", None) or {}).get("norm_stats"),
+                                         args.checkpoint)
+        except ValueError as e:
+            raise SystemExit(str(e)) from None
     layout = layout_from_config(predictor.config, policy_cfg.n_obs_steps, policy_cfg.n_action_steps,
                                 policy_horizon=policy_cfg.horizon)
     return WorldModel(predictor, build_mapper(device, predictor), layout, denoise_steps=args.denoise_steps,
@@ -1483,16 +1543,40 @@ REWARD_BUILDERS: dict[str, Callable[..., RewardModel]] = {
 }
 
 
+DEFAULT_POLICY = {"pusht": "lerobot/diffusion_pusht", "libero": "lerobot/pi05_libero_finetuned"}
+# generate defaults that differ on LIBERO (None on the command line = this value)
+LIBERO_DEFAULTS = {
+    "num_episodes": 100,  # 10 per task on a 10-task suite
+    "num_anchors": 100,
+    "episode_batch": 10,
+    "continuation_batch": 16,  # one LIBERO env (MuJoCo model + renderer) per row
+}
+
+
 def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--out_dir", required=True)
+    p.add_argument("--env", choices=["pusht", "libero"], default=None,
+                   help="generate: default pusht; evaluate: the dataset's env")
     p.add_argument("--checkpoint", default="checkpoints/predictor_pusht_384_32_2026-06-11/checkpoint_50000.pt")
     p.add_argument("--weights", choices=["auto", "ema", "raw"], default="auto")
-    p.add_argument("--policy_id", default="lerobot/diffusion_pusht")
+    p.add_argument("--policy_id", default=None,
+                   help="default: lerobot/diffusion_pusht (PushT), lerobot/pi05_libero_finetuned (LIBERO)")
     p.add_argument("--denoise_steps", type=int, default=None,
                    help="Euler steps of the dream (generate: default 5; evaluate: the dataset's value)")
     p.add_argument("--reward_frame", default=None, choices=["end_of_executed", "last", "mean_executed"],
                    help="scored dream frame (generate: default end_of_executed; evaluate: the dataset's value)")
     p.add_argument("--device", default="cuda")
+    lib = p.add_argument_group("LIBERO (--env libero; evaluate reads them from meta.json)")
+    lib.add_argument("--suite", default="libero_10")
+    lib.add_argument("--task_ids", type=int, nargs="*", default=None, help="default: every task of the suite")
+    lib.add_argument("--init_state_offset", type=int, default=25,
+                     help="first init state per task; the final closed-loop evaluation uses 0..24")
+    lib.add_argument("--camera_size", type=int, default=256)
+    lib.add_argument("--n_action_steps", type=int, default=10, help="pi0.5 replanning period (executed window)")
+    lib.add_argument("--control_mode", default="relative", choices=["relative", "absolute"])
+    lib.add_argument("--max_pooled_envs", type=int, default=48)
+    lib.add_argument("--max_delta", type=float, default=0.06,
+                     help="trust region of the perturbed candidates in model units (LIBERO)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1501,10 +1585,12 @@ def build_parser() -> argparse.ArgumentParser:
     g = sub.add_parser("generate", help="baseline rollouts, anchors, branched candidates, dreams")
     _add_common(g)
     d = HarnessConfig()
-    for f in ("seed_base", "num_episodes", "num_anchors", "n_policy", "n_perturb", "short_horizon",
-              "continuations", "noise_draws", "max_steps", "sweep_extra", "episode_batch",
-              "continuation_batch", "rng_seed"):
+    for f in ("seed_base", "n_policy", "n_perturb", "short_horizon", "continuations", "noise_draws",
+              "sweep_extra", "rng_seed"):
         g.add_argument(f"--{f}", type=int, default=getattr(d, f))
+    for f in ("num_episodes", "num_anchors", "episode_batch", "continuation_batch", "max_steps"):
+        g.add_argument(f"--{f}", type=int, default=None,
+                       help=f"default {getattr(d, f)} (PushT), {LIBERO_DEFAULTS.get(f, 'the suite horizon')} (LIBERO)")
     g.add_argument("--sigma", type=float, default=d.sigma)
     g.add_argument("--max_delta_px", type=float, default=d.max_delta_px)
     g.add_argument("--latent_dtype", choices=["float32", "float16"], default=d.latent_dtype)
@@ -1535,6 +1621,36 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def libero_setup(args, device, need_policy: bool):
+    """LIBERO brancher and pi0.5 batch policy (needs LIBERO and lerobot)."""
+    from envs.libero_harness import (
+        LerobotVLABatchPolicy,
+        LiberoEpisodes,
+        LiberoSimBrancher,
+        lerobot_libero_factory,
+        load_vla_policy,
+    )
+
+    factory = lerobot_libero_factory(args.suite, camera_size=args.camera_size, control_mode=args.control_mode)
+    task_ids = list(args.task_ids) if args.task_ids else list(range(factory.n_tasks))
+    n_init = len(factory(task_ids[0])._init_states)
+    episodes = LiberoEpisodes(args.suite, task_ids, args.seed_base, args.init_state_offset, n_init)
+    brancher = LiberoSimBrancher(episodes, factory, history_len=16, max_pooled_envs=args.max_pooled_envs)
+    policy = None
+    if need_policy:
+        pol, pre, post = load_vla_policy(args.policy_id, device)
+        policy = LerobotVLABatchPolicy(pol, pre, post, device, n_action_steps=args.n_action_steps)
+    return brancher, policy
+
+
+def _restore_libero_args(args, meta: dict) -> None:
+    """evaluate: the LIBERO settings the dataset was generated with."""
+    lib = meta.get("libero") or {}
+    for k, v in lib.items():
+        setattr(args, k, v)
+    args.seed_base = meta["config"]["seed_base"]
+
+
 def main() -> None:
     args = build_parser().parse_args()
     device = torch.device(args.device)
@@ -1544,43 +1660,87 @@ def main() -> None:
 
     # Dream settings: generate uses the defaults, evaluate restores the
     # dataset's recorded values and refuses a different explicit value
-    saved_cfg = {} if args.command == "generate" else \
-        json.loads((out_dir / "meta.json").read_text())["config"]
+    meta = {} if args.command == "generate" else json.loads((out_dir / "meta.json").read_text())
+    saved_cfg = meta.get("config", {})
     for name in ("denoise_steps", "reward_frame"):
         recorded = saved_cfg.get(name, getattr(HarnessConfig, name))
         if getattr(args, name) is None:
             setattr(args, name, recorded)
         elif args.command == "evaluate" and getattr(args, name) != recorded:
             raise SystemExit(f"--{name} {getattr(args, name)!r} differs from the dataset's {recorded!r}")
+    recorded_env = saved_cfg.get("env", "pusht")
+    if args.command == "evaluate":
+        if args.env is not None and args.env != recorded_env:
+            raise SystemExit(f"--env {args.env} differs from the dataset's {recorded_env}")
+        args.env = recorded_env
+        if args.env == "libero":
+            _restore_libero_args(args, meta)
+    args.env = args.env or "pusht"
+    libero = args.env == "libero"
+    if args.policy_id is None:
+        args.policy_id = (meta.get("fingerprint") or {}).get("policy_id") or DEFAULT_POLICY[args.env]
+    if args.command == "generate":
+        from envs.libero_harness import SUITE_MAX_STEPS
+
+        d = HarnessConfig()
+        for f in ("num_episodes", "num_anchors", "episode_batch", "continuation_batch", "max_steps"):
+            if getattr(args, f) is None:
+                default = SUITE_MAX_STEPS[args.suite] if f == "max_steps" and libero else \
+                    LIBERO_DEFAULTS.get(f, getattr(d, f)) if libero else getattr(d, f)
+                setattr(args, f, default)
 
     need_sim = args.command == "generate" or args.gradient_refine or args.probes > 0
     policy = brancher = None
-    if need_sim:
+    if libero:
+        from types import SimpleNamespace
+
+        if need_sim:
+            brancher, policy = libero_setup(args, device, need_policy=True)
+            policy_cfg = SimpleNamespace(n_obs_steps=1, n_action_steps=policy.n_action_steps,
+                                         horizon=policy.horizon)
+        else:
+            lay = meta["layout"]
+            policy_cfg = SimpleNamespace(n_obs_steps=lay["chunk_start"] + 1, n_action_steps=lay["n_exec"],
+                                         horizon=None)
+    elif need_sim:
         pol, pre, post = load_policy(args.policy_id, device)
         policy = LerobotBatchPolicy(pol, pre, post, device)
         policy_cfg = pol.config
     else:
         from types import SimpleNamespace
 
-        meta = json.loads((out_dir / "meta.json").read_text())
         lay = meta["layout"]
         policy_cfg = SimpleNamespace(n_obs_steps=lay["chunk_start"] + 1, n_action_steps=lay["n_exec"], horizon=None)
     wm = build_world_model(args, policy_cfg, device)
-    if need_sim:
+    if need_sim and not libero:
         brancher = PushTBrancher(history_len=max(16, wm.history_len))
+    if brancher is not None and brancher.history_len < wm.history_len:
+        raise SystemExit(f"world-model history {wm.history_len} exceeds the brancher's {brancher.history_len}")
 
     if args.command == "generate":
         from models.provenance import provenance
 
         cfg = HarnessConfig(**{f.name: getattr(args, f.name) for f in dataclasses.fields(HarnessConfig)
-                               if hasattr(args, f.name)})
+                               if hasattr(args, f.name) and f.name not in ("env", "max_delta_model")})
         cfg.denoise_steps, cfg.reward_frame = args.denoise_steps, args.reward_frame
+        cfg.env = args.env
+        lib_args = None
+        if libero:
+            from envs.libero_harness import ACTION_HIGH, ACTION_LOW
+
+            cfg.env_low, cfg.env_high, cfg.max_delta_model = ACTION_LOW, ACTION_HIGH, args.max_delta
+            lib_args = {k: getattr(args, k) for k in ("suite", "task_ids", "init_state_offset", "camera_size",
+                                                         "n_action_steps", "control_mode", "max_delta")}
+            lib_args["task_ids"] = list(brancher.episodes.task_ids)
         prov = provenance(model=wm.predictor, args=args,
                           extra={"policy_id": args.policy_id,
                                  "policy_processors": getattr(policy.policy, "processor_source", None)})
+        extra = {"policy_id": args.policy_id}
+        if libero:
+            extra["libero"] = {k: v for k, v in lib_args.items() if k != "max_delta"}
         generate(cfg, brancher, policy, wm, out_dir, stage=args.stage, shard_index=args.shard_index,
                  num_shards=args.num_shards, dream=not args.no_dreams, provenance=prov,
-                 fingerprint_extra={"policy_id": args.policy_id})
+                 fingerprint_extra=extra, meta_extra={"libero": lib_args} if libero else None)
         return
 
     reward = REWARD_BUILDERS[args.reward](args, wm, device)

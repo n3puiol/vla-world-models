@@ -1,0 +1,81 @@
+# LIBERO world model, v2: the retrain for the hybrid-reward pipeline (the old
+# LIBERO checkpoint is gone). Same data and model as configs/libero.yaml
+# (lerobot/libero_plus front camera, SD-VAE latents 28x28x4, V-JEPA 2 video
+# conditioning, the default 1024-wide 24-layer DiT), plus the review fixes
+# that apply to LIBERO (review/REPO_REVIEW.md, review/FIX_PLAN.md Phase 3):
+#   1.1  dimension-aware action and state tokens
+#   1.6  causal action conditioning; the history ends at the current frame
+#   1.7  the action normalization fixed to LIBERO's action box [-1, 1] and
+#        stored in the checkpoint (the harness and the closed loop read it)
+#   1.10 / 2.8 an episode-level validation split, best checkpoint by the
+#        fixed-noise validation loss (best.json)
+#   1.12 no loss on padded future frames
+# Not applicable: 1.13 (cnn_stats_mode; the SD-VAE encoder is frozen).
+#
+# Video conditioning stays on: the branching harness (WorldModel.condition)
+# and the closed loop (Dreamer.set_video_history) pass the V-JEPA features of
+# the real history frames to every dream. model.use_video_conditioning=false
+# trains the VAE-only variant (no V-JEPA, cheaper, like PushT).
+#
+# The harness and the closed loop feed lerobot's LIBERO observation: images
+# rotated by 180 degrees (HuggingFaceVLA convention) and the 8-D state (eef
+# position, eef axis-angle, gripper qpos). The training frames and state must
+# use the same convention; see slurm/a100/README.md, section 9.
+#
+# Train: sbatch slurm/a100/20_libero_train_world_model.sh
+defaults:
+  - model: default
+  - training: libero
+  - _self_
+
+datasets:
+  - repo_id: lerobot/libero_plus
+    sequence_keys:
+      - action
+      - observation.images.front
+    image_key: observation.images.front
+
+model:
+  use_video_conditioning: true
+  dim_aware_tokens: true
+  causal_action_conditioning: true
+
+# The history ends at the current frame t; predicted frames t+3..t+15 each
+# follow the action that precedes them (actions at t..t+12). With pi0.5
+# executing 10 actions per chunk, the scored dream frame is index 3 (t+12).
+horizon: 15
+horizon_skip: 3
+history_offsets: [-12, -9, -6, -3, 0]
+future_offsets: [3, 6, 9, 12, 15]
+action_offsets: [0, 3, 6, 9, 12]
+disable_secondary_images: true
+
+# LIBERO actions are delta end-effector commands in [-1, 1] (the env's action
+# space); the state keeps the dataset's own range.
+norm_override:
+  action:
+    min: [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0]
+    max: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+
+training:
+  seed: 0
+  val_fraction: 0.05
+  split_seed: 0
+  val_batches: 20
+  keep_best_only: false
+  mask_padded_future: true
+  grad_checkpointing: true
+  # each checkpoint of the 1024 / 24-layer model with EMA and optimizer state is several GB
+  save_interval: 2500
+  max_checkpoints: 3
+
+description: ""
+exp_name: predictor_libero_v2_${model.hidden_size}_${training.batch_size}_${now:%Y-%m-%d}${description}
+project_name: hallucinator
+
+hydra:
+  run:
+    dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}
+  sweep:
+    dir: multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}
+    subdir: ${hydra.job.num}

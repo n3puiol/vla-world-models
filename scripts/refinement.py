@@ -327,6 +327,13 @@ class Dreamer:
     set_context()); `reward_frame_indices` is passed in the context as the
     frames the loop wants scored. Pixel rewards (needs_pixels) get the dream
     decoded by the world model's image decoder, without gradients.
+
+    Video-conditioned world models (LIBERO, V-JEPA features) also need the
+    video features of the real history frames. Call set_video_history() once
+    per decision with the same [1, T_hist, 224, 224, 3] frames whose latents
+    are passed to dream(); every dream of that decision (all candidates,
+    gradient steps and fresh-noise draws) reuses them. Without video
+    conditioning, set_video_history() is a no-op.
     """
 
     def __init__(
@@ -347,6 +354,8 @@ class Dreamer:
         self.use_grad_checkpointing = use_grad_checkpointing
         self.device = next(predictor.parameters()).device
         self.context = RewardContext()
+        self.uses_video = bool(getattr(predictor, "_use_video_conditioning", False))
+        self.video_features: torch.Tensor | None = None
         if self.reward.needs_pixels and not hasattr(predictor._image_encoder, "decode"):
             raise ValueError(
                 f"{type(self.reward).__name__} needs pixels, but the world model's "
@@ -371,6 +380,21 @@ class Dreamer:
 
     def encode_history(self, history_images: torch.Tensor) -> torch.Tensor:
         return self.predictor.encode_history(history_images.to(self.device))
+
+    @torch.no_grad()
+    def set_video_history(self, history_images: torch.Tensor | None) -> torch.Tensor | None:
+        """Video features of this decision's real history frames ([1, T_hist,
+        224, 224, 3] in [-1, 1], as FrameBuffer.history() returns them).
+
+        Computed once and reused by every dream() until the next call; None
+        clears them. A no-op (returns None) for world models without video
+        conditioning.
+        """
+        if not self.uses_video or history_images is None:
+            self.video_features = None
+            return None
+        self.video_features = self.predictor.encode_video_history(history_images.to(self.device))
+        return self.video_features
 
     @torch.no_grad()
     def current_latent(self, frame_224: torch.Tensor) -> torch.Tensor:
@@ -419,6 +443,10 @@ class Dreamer:
         action_mask = torch.ones_like(model_actions, dtype=torch.bool)
         state_mask = torch.ones_like(state, dtype=torch.bool)
 
+        # Only video-conditioned world models take video features; the
+        # predictor itself refuses a missing or an unexpected one
+        video = {"video_features": self.video_features} if self.uses_video else {}
+
         ctx = torch.enable_grad() if use_grad else torch.no_grad()
         with ctx, self._autocast():
             return self.predictor.dream(
@@ -430,6 +458,7 @@ class Dreamer:
                 denoise_steps=self.denoise_steps,
                 noise=noise.expand(b, -1, -1, -1),
                 use_grad_checkpointing=use_grad and self.use_grad_checkpointing,
+                **video,
             )
 
     def score_latents(

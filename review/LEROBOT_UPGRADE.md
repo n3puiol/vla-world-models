@@ -170,7 +170,8 @@ All on CPU (macOS arm64), no weights downloaded.
   `from lerobot.envs.configs import LiberoEnv as LiberoEnvConfig`, which fails on 0.7.1. Fix:
   `from lerobot.envs.configs import LiberoEnvConfig`. It uses `episode_utils.run_episode_loop`,
   which is already ported. The test lists this import as pending (`PENDING_ELSEWHERE`); remove the
-  entry once fixed.
+  entry once fixed. Done in `feat/libero-integration` (`review/LIBERO_INTEGRATION.md`): the 0.4.x
+  fallback is removed and `PENDING_ELSEWHERE` is empty.
 - Any new code that builds LIBERO observations should expect canonical keys
   (`observation.images.image`, `observation.images.image2`, `observation.state` 8-D), already
   rotated by 180 degrees. The env preprocessor no longer flips them.
