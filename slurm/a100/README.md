@@ -265,6 +265,15 @@ Output: `eval_output/branching/pusht_v2_384/`, with `candidates.parquet`, `meta.
 
 About 3 GPU-hours in total, under 1 hour of wall clock over 4 GPUs.
 
+Each candidate's G_out is the mean over `CONTINUATIONS` policy continuations (default 3). The rows also keep every continuation's G_out and success and its coverage at t+15 to t+120 (`dense_long`). With more continuations, `scripts/long_horizon_ceiling.py` reports the label reliability of G_out and how well the true coverage k steps ahead ranks the candidates by outcome, which is the ceiling for dreaming further ahead. A new value changes the dataset, so give it its own directory:
+
+```bash
+CONTINUATIONS=10 TAG=pusht_v2_384_m10 bash slurm/a100/run_local.sh harness
+uv run python scripts/long_horizon_ceiling.py --out_dir eval_output/branching/pusht_v2_384_m10
+```
+
+The branching stage scales with the continuation count: about 3 times longer at 10.
+
 ### 4. Baseline gate table (the number to beat)
 
 ```bash

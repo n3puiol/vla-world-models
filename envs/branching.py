@@ -189,7 +189,10 @@ class BranchRecord:
         G_out (outcome_value averaged over M policy continuations),
         success (mean success of those continuations), task.
     Extra fields: phase, split, G_short_h12, the G_out parts, real_dense
-    (dense truth at each dream offset), and the latent-cache location.
+    (dense truth at each dream offset), the latent-cache location, and per
+    continuation: G_out_runs [M], success_runs [M] and dense_long [M, K]
+    (dense truth at the harness's long_offsets after the anchor, NaN past the
+    end of the episode).
 
     In the parquet file, the arrays live in the per-anchor latent cache
     (latent_file, row latent_index); to_row() drops them.
@@ -216,6 +219,9 @@ class BranchRecord:
     real_dense: list[float] = dataclasses.field(default_factory=list)
     latent_file: str = ""
     latent_index: int = -1
+    G_out_runs: list[float] = dataclasses.field(default_factory=list)
+    success_runs: list[float] = dataclasses.field(default_factory=list)
+    dense_long: list[list[float]] = dataclasses.field(default_factory=list)
 
     ARRAY_FIELDS = ("real_latents", "dream_latents")
 
@@ -224,7 +230,9 @@ class BranchRecord:
                if f.name not in self.ARRAY_FIELDS}
         row["chunk"] = np.asarray(self.chunk, dtype=np.float32).tolist()
         row["task"] = self.task or ""
-        row["real_dense"] = [float(x) for x in self.real_dense]
+        for k in ("real_dense", "G_out_runs", "success_runs"):
+            row[k] = [float(x) for x in getattr(self, k)]
+        row["dense_long"] = [[float(x) for x in r] for r in self.dense_long]
         return row
 
     @classmethod
@@ -233,7 +241,9 @@ class BranchRecord:
               if f.name in row and f.name not in cls.ARRAY_FIELDS}
         kw["chunk"] = np.asarray([np.asarray(r, dtype=np.float32) for r in row["chunk"]])
         kw["task"] = row.get("task") or None
-        kw["real_dense"] = [float(x) for x in row.get("real_dense", [])]
+        for k in ("real_dense", "G_out_runs", "success_runs"):
+            kw[k] = [float(x) for x in row.get(k, [])]
+        kw["dense_long"] = [[float(x) for x in r] for r in row.get("dense_long", [])]
         i = int(row.get("latent_index", -1))
         kw["real_latents"] = latents["real_latents"][i] if latents is not None and "real_latents" in latents else None
         kw["dream_latents"] = latents["dream_latents"][i] if latents is not None and "dream_latents" in latents else None

@@ -15,4 +15,5 @@ NUM_SHARDS="${NUM_SHARDS:-${SLURM_ARRAY_TASK_COUNT:-4}}"
 $RUN python scripts/branching_validation.py generate --stage branch \
     --out_dir "$HARNESS" --checkpoint "$CKPT" --weights "$WEIGHTS" \
     --num_episodes "${NUM_EPISODES:-80}" --num_anchors "${NUM_ANCHORS:-200}" \
+    --continuations "${CONTINUATIONS:-3}" \
     --shard_index "${SLURM_ARRAY_TASK_ID:-0}" --num_shards "$NUM_SHARDS" --device cuda

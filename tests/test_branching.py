@@ -365,11 +365,24 @@ def test_harness_end_to_end(tiny_predictor, tmp_path):
         assert z["real_frames"].shape == (n, 5, 96, 96, 3) and z["history_latents"].shape[0] == 5
         assert z["first_frame"].shape == (96, 96, 3) and z["history_frames"].shape[1:] == (96, 96, 3)
         assert np.all((g["G_out"] >= 0) & (g["G_out"] <= 1))
+        # per-continuation outputs: G_out is their mean, dense_long is [M, K]
+        runs = np.stack([np.asarray(r) for r in g["G_out_runs"]])
+        assert runs.shape == (n, 2)
+        np.testing.assert_allclose(runs.mean(1), g["G_out"].to_numpy())
+        np.testing.assert_allclose(np.stack([np.asarray(r) for r in g["success_runs"]]).mean(1),
+                                   g["success"].to_numpy())
+        dl = np.stack([np.stack([np.asarray(x) for x in r]) for r in g["dense_long"]])
+        assert dl.shape == (n, 2, len(cfg.long_offsets))
         # the default chunk replays the baseline episode: its G_short is the episode's coverage
         ep = np.load(out / "episodes" / f"ep_{g['seed'].iloc[0]}.npz")
         t = int(g["t"].iloc[0])
         if t + 8 <= len(ep["dense"]):
             assert g["G_short"].iloc[0] == pytest.approx(ep["dense"][t + 7])
+    # the long-horizon ceiling report runs on the per-continuation columns
+    from scripts.long_horizon_ceiling import ceiling
+    res = ceiling(out, n_boot=50)
+    assert res["n_anchors"] == 6 and res["continuations"] == 2
+    assert [r["offset"] for r in res["long"]] == list(cfg.long_offsets)
     # the per-anchor dream batch matches dreaming the default chunk alone (common noise per draw)
     first = rows[rows["anchor_id"] == 0]
     z = np.load(out / first["latent_file"].iloc[0])
@@ -508,3 +521,20 @@ def test_coverage_probe_survives_constant_val_labels(tmp_path):
         rows += [{"anchor_id": aid, "split": split, "candidate_id": c, "latent_index": c} for c in range(4)]
     predict, info = coverage_probe(tmp_path, pd.DataFrame(rows), [2], log=lambda m: None)
     assert np.isnan(info["val_r2"]) and predict(np.zeros((4, 5, 3, 2), np.float32)).shape == (4,)
+
+
+def test_long_horizon_anchor_stats():
+    from scripts.long_horizon_ceiling import anchor_stats
+
+    rng = np.random.default_rng(0)
+    p = np.linspace(0.1, 0.9, 8)  # true outcome per candidate
+    g_runs = p[:, None] + 0.01 * rng.standard_normal((8, 4))
+    dense = np.stack([p[:, None] + 0.01 * rng.standard_normal((8, 4)),  # tracks the outcome
+                      rng.standard_normal((8, 4)),                      # unrelated
+                      np.full((8, 4), np.nan)], axis=2)                 # past the episode end
+    st = anchor_stats(g_runs, dense, {"G_short": p[::-1].copy()})
+    assert st["single"][0] > 0.9 and abs(st["single"][1]) < 0.9 and np.isnan(st["single"][2])
+    assert st["half"][0] > 0.9 and st["split_half"] > 0.9
+    assert st["G_short"] < -0.9
+    np.testing.assert_allclose(st["nan_frac"], [0, 0, 1])
+

@@ -131,6 +131,9 @@ class HarnessConfig:
     latent_dtype: str = "float32"
     env: str = "pusht"  # "pusht" or "libero"
     max_delta_model: float | None = None  # trust region in model units (LIBERO); None: max_delta_px
+    # Env steps after the anchor at which each continuation's dense truth is
+    # stored (dense_long), for scripts/long_horizon_ceiling.py
+    long_offsets: tuple[int, ...] = (15, 30, 45, 60, 90, 120)
 
     @property
     def max_delta(self) -> float:
@@ -537,26 +540,42 @@ def ground_truth(brancher: Brancher, policy: BatchPolicy, snap: Snapshot, chunks
 
     keys = ("G_out", "success", "G_out_final", "G_out_max", "G_out_steps_value")
     res = {k: np.zeros(len(chunks)) for k in keys}
+    # Per continuation: G_out and success [Nc, M], dense truth at long_offsets [Nc, M, K]
+    res["G_out_runs"] = np.zeros((len(chunks), cfg.continuations))
+    res["success_runs"] = np.zeros((len(chunks), cfg.continuations))
+    res["dense_long"] = np.full((len(chunks), cfg.continuations, len(cfg.long_offsets)), np.nan)
     for c, ro in enumerate(rollouts):
         window_max = float(ro.dense[:ne].max())
         vals = {k: [] for k in keys}
         for m in range(cfg.continuations):
+            path = ro.dense[:ne]  # dense truth after each env step from the anchor
             if ro.branch.done:
                 succ, steps, mx, fin = True, ro.success_step, window_max, float(ro.dense[ne - 1])
             elif budget <= 0:
                 succ, steps, mx, fin = False, None, window_max, float(ro.dense[ne - 1])
             else:
-                o = by_job[(c, m)].outcome()
+                traj = by_job[(c, m)]
+                o = traj.outcome()
                 succ = o.success
                 steps = ne + o.steps_to_success if o.success else None
                 mx, fin = max(window_max, o.max_dense), o.final_dense
+                path = np.concatenate([path, traj.dense])
             vals["G_out"].append(outcome_value(succ, steps, mx, horizon))
             vals["success"].append(float(succ))
             vals["G_out_final"].append(fin)
             vals["G_out_max"].append(mx)
             vals["G_out_steps_value"].append(steps_value(succ, steps, horizon))
+            # Past the end of a successful run the state stays solved; past
+            # the end of the episode (budget used up) there is no value: NaN
+            for j, k in enumerate(cfg.long_offsets):
+                if k <= len(path):
+                    res["dense_long"][c, m, j] = path[k - 1]
+                elif succ:
+                    res["dense_long"][c, m, j] = path[-1]
         for k in keys:
             res[k][c] = float(np.mean(vals[k]))
+        res["G_out_runs"][c] = vals["G_out"]
+        res["success_runs"][c] = vals["success"]
     res.update(G_short=g_short, G_short_h12=g_short12, real_dense=real_dense, real_frames=real_frames)
     return res
 
@@ -649,6 +668,8 @@ def branch_anchor(anchor: Anchor, brancher: Brancher, policy: BatchPolicy, wm: W
             G_short_h12=float(gt["G_short_h12"][c]), G_out_final=float(gt["G_out_final"][c]),
             G_out_max=float(gt["G_out_max"][c]), G_out_steps_value=float(gt["G_out_steps_value"][c]),
             real_dense=gt["real_dense"][c].tolist(), latent_file=rel, latent_index=c,
+            G_out_runs=gt["G_out_runs"][c].tolist(), success_runs=gt["success_runs"][c].tolist(),
+            dense_long=gt["dense_long"][c].tolist(),
         ))
     return recs
 
@@ -665,7 +686,8 @@ def _write_rows(path: Path, recs: Sequence[BranchRecord]) -> None:
 _FINGERPRINT_IGNORE = {"episode_batch"}
 # Fields added after the first PushT datasets: left out of the fingerprint at
 # their default value, so those datasets still resume
-_FINGERPRINT_DEFAULTS = {"env": "pusht", "max_delta_model": None}
+_FINGERPRINT_DEFAULTS = {"env": "pusht", "max_delta_model": None,
+                         "long_offsets": HarnessConfig.long_offsets}
 
 
 def _jsonable(x):
@@ -1262,7 +1284,8 @@ def evaluate(out_dir: str | Path, reward: RewardModel, reward_name: str, wm: Wor
              log=print) -> dict[str, Any]:
     out_dir = Path(out_dir)
     meta = json.loads((out_dir / "meta.json").read_text())
-    cfg = HarnessConfig(**{k: (tuple(v) if k == "split_fractions" else v) for k, v in meta["config"].items()})
+    cfg = HarnessConfig(**{k: (tuple(v) if k in ("split_fractions", "long_offsets") else v)
+                           for k, v in meta["config"].items()})
     if wm is not None:
         check_world_model(meta, wm, check_weights=not allow_checkpoint_mismatch)
     frame_idx = list(meta["reward_frame_indices"])
